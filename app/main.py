@@ -1,0 +1,14 @@
+"""FastAPI application entry point."""
+
+from fastapi import FastAPI
+
+from app.api.routes.health import router as health_router
+from app.core.config import settings
+
+app = FastAPI(
+    title=settings.app_name,
+    version=settings.app_version,
+    description="A local-first foundation for a miniature distributed ML serving platform.",
+)
+
+app.include_router(health_router)
