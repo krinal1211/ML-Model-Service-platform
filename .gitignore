@@ -22,7 +22,7 @@ ENV/
 *.pth
 *.pkl
 *.joblib
-models/
+/models/
 
 # Local technical reference document
 /Miniature Distributed ML Model Serving Platform - Technical Reference.pdf
