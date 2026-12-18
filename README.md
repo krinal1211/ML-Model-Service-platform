@@ -5,28 +5,33 @@ A local-first M.Tech CSE project that will grow into a miniature distributed mac
 ## Implementation status
 
 - **M0 complete:** modular FastAPI application and `GET /health` endpoint.
-- **M1 Part 1 complete locally:** standalone MobileNetV2 image classifier and image preprocessing. It is not yet connected to FastAPI.
-- **Not implemented:** prediction API, queues, distributed workers, dynamic batching, result storage, recovery, monitoring, autoscaling, Docker, or Kubernetes.
+- **M1 Part 1 complete:** standalone MobileNetV2 image classifier and image preprocessing.
+- **M1 Part 2 complete locally:** `POST /v1/predict` uploads an image and returns predictions from the existing classifier. The model is initialized once during FastAPI lifespan startup.
+- **Not implemented:** queues, distributed workers, dynamic batching, result storage, recovery, monitoring, autoscaling, Docker, or Kubernetes.
 
 ## Initial architecture
 
-The ASGI server loads `app.main:app`. The entry point reads metadata from `app.core.config` and mounts the health router. The route returns a Pydantic response schema from `app.schemas`. Later milestones can add request routes and business logic in `app.services` without putting that logic in the entry point.
+The ASGI server loads `app.main:app`. During FastAPI lifespan startup, the entry point initializes one classifier and stores an `InferenceService` on `app.state`. The prediction route receives that service through dependency injection. The existing health route remains independent of inference.
 
 ```text
-HTTP client -> Uvicorn (ASGI server) -> FastAPI app -> health router -> response schema -> JSON
+HTTP client -> Uvicorn -> FastAPI app
+  -> GET /health -> health response -> JSON
+  -> POST /v1/predict -> UploadFile -> inference service -> existing preprocessing and classifier -> response -> JSON
 ```
 
 ## Folder structure
 
 ```text
 app/
-  api/routes/       HTTP endpoints
+  api/routes/       Health and image prediction endpoints
   core/             Shared configuration
   models/
     image_classification_model.py  Reused model and top-five inference
   schemas/          Pydantic API models
+    prediction.py   Prediction response validation
   services/
     image_preprocessing.py         Image validation and transforms
+    inference_service.py           Reuses the classifier for API requests
   main.py           FastAPI application entry point
 tests/
   test_health.py
@@ -77,9 +82,26 @@ for prediction in predictions:
     print(prediction.label, f"{prediction.score:.4f}")
 ```
 
-### Current API boundary
+### M1 Part 2: FastAPI prediction endpoint
 
-FastAPI still serves only `GET /health`. The classifier is a standalone Python service for this milestone; no prediction route or request schema has been added. A later milestone can inject one initialized classifier into an API service so HTTP requests reuse the same in-memory model.
+`POST /v1/predict` accepts one multipart form field named `file`. Supported media types are JPEG, PNG, WebP, GIF, BMP, and TIFF. The route checks the declared media type, while the existing Pillow preprocessing decodes the content so a renamed or malformed file is rejected.
+
+Example response:
+
+```json
+{
+  "predictions": [
+    {"label": "tabby", "score": 0.62},
+    {"label": "tiger cat", "score": 0.18}
+  ]
+}
+```
+
+Unsupported media types return HTTP 415, invalid image contents return HTTP 400, and inference failures return HTTP 500. `InferenceService` adapts the upload to the existing classifier; it does not create a model. FastAPI lifespan creates one service and classifier before accepting requests, and dependency injection provides the same instance to each prediction request. Startup fails clearly if the pretrained model cannot initialize.
+
+`UploadFile` represents a multipart upload as a spooled temporary file. Small uploads can stay in memory and larger uploads can spill to disk. The synchronous route reads it and runs CPU inference in FastAPI's worker thread pool.
+
+To try the endpoint in Swagger UI, start the server, open <http://127.0.0.1:8000/docs>, expand **POST /v1/predict**, select **Try it out**, choose an image in the `file` field, and click **Execute**. The response body contains up to five `label` and `score` pairs. You can also send the same multipart request with `curl.exe -F file=@C:/path/to/image.jpg http://127.0.0.1:8000/v1/predict`.
 
 ## Requirements
 

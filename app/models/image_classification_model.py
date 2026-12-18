@@ -28,7 +28,10 @@ class ClassPrediction:
 def load_mobilenet_v2(
     weights: MobileNet_V2_Weights = MobileNet_V2_Weights.DEFAULT,
 ) -> nn.Module:
-    """Construct the pretrained network once; first use may download its weights."""
+    """Construct MobileNetV2 with the requested pretrained weights.
+
+    Called by classifier setup with weights; returns the model module to the classifier.
+    """
     try:
         return mobilenet_v2(weights=weights)
     except Exception as exc:
@@ -48,6 +51,10 @@ class MobileNetV2Classifier:
         model: nn.Module | None = None,
         preprocessor: ImagePreprocessor | None = None,
     ) -> None:
+        """Initialize one reusable CPU classifier and its preprocessing resources.
+
+        Called by the app factory or tests with optional dependencies; stores them for `predict` and returns nothing.
+        """
         self.weights = weights
         self.device = torch.device("cpu")
         try:
@@ -62,7 +69,10 @@ class MobileNetV2Classifier:
             raise ModelLoadError("Could not initialize the image classifier.") from exc
 
     def predict(self, image: Image.Image | bytes | bytearray) -> list[ClassPrediction]:
-        """Return up to five ImageNet classes ranked by softmax score."""
+        """Run CPU inference and rank up to five class predictions.
+
+        Called by `InferenceService` with an image; returns labels and scores to that service.
+        """
         image_tensor = self.preprocessor.preprocess(image)
         batch = image_tensor.unsqueeze(0).to(self.device)
 

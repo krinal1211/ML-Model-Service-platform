@@ -4,6 +4,7 @@ uvicorn[standard]>=0.30,<1.0
 # Test client and runner
 httpx>=0.27,<1.0
 pytest>=8.0,<9.0
+python-multipart>=0.0.9,<1.0
 
 # M1 Part 1: keep these CPU inference packages on an officially matched pair.
 torch==2.14.1

@@ -18,10 +18,17 @@ class ImagePreprocessor:
         self,
         weights: MobileNet_V2_Weights = MobileNet_V2_Weights.DEFAULT,
     ) -> None:
+        """Prepare the official image transform associated with the pretrained weights.
+
+        Called by classifier setup with weights; stores the transform for `preprocess` and returns nothing.
+        """
         self.transform = weights.transforms()
 
     def preprocess(self, image: Image.Image | bytes | bytearray) -> torch.Tensor:
-        """Validate an image, convert it to RGB, and return a transformed tensor."""
+        """Validate and transform image data for MobileNetV2.
+
+        Called by the classifier with a PIL image or bytes; returns the transformed tensor to the model.
+        """
         try:
             if isinstance(image, Image.Image):
                 image.load()
