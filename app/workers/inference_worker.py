@@ -31,6 +31,7 @@ from app.services.job_queue import (
 )
 from app.services.job_store import JobStore, create_redis_client
 from app.workers.job_processor import Action, Decision, JobProcessor
+from app.workers.lease_heartbeat import HeartbeatTiming
 
 logger = logging.getLogger(__name__)
 
@@ -187,8 +188,15 @@ def create_job_processor(config: Settings) -> tuple[JobProcessor, JobStore]:
 
     Called by `run_worker` once at startup; loads MobileNetV2 a single time
     (reusing `InferenceService` and `MobileNetV2Classifier` unchanged) and
-    returns the processor plus the store so it can be closed on exit.
+    returns the processor plus the store so it can be closed on exit. The
+    lease heartbeat timing is validated before the model is loaded, so bad
+    lease settings fail at once with a `ValueError` naming the problem.
     """
+    HeartbeatTiming(
+        lease_seconds=config.job_lease_seconds,
+        interval_seconds=config.job_lease_renew_interval_seconds,
+        max_processing_seconds=config.job_max_processing_seconds,
+    )
     store = JobStore(create_redis_client(config), config.job_ttl_seconds)
     processor = JobProcessor(
         store=store,
@@ -196,6 +204,8 @@ def create_job_processor(config: Settings) -> tuple[JobProcessor, JobStore]:
         inference_service=InferenceService(MobileNetV2Classifier()),
         max_attempts=config.job_max_attempts,
         lease_seconds=config.job_lease_seconds,
+        renew_interval_seconds=config.job_lease_renew_interval_seconds,
+        max_processing_seconds=config.job_max_processing_seconds,
         retry_delays_ms=config.job_retry_delays_ms,
         busy_delay_ms=config.job_busy_delay_ms,
     )

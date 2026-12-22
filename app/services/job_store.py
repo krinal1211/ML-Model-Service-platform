@@ -9,6 +9,8 @@ interleaved with another worker doing the same.
 Hash fields: job_id, status, image_ref, content_type, created_at, updated_at,
 attempts, and while PROCESSING lease_token + lease_expires_at; result (JSON
 predictions) when COMPLETED; error when FAILED; last_error after a retry.
+While a job is PROCESSING, its lease holder can extend `lease_expires_at`
+with `renew_lease` (M3.3 heartbeat).
 """
 
 from dataclasses import dataclass
@@ -56,6 +58,20 @@ class ClaimResult:
 
     outcome: ClaimOutcome
     attempts: int = 0
+
+
+@dataclass(frozen=True)
+class RenewResult:
+    """What `JobStore.renew_lease` decided.
+
+    `outcome` is OK when the lease was extended, otherwise why it was not
+    (MISSING, ALREADY_FINISHED or LEASE_LOST). `late` is True when the lease
+    had already expired but no other worker had taken the job over, so the
+    original token still owned it and the renewal was accepted.
+    """
+
+    outcome: TransitionOutcome
+    late: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,6 +167,22 @@ return 'OK'
 """
 
 
+# ARGV: token, lease seconds. Only the current lease holder of a PROCESSING job
+# may extend its lease (same guard as above). Writes nothing but
+# lease_expires_at: status, attempts, updated_at and the key's TTL are unchanged
+# (HSET on an existing hash keeps its TTL). An already expired lease is renewed
+# too, because a matching token means no other worker has claimed the job;
+# that case is reported as LATE.
+_RENEW_SCRIPT = _TRANSITION_GUARD + """
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local previous = tonumber(redis.call('HGET', KEYS[1], 'lease_expires_at') or '0')
+redis.call('HSET', KEYS[1], 'lease_expires_at', string.format('%.6f', now + tonumber(ARGV[2])))
+if previous <= now then return 'LATE' end
+return 'OK'
+"""
+
+
 def job_key(job_id: UUID) -> str:
     """Build the Redis key that holds one job's record.
 
@@ -194,6 +226,7 @@ class JobStore:
         self._complete = redis.register_script(_COMPLETE_SCRIPT)
         self._fail = redis.register_script(_FAIL_SCRIPT)
         self._release = redis.register_script(_RELEASE_SCRIPT)
+        self._renew = redis.register_script(_RENEW_SCRIPT)
 
     async def create(self, record: NewJobRecord) -> None:
         """Write a new QUEUED job record together with its expiry.
@@ -305,6 +338,24 @@ class JobStore:
         )
         return TransitionOutcome(reply)
 
+    async def renew_lease(self, job_id: UUID, *, token: str, lease_seconds: int) -> RenewResult:
+        """Extend this worker's lease on a PROCESSING job, if it still owns it.
+
+        Called by the worker's lease heartbeat (M3.3) with the job ID, the
+        token from `claim` and the lease length. On success the lease ends
+        `lease_seconds` after Redis' current time; nothing else in the record
+        changes. Returns a `RenewResult` (OK, possibly `late`; or MISSING,
+        ALREADY_FINISHED or LEASE_LOST, in which case nothing was written and a
+        missing record is never recreated). Raises `ValueError` for a
+        non-positive lease and `JobStoreError` if Redis fails.
+        """
+        if lease_seconds <= 0:
+            raise ValueError(f"lease_seconds must be greater than zero, got {lease_seconds}.")
+        reply = await self._run(self._renew, job_id, [token, lease_seconds])
+        if reply == "LATE":
+            return RenewResult(TransitionOutcome.OK, late=True)
+        return RenewResult(TransitionOutcome(reply))
+
     async def close(self) -> None:
         """Close the Redis client's connections.
 
@@ -315,7 +366,8 @@ class JobStore:
     async def _run(self, script, job_id: UUID, args: list):
         """Execute a registered Lua script for one job key.
 
-        Called by `claim`, `complete`, `fail` and `release_for_retry`; returns
+        Called by `claim`, `complete`, `fail`, `release_for_retry` and
+        `renew_lease`; returns
         the script's reply or raises `JobStoreError` on any Redis/network error.
         """
         try:

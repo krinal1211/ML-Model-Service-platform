@@ -7,6 +7,11 @@ with a tiny fake network (or a scripted fake when errors are injected).
 
 import asyncio
 import copy
+import logging
+import os
+import threading
+import time
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
@@ -25,8 +30,10 @@ from app.services.job_queue import (
     JobPublishUncertainError,
     JobTopologyMismatchError,
 )
-from app.services.job_store import JobStoreError
+from app.services.job_store import ClaimOutcome, ClaimResult, JobStoreError
+from app.core.config import Settings
 import app.workers.inference_worker as worker_module
+import app.workers.job_processor as processor_module
 from app.workers.inference_worker import PREFETCH_COUNT, handle_delivery
 from app.workers.job_processor import (
     ERROR_ATTEMPTS_EXHAUSTED,
@@ -99,13 +106,23 @@ def make_body(job_id: UUID = JOB_ID) -> bytes:
     return message.model_dump_json().encode()
 
 
-def build(tmp_path: Path, inference=None, *, with_image: bool = True, **record):
+def build(
+    tmp_path: Path,
+    inference=None,
+    *,
+    with_image: bool = True,
+    store: FakeWorkerJobStore | None = None,
+    processor_options: dict | None = None,
+    **record,
+):
     """Create a processor with a fake store holding one job, plus its helpers.
 
-    Called by tests with a temporary folder, an optional inference fake and
-    initial record fields; returns (processor, store, storage, inference).
+    Called by tests with a temporary folder, an optional inference fake,
+    an optional store (e.g. one with a real clock), optional extra
+    `JobProcessor` arguments (e.g. short lease heartbeat timing) and initial
+    record fields; returns (processor, store, storage, inference).
     """
-    store = FakeWorkerJobStore()
+    store = store or FakeWorkerJobStore()
     store.add(JOB_ID, **record)
     storage = LocalImageStorage(tmp_path)
     if with_image:
@@ -117,9 +134,9 @@ def build(tmp_path: Path, inference=None, *, with_image: bool = True, **record):
         storage=storage,
         inference_service=inference,
         max_attempts=MAX_ATTEMPTS,
-        lease_seconds=LEASE,
         clock=lambda: NOW,
         token_factory=lambda: next(tokens),
+        **{"lease_seconds": LEASE, **(processor_options or {})},
     )
     return processor, store, storage, inference
 
@@ -675,6 +692,9 @@ def test_create_job_processor_reuses_existing_classifier(monkeypatch: pytest.Mon
         assert isinstance(processor.inference_service, InferenceService)
         assert processor.max_attempts == worker_module.settings.job_max_attempts
         assert processor.lease_seconds == worker_module.settings.job_lease_seconds
+        assert processor.heartbeat_timing.lease_seconds == worker_module.settings.job_lease_seconds
+        assert processor.heartbeat_timing.interval_seconds == worker_module.settings.job_lease_renew_interval_seconds
+        assert processor.heartbeat_timing.max_processing_seconds == worker_module.settings.job_max_processing_seconds
         assert processor.retry_delays_ms == worker_module.settings.job_retry_delays_ms
         assert processor.busy_delay_ms == worker_module.settings.job_busy_delay_ms
         assert processor.storage.root == worker_module.settings.image_storage_dir
@@ -1099,6 +1119,423 @@ def test_stale_delayed_copy_can_use_an_attempt_early_documented_limitation(tmp_p
     assert (record["status"], record["attempts"]) == ("FAILED", 3) and inference.calls == 3
     late_copy = run(processor)  # the 15 s copy finally arrives: duplicate of a finished job
     assert late_copy.action is Action.ACK and inference.calls == 3
+
+
+# --- M3.3c: lease heartbeat wired around inference ----------------------------
+
+HEARTBEAT_FAST = {"lease_seconds": 1, "renew_interval_seconds": 0.05, "max_processing_seconds": 30}
+
+
+class RealClockStore(FakeWorkerJobStore):
+    """Fake store whose lease clock is real elapsed time, so leases really expire.
+
+    Also records a timeline of (operation, time) for renewals and the final
+    transitions, to check that renewals stop before complete/fail/release.
+    """
+
+    def __init__(self) -> None:
+        """Start the real clock and an empty timeline.
+
+        Called by heartbeat tests.
+        """
+        self._start = time.monotonic()
+        super().__init__()
+        self.timeline: list[tuple[str, float]] = []
+
+    @property
+    def now(self) -> float:
+        """Return seconds since the store was created (the fake Redis clock).
+
+        Read by the fake Lua rules for lease checks.
+        """
+        return time.monotonic() - self._start
+
+    @now.setter
+    def now(self, _value: float) -> None:
+        """Ignore assignments (the base class sets `now = 0.0`); time is real here.
+
+        Called by `FakeWorkerJobStore.__init__`.
+        """
+
+    async def renew_lease(self, job_id, *, token, lease_seconds):
+        """Record the renewal time, then apply the fake renewal rules.
+
+        Called by the lease heartbeat.
+        """
+        self.timeline.append(("renew", self.now))
+        return await super().renew_lease(job_id, token=token, lease_seconds=lease_seconds)
+
+    async def complete(self, job_id, *, token, predictions, now):
+        """Record the completion time, then apply the fake rules.
+
+        Called by `JobProcessor._complete`.
+        """
+        self.timeline.append(("complete", self.now))
+        return await super().complete(job_id, token=token, predictions=predictions, now=now)
+
+    async def fail(self, job_id, *, token, error, now):
+        """Record the failure time, then apply the fake rules.
+
+        Called by `JobProcessor._fail`.
+        """
+        self.timeline.append(("fail", self.now))
+        return await super().fail(job_id, token=token, error=error, now=now)
+
+    async def release_for_retry(self, job_id, *, token, error, now):
+        """Record the release time, then apply the fake rules.
+
+        Called by `JobProcessor._retry_or_fail`.
+        """
+        self.timeline.append(("release", self.now))
+        return await super().release_for_retry(job_id, token=token, error=error, now=now)
+
+    def renewals(self) -> list[float]:
+        """Return the times of all renewal attempts.
+
+        Called by tests.
+        """
+        return [moment for operation, moment in self.timeline if operation == "renew"]
+
+
+class SlowInference:
+    """Inference stand-in that blocks its worker thread, then predicts or raises."""
+
+    def __init__(self, seconds: float = 0.0, error: Exception | None = None, gate: threading.Event | None = None) -> None:
+        """Remember how long to block (or which event to wait for) and what to raise.
+
+        Called by heartbeat tests.
+        """
+        self.seconds = seconds
+        self.error = error
+        self.gate = gate
+        self.calls = 0
+
+    def predict(self, image_bytes: bytes) -> list:
+        """Block like a slow model in a worker thread, then return or raise.
+
+        Called by `JobProcessor` through `asyncio.to_thread`.
+        """
+        self.calls += 1
+        if self.gate is not None:
+            self.gate.wait(timeout=10)
+        else:
+            time.sleep(self.seconds)
+        if self.error is not None:
+            raise self.error
+        return [SimpleNamespace(label="cat", score=0.9)]
+
+
+def test_heartbeat_keeps_a_long_inference_its_job_beyond_the_original_lease(tmp_path: Path) -> None:
+    """Verify renewals during a 1.6 s inference with a 1 s lease, then normal completion.
+
+    Called by pytest. While inference runs past the original 1 s lease, a
+    competing claim gets BUSY (the lease was renewed). The job then
+    completes on attempt 1, every renewal happened before `complete`, and no
+    renewal happens after the processor returns.
+    """
+    store = RealClockStore()
+    processor, store, _storage, _inference = build(
+        tmp_path, SlowInference(1.6), store=store, processor_options=HEARTBEAT_FAST
+    )
+
+    async def scenario() -> tuple[Decision, ClaimResult]:
+        """Run the processor, compete for the job mid-inference, then finish.
+
+        Called by `asyncio.run`; returns the decision and the competing claim.
+        """
+        task = asyncio.create_task(processor.process(make_body()))
+        await asyncio.sleep(1.3)  # past the original 1 s lease
+        competing = await store.claim(
+            JOB_ID, token="other", lease_seconds=1, max_attempts=MAX_ATTEMPTS, now=NOW, exhausted_error="x"
+        )
+        decision = await task
+        await asyncio.sleep(0.3)  # any leftover heartbeat would renew now
+        return decision, competing
+
+    decision, competing = asyncio.run(scenario())
+
+    assert competing.outcome is ClaimOutcome.BUSY
+    assert decision.action is Action.ACK
+    record = store.records[JOB_ID]
+    assert (record["status"], record["attempts"]) == ("COMPLETED", 1)
+    operations = [op for op, _ in store.timeline]  # list order = call order
+    assert operations.count("renew") >= 10
+    assert operations[-1] == "complete" and operations.count("complete") == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "final", "action"),
+    [(None, "complete", Action.ACK), (InvalidImageError("bad"), "fail", Action.REJECT),
+     (RuntimeError("flaky"), "release", Action.DELAY)],
+    ids=["complete", "fail", "release"],
+)
+def test_heartbeat_is_stopped_before_the_final_transition(
+    tmp_path: Path, error: Exception | None, final: str, action: Action
+) -> None:
+    """Verify renewals happen during inference and none at or after complete/fail/release.
+
+    Called by pytest for success, a permanent error and a temporary error;
+    also checks each still produces its usual M3.1/M3.2 decision.
+    """
+    store = RealClockStore()
+    processor, store, _storage, _inference = build(
+        tmp_path, SlowInference(0.4, error), store=store, processor_options=HEARTBEAT_FAST
+    )
+
+    async def scenario() -> Decision:
+        """Process the job, then wait to catch any late renewal.
+
+        Called by `asyncio.run`; returns the decision.
+        """
+        decision = await processor.process(make_body())
+        await asyncio.sleep(0.25)
+        return decision
+
+    decision = asyncio.run(scenario())
+
+    operations = [op for op, _ in store.timeline]
+    assert decision.action is action
+    assert operations.count("renew") >= 3 and operations[-1] == final
+    assert final not in operations[:-1]
+
+
+def test_redis_renewal_error_does_not_stop_inference(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Verify a failed renewal is logged and retried while inference completes normally.
+
+    Called by pytest with the first renewal raising `JobStoreError`.
+    """
+    store = RealClockStore()
+    store.failures["renew"] = JobStoreError("down")
+    processor, store, _storage, _inference = build(
+        tmp_path, SlowInference(0.4), store=store, processor_options=HEARTBEAT_FAST
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.workers.lease_heartbeat"):
+        decision = run(processor)
+
+    assert decision.action is Action.ACK and store.records[JOB_ID]["status"] == "COMPLETED"
+    assert any("Redis unavailable" in r.getMessage() for r in caplog.records)
+    assert len(store.renewals()) >= 2
+
+
+def test_lost_lease_during_inference_never_overwrites_the_new_owner(tmp_path: Path) -> None:
+    """Verify a worker that loses its job mid-inference stops renewing and writes nothing.
+
+    Called by pytest. While inference runs, the job is taken over by another
+    worker (new token, attempt 2). The heartbeat gets LEASE_LOST and stops;
+    afterwards `complete` is refused, the message is just ACKed, the new
+    owner's PROCESSING record is untouched and the image is kept for it.
+    """
+    store = RealClockStore()
+    processor, store, _storage, _inference = build(
+        tmp_path, SlowInference(0.8), store=store, processor_options=HEARTBEAT_FAST
+    )
+
+    async def scenario() -> tuple[Decision, float]:
+        """Run the processor and hand the job to another worker mid-inference.
+
+        Called by `asyncio.run`; returns the decision and the takeover time.
+        """
+        task = asyncio.create_task(processor.process(make_body()))
+        await asyncio.sleep(0.3)
+        store.records[JOB_ID].update(lease_token="new-owner", attempts=2, lease_expires_at=store.now + 60)
+        taken_at = store.now
+        return await task, taken_at
+
+    decision, taken_at = asyncio.run(scenario())
+
+    assert decision.action is Action.ACK and decision.reason == "lease lost to another delivery"
+    record = store.records[JOB_ID]
+    assert (record["status"], record["lease_token"], record["attempts"]) == ("PROCESSING", "new-owner", 2)
+    assert "result" not in record and image_exists(tmp_path)
+    assert len([moment for moment in store.renewals() if moment > taken_at]) <= 1  # the refused one
+
+
+class RecordingHeartbeat(processor_module.LeaseHeartbeat):
+    """`LeaseHeartbeat` subclass that records every heartbeat the processor creates."""
+
+    created: list[UUID] = []
+
+    def __init__(self, store, job_id, token, timing, clock=None) -> None:
+        """Record the job ID, then behave exactly like `LeaseHeartbeat`.
+
+        Called by `JobProcessor.process` (patched in).
+        """
+        RecordingHeartbeat.created.append(job_id)
+        super().__init__(store, job_id, token, timing, clock)
+
+
+@pytest.mark.parametrize(
+    ("record", "remove", "body", "expected"),
+    [
+        ({"status": "PROCESSING", "attempts": 1, "lease_token": "other", "lease_expires_at": 60.0}, False, None, Action.DELAY),
+        ({"status": "COMPLETED", "attempts": 1}, False, None, Action.ACK),
+        ({"status": "FAILED", "attempts": 1}, False, None, Action.ACK),
+        ({"status": "PROCESSING", "attempts": 3, "lease_token": "x", "lease_expires_at": -1.0}, False, None, Action.REJECT),
+        ({}, True, None, Action.ACK),
+        ({}, False, b"not json", Action.REJECT),
+    ],
+    ids=["busy", "completed", "failed", "exhausted", "missing", "malformed"],
+)
+def test_no_heartbeat_starts_unless_the_job_was_claimed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: dict, remove: bool, body: bytes | None, expected: Action
+) -> None:
+    """Verify BUSY, finished, exhausted, missing and malformed deliveries never start a heartbeat.
+
+    Called by pytest per unclaimed case with the heartbeat class patched to
+    record creations; asserts the usual decision, no heartbeat, no renewal.
+    """
+    RecordingHeartbeat.created = []
+    monkeypatch.setattr(processor_module, "LeaseHeartbeat", RecordingHeartbeat)
+    processor, store, _storage, _inference = build(tmp_path, **record)
+    if remove:
+        del store.records[JOB_ID]
+
+    decision = run(processor, body)
+
+    assert decision.action is expected
+    assert RecordingHeartbeat.created == [] and "renew" not in store.operations
+
+
+def test_claimed_job_starts_exactly_one_heartbeat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify the positive case: one CLAIMED delivery creates one heartbeat.
+
+    Called by pytest with the heartbeat class patched to record creations.
+    """
+    RecordingHeartbeat.created = []
+    monkeypatch.setattr(processor_module, "LeaseHeartbeat", RecordingHeartbeat)
+    processor, _store, _storage, _inference = build(tmp_path)
+
+    assert run(processor).action is Action.ACK
+    assert RecordingHeartbeat.created == [JOB_ID]
+
+
+def test_processing_cap_stops_renewal_and_lets_another_worker_take_over(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify a "hung" inference stops being renewed after the cap and can be taken over.
+
+    Called by pytest with a 1 s lease, 1.2 s cap and a 2.6 s inference.
+    Renewals stop at the cap with an ERROR; the lease then expires, a rescuing
+    claim succeeds as attempt 2, and the slow worker's late result is refused.
+    """
+    store = RealClockStore()
+    options = {"lease_seconds": 1, "renew_interval_seconds": 0.05, "max_processing_seconds": 1.2}
+    processor, store, _storage, _inference = build(
+        tmp_path, SlowInference(2.6), store=store, processor_options=options
+    )
+
+    async def scenario() -> tuple[Decision, ClaimResult]:
+        """Run the slow job and try to rescue it after its lease ran out.
+
+        Called by `asyncio.run`; returns the slow decision and the rescue claim.
+        """
+        task = asyncio.create_task(processor.process(make_body()))
+        await asyncio.sleep(2.4)  # cap (1.2 s) + lease (1 s) have passed
+        rescue = await store.claim(
+            JOB_ID, token="rescuer", lease_seconds=30, max_attempts=MAX_ATTEMPTS, now=NOW, exhausted_error="x"
+        )
+        return await task, rescue
+
+    with caplog.at_level(logging.ERROR, logger="app.workers.lease_heartbeat"):
+        decision, rescue = asyncio.run(scenario())
+
+    assert (rescue.outcome, rescue.attempts) == (ClaimOutcome.CLAIMED, 2)
+    assert decision.action is Action.ACK and decision.reason == "lease lost to another delivery"
+    assert store.records[JOB_ID]["lease_token"] == "rescuer"
+    assert max(store.renewals()) < 1.2 + 0.2
+    assert any("no longer renewing" in r.getMessage() for r in caplog.records)
+
+
+def test_worker_cancellation_mid_inference_stops_heartbeat_and_writes_nothing(tmp_path: Path) -> None:
+    """Verify shutdown during inference: no ACK/NACK, no Redis write, lease left to expire.
+
+    Called by pytest. The consumer is cancelled while the (uninterruptible)
+    inference thread is blocked. Asserts: CancelledError propagates, the
+    delivery gets no ack/nack/reject (RabbitMQ will redeliver it), Redis
+    still shows our PROCESSING attempt with no transition, renewals stop at
+    once, and after the lease expires another worker can claim the job.
+    The thread is then released so the event loop can shut down.
+    """
+    store = RealClockStore()
+    gate = threading.Event()
+    processor, store, _storage, _inference = build(
+        tmp_path, SlowInference(gate=gate), store=store, processor_options=HEARTBEAT_FAST
+    )
+    delivery = FakeDelivery(make_body(), message_id=str(JOB_ID))
+
+    async def scenario() -> tuple[int, int, ClaimResult]:
+        """Cancel the consumer mid-inference, then check recovery.
+
+        Called by `asyncio.run`; returns renewal counts and the later claim.
+        """
+        task = asyncio.create_task(handle_delivery(delivery, processor))
+        await asyncio.sleep(0.3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        renewals_at_cancel = len(store.renewals())
+        await asyncio.sleep(1.2)  # longer than the 1 s lease
+        later = await store.claim(
+            JOB_ID, token="next", lease_seconds=30, max_attempts=MAX_ATTEMPTS, now=NOW, exhausted_error="x"
+        )
+        gate.set()  # let the orphaned inference thread finish
+        return renewals_at_cancel, len(store.renewals()), later
+
+    try:
+        renewals_at_cancel, renewals_after, later = asyncio.run(scenario())
+    finally:
+        gate.set()
+
+    assert delivery.actions == []
+    assert renewals_at_cancel >= 2 and renewals_after == renewals_at_cancel
+    assert not {"complete", "fail", "release"} & {op for op, _ in store.timeline}
+    assert (later.outcome, later.attempts) == (ClaimOutcome.CLAIMED, 2)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"job_lease_seconds": 30, "job_lease_renew_interval_seconds": 15}, "must be shorter than the lease"),
+        ({"job_lease_seconds": 30, "job_max_processing_seconds": 30}, "must be greater than the lease"),
+    ],
+)
+def test_invalid_lease_settings_fail_before_the_model_loads(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict, message: str
+) -> None:
+    """Verify unsafe lease settings stop the worker at startup with a clear error.
+
+    Called by pytest per invalid combination; the classifier is patched to
+    fail the test if it were constructed, proving validation comes first.
+    """
+    def must_not_load() -> None:
+        """Fail if the model would be loaded.
+
+        Called only if validation did not stop startup.
+        """
+        raise AssertionError("model loaded before lease settings were validated")
+
+    monkeypatch.setattr(worker_module, "MobileNetV2Classifier", must_not_load)
+
+    with pytest.raises(ValueError, match=message):
+        worker_module.create_job_processor(Settings(**overrides))
+
+
+def test_lease_heartbeat_defaults_are_30_10_300() -> None:
+    """Verify the approved defaults JOB_LEASE_SECONDS=30, interval 10, cap 300.
+
+    Called by pytest; skipped when the environment overrides any of them.
+    """
+    names = ("JOB_LEASE_SECONDS", "JOB_LEASE_RENEW_INTERVAL_SECONDS", "JOB_MAX_PROCESSING_SECONDS")
+    if any(os.getenv(name) for name in names):
+        pytest.skip("Lease settings are overridden in this environment.")
+    fields = Settings.__dataclass_fields__
+
+    assert (
+        fields["job_lease_seconds"].default,
+        fields["job_lease_renew_interval_seconds"].default,
+        fields["job_max_processing_seconds"].default,
+    ) == (30, 10, 300)
 
 
 class ClosableStore:

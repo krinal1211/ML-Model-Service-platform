@@ -8,7 +8,13 @@ from PIL import Image
 
 from app.schemas.job import JobMessage
 from app.schemas.prediction import PredictionItem
-from app.services.job_store import ClaimOutcome, ClaimResult, NewJobRecord, TransitionOutcome
+from app.services.job_store import (
+    ClaimOutcome,
+    ClaimResult,
+    NewJobRecord,
+    RenewResult,
+    TransitionOutcome,
+)
 
 
 def make_png_bytes() -> bytes:
@@ -114,7 +120,7 @@ class FakeWorkerJobStore:
 
     Records are plain dicts keyed by job ID. `now` (seconds) stands in for the
     Redis server clock used by leases; `failures` maps an operation name
-    ("claim", "complete", "fail", "release") to an exception raised once.
+    ("claim", "complete", "fail", "release", "renew") to an exception raised once.
     """
 
     def __init__(self) -> None:
@@ -235,6 +241,26 @@ class FakeWorkerJobStore:
         record.pop("lease_token", None)
         record.pop("lease_expires_at", None)
         return TransitionOutcome.OK
+
+
+    async def renew_lease(self, job_id: UUID, *, token: str, lease_seconds: int) -> RenewResult:
+        """Apply `_RENEW_SCRIPT`: extend only `lease_expires_at` for the lease holder.
+
+        Called by worker tests (and later the lease heartbeat) with the claim
+        token; returns a `RenewResult` (`late` when the lease had already
+        expired but the token still owned the job). Never creates a record
+        and never changes status, attempts or other fields.
+        """
+        self._maybe_fail("renew")
+        if lease_seconds <= 0:
+            raise ValueError(f"lease_seconds must be greater than zero, got {lease_seconds}.")
+        blocked = self._guard(job_id, token)
+        if blocked:
+            return RenewResult(blocked)
+        record = self.records[job_id]
+        late = record.get("lease_expires_at", 0) <= self.now
+        record["lease_expires_at"] = self.now + lease_seconds
+        return RenewResult(TransitionOutcome.OK, late=late)
 
 
 class FakeDelivery:

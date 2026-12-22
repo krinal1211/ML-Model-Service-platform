@@ -14,6 +14,10 @@ Completed and duplicate deliveries are ACKed. Temporary errors (after Redis
 is set back to QUEUED) and jobs whose lease another worker holds (Redis left
 untouched) are DELAYed: retried through a RabbitMQ delay queue (5 s, then
 15 s by default). Only Redis outages and unknown states still sleep + requeue.
+
+While a claimed job's image is read and inference runs, a `LeaseHeartbeat`
+renews the job's Redis lease (M3.3), so a slow inference keeps its job; the
+heartbeat is fully stopped before the job is completed, failed or released.
 """
 
 import asyncio
@@ -38,7 +42,14 @@ from app.services.image_storage import (
 )
 from app.services.inference_service import InferenceService
 from app.services.job_service import utc_now
-from app.services.job_store import ClaimOutcome, ClaimResult, JobStoreError, TransitionOutcome
+from app.services.job_store import (
+    ClaimOutcome,
+    ClaimResult,
+    JobStoreError,
+    RenewResult,
+    TransitionOutcome,
+)
+from app.workers.lease_heartbeat import HeartbeatTiming, LeaseHeartbeat
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +112,9 @@ class WorkerJobStore(Protocol):
     ) -> TransitionOutcome:
         """Return the job to QUEUED so a later delivery can retry it."""
 
+    async def renew_lease(self, job_id: UUID, *, token: str, lease_seconds: int) -> RenewResult:
+        """Extend this worker's lease on a PROCESSING job, if it still owns it."""
+
 
 class JobProcessor:
     """Turn one job message into a persisted result and an ACK/NACK decision."""
@@ -115,6 +129,8 @@ class JobProcessor:
         lease_seconds: int,
         retry_delays_ms: tuple[int, ...] = (5000, 15000),
         busy_delay_ms: int = 5000,
+        renew_interval_seconds: float = 10.0,
+        max_processing_seconds: float = 300.0,
         store_unavailable_delay_seconds: float = 5.0,
         clock: Callable[[], datetime] = utc_now,
         token_factory: Callable[[], str] = lambda: uuid4().hex,
@@ -125,12 +141,20 @@ class JobProcessor:
         `retry_delays_ms` lists the delay after each failed attempt (attempt 1
         uses the first entry, attempt 2 the second, later attempts the last);
         each must have a declared delay queue. `busy_delay_ms` is used when
-        another worker holds the lease. `clock` and `token_factory` are
+        another worker holds the lease. `lease_seconds`,
+        `renew_interval_seconds` and `max_processing_seconds` form the lease
+        heartbeat's `HeartbeatTiming`, which is validated here so invalid
+        settings fail at worker startup. `clock` and `token_factory` are
         injectable for predictable tests. Raises `ValueError` for an empty
-        delay list.
+        delay list or unsafe heartbeat timing.
         """
         if not retry_delays_ms:
             raise ValueError("retry_delays_ms must contain at least one delay.")
+        self.heartbeat_timing = HeartbeatTiming(
+            lease_seconds=lease_seconds,
+            interval_seconds=renew_interval_seconds,
+            max_processing_seconds=max_processing_seconds,
+        )
         self.store = store
         self.storage = storage
         self.inference_service = inference_service
@@ -146,7 +170,14 @@ class JobProcessor:
         """Validate, claim, run inference, persist, and decide the message's fate.
 
         Called by the RabbitMQ consumer with a raw message body; returns the
-        `Decision` to carry out. Never raises for expected failures.
+        `Decision` to carry out. Never raises for expected failures. A lease
+        heartbeat runs only while a claimed job's image is read and inference
+        runs; leaving that block (normally or by an error) stops it before any
+        complete/fail/release. If the worker is cancelled mid-inference, the
+        heartbeat stops and `CancelledError` propagates: the inference thread
+        cannot be interrupted and finishes in the background, nothing is
+        written to Redis, the lease then expires and the unacknowledged message
+        is redelivered.
         """
         try:
             message = JobMessage.model_validate_json(body)
@@ -173,8 +204,9 @@ class JobProcessor:
 
         logger.info("Job %s: attempt %d/%d started.", message.job_id, claim.attempts, self.max_attempts)
         try:
-            image_bytes = await asyncio.to_thread(self.storage.read, message.image_ref)
-            predictions = await asyncio.to_thread(self.inference_service.predict, image_bytes)
+            async with LeaseHeartbeat(self.store, message.job_id, token, self.heartbeat_timing):
+                image_bytes = await asyncio.to_thread(self.storage.read, message.image_ref)
+                predictions = await asyncio.to_thread(self.inference_service.predict, image_bytes)
         except (ImageNotFoundError, InvalidImageRefError):
             logger.error("Job %s: image missing; failing permanently.", message.job_id)
             return await self._fail(message, token, ERROR_IMAGE_MISSING)

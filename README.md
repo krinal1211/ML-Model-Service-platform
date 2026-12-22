@@ -10,7 +10,8 @@ A local-first M.Tech CSE project that is growing into a miniature distributed ma
 - **M2 complete:** asynchronous jobs. `POST /v1/jobs` stores the image, records the job in Redis and queues it in RabbitMQ; a separate worker process runs the same MobileNetV2 code and stores the result; `GET /v1/jobs/{job_id}` returns status and predictions. Includes atomic job claiming, three-attempt retries, duplicate-delivery handling and worker-crash recovery.
 - **M3.1 implemented:** dead-letter exchange `ml.jobs.dlx` and dead-letter queue `ml.jobs.dead`. Malformed messages and FAILED jobs are moved there (after FAILED is stored in Redis) instead of being dropped. See [docs/architecture.md](docs/architecture.md) §4.6, including the one-time queue migration needed after M2.
 - **M3.2 implemented:** delayed retries through RabbitMQ delay queues `ml.jobs.delay.5000ms` and `ml.jobs.delay.15000ms`, so the worker no longer sleeps between attempts. A temporary failure is retried after 5 s, then after 15 s. A job whose lease another worker holds is re-checked after 5 s. See [docs/architecture.md](docs/architecture.md) §4.7.
-- **Not implemented yet:** job scheduler, gRPC, dynamic batching, rate limiting, heartbeats, stuck-job recovery, monitoring, autoscaling, containerized API/worker, Kubernetes.
+- **M3.3 implemented:** lease renewal (heartbeats). A worker's ownership of a job is a 30 s Redis lease that its heartbeat renews every 10 s while inference runs. A long inference therefore keeps its job, and a crashed worker's job is picked up by another worker after about 30–35 s instead of about 2 minutes. See [docs/architecture.md](docs/architecture.md) §4.8.
+- **Not implemented yet:** job scheduler, gRPC, dynamic batching, rate limiting, worker registry, stuck-job recovery, monitoring, autoscaling, containerized API/worker, Kubernetes.
 
 ## Architecture
 
@@ -25,7 +26,7 @@ HTTP client ─▶ FastAPI ─ POST /v1/predict ─▶ InferenceService ─▶ M
                 │                    ◀─ 202 {job_id, status_url}
                 │
                 │                         Worker process (python -m app.workers.inference_worker)
-                │                           consume (prefetch=1) ─▶ claim in Redis (attempt +1, 120 s lease)
+                │                           consume (prefetch=1) ─▶ claim in Redis (attempt +1, 30 s lease renewed every 10 s)
                 │                           ─▶ read image ─▶ same InferenceService + MobileNetV2
                 │                           ─▶ store COMPLETED + predictions ─▶ delete image ─▶ ACK
                 │
@@ -59,6 +60,7 @@ app/
     job_service.py           Job submission and status lookup
   workers/
     job_processor.py         Per-message claim / ACK / retry decisions
+    lease_heartbeat.py       Renews a running job's Redis lease (heartbeat)
     inference_worker.py      RabbitMQ consumer and worker entry point
   main.py             FastAPI application and lifespan
 tests/                Unit tests (fakes) and Redis/RabbitMQ integration tests
@@ -173,6 +175,11 @@ QUEUED ──claim──▶ PROCESSING ──success──▶ COMPLETED
 - Permanent errors (image missing, image undecodable) fail immediately without retry.
 - Retries wait inside RabbitMQ, not in the worker. The worker sets the job back to QUEUED in Redis, publishes a copy of the message into a delay queue, waits for RabbitMQ to confirm it, and only then acknowledges the original. When the delay expires, RabbitMQ puts the copy back on the main queue. If the copy cannot be confirmed, the original is kept: the worker waits for the same delay and requeues it.
 - If another worker is still processing the job (its lease is valid), the delivery is re-checked after 5 s without changing Redis or counting an attempt.
+- **Leases and heartbeats:**
+  - A worker owns a job through a Redis lease: a random token plus an expiry, 30 s by default. While the image is read and inference runs, a heartbeat renews the lease every 10 s with one atomic Lua script, so a slow job is never taken over while its worker is alive. The heartbeat is fully stopped before the result, failure or retry is stored.
+  - Only the token holder can renew or finish a job. A worker that lost its job (for example after a long Redis outage) stops renewing, and its late result is refused, so it can never overwrite another worker's result.
+  - If Redis is briefly unavailable, the renewal is retried at the next heartbeat.
+  - After 300 s of processing the heartbeat stops renewing, so a hung job is released to another worker about 30 s later.
 - When a job becomes FAILED, its queue message is moved to the dead-letter queue `ml.jobs.dead` for inspection.
 - Records expire one hour after their last update (`JOB_TTL_SECONDS`); afterwards `GET` returns 404.
 
@@ -204,7 +211,7 @@ Create your local `.env` from the template and replace the placeholder passwords
 copy .env.example .env
 ```
 
-`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (upload limit, TTL, attempts, lease, hosts, queue names, retry and busy delays) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized.
+`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (upload limit, TTL, attempts, lease, heartbeat interval, processing cap, hosts, queue names, retry and busy delays) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized.
 
 ## Run the platform
 
@@ -273,9 +280,26 @@ Run on 2026-12-22 with both containers, the API and one worker running:
   - The lock was then released. Attempt 3 started about 15.4 s later and COMPLETED, with top-5 labels identical to `POST /v1/predict`. The image was deleted and the TTL was about 3600 s.
 - **Third failure → DLQ:** checked by the live integration test `test_live_retries_go_through_delay_queues[dead-lettered]`, which runs against the real Redis and RabbitMQ using isolated test queues. It was not repeated on the real queues, because that would have left an extra message in the real `ml.jobs.dead`.
 
+## Verified end-to-end behaviour (M3.3)
+
+Run on 2026-12-22 with both containers and the updated API and worker. The effective settings were a 30 s lease, a 10 s heartbeat and a 300 s processing cap.
+
+- **Normal job:** `POST /v1/jobs` returned 202, and the job was COMPLETED on attempt 1 about 0.6 s later.
+- **Inference longer than the lease:** an external test harness ran the real worker code (the same `create_job_processor` and `consume`) with each prediction delayed by 45 s before the real MobileNetV2 call. No application code was changed. Observed sequence:
+  - The job was claimed (attempt 1, lease ending in 30 s), and the lease was renewed about 10, 20, 30 and 40 s later, each time back to about 30 s.
+  - 33 s after the claim (3.2 s after the original lease would have ended) a competing claim returned **BUSY**, and the status, attempts and token were unchanged.
+  - The job was COMPLETED on attempt 1, 44.6 s after the claim, with the same top label as a normal job.
+- **Worker crash:** the harness claimed one test job and, after two renewals, killed itself with `os._exit` (no ACK, no cleanup) while the real worker was running. Observed sequence:
+  - The lease stopped being renewed and still had 29.7 s left. RabbitMQ redelivered the unacknowledged message to the real worker at once.
+  - The real worker found the job BUSY six times and sent it through the 5 s delay queue each time.
+  - It claimed the job as attempt 2 0.4 s after the lease ended and COMPLETED it **30.4 s after the crash**.
+  - Writes with the crashed worker's token were refused: a renewal while the new worker owned the job returned LEASE_LOST, and renew, complete, fail and release after completion returned ALREADY_FINISHED, leaving the record unchanged.
+- In every run the main and delay queues ended empty, and the existing DLQ message was untouched.
+
 ## Known limitations
 
-- **Crash recovery waits for the lease:** a job held by a crashed worker is retried only after its 120 s lease expires (heartbeats are planned for M3).
+- **Crash recovery waits for the lease:** a job held by a crashed worker is retried once its 30 s lease expires, about 30–35 s including the 5 s re-check delay.
+- **A running inference cannot be stopped:** Python cannot forcibly terminate a thread that is already running. If the worker is stopped, or a job hits the 300 s processing cap, the job itself is released safely, but the inference thread keeps running until it finishes. On shutdown the worker waits for it, so a truly hung inference requires killing the process. The job is then recovered by another worker.
 - **At-least-once processing:** after a crash or lease takeover, inference can run more than once; results are identical, so this only costs CPU.
 - **Some waits still block the worker:** retries no longer do, but a Redis outage (5 s), an unexpected error (5 s) and the fallback after an unconfirmed delayed copy (5 or 15 s) are still sleeps, during which the worker takes no other job.
 - **A delayed retry can be lost in a broker crash:** RabbitMQ moves expired copies out of a delay queue at most once. If it crashes at that moment, the job stays QUEUED until its TTL. Stuck-job recovery is planned for M3.4.

@@ -89,7 +89,14 @@ class Settings:
     max_upload_bytes: int = env_int("MAX_UPLOAD_BYTES", 10 * 1024 * 1024)
     job_ttl_seconds: int = env_int("JOB_TTL_SECONDS", 3600)
     job_max_attempts: int = env_int("JOB_MAX_ATTEMPTS", 3)
-    job_lease_seconds: int = env_int("JOB_LEASE_SECONDS", 120)
+    # M3.3: a worker's lease on a claimed job lasts JOB_LEASE_SECONDS and is
+    # renewed every JOB_LEASE_RENEW_INTERVAL_SECONDS while inference runs, so a
+    # crashed worker's job is recovered within about one lease. Renewal stops
+    # after JOB_MAX_PROCESSING_SECONDS so a hung job is eventually released.
+    # The combination is validated by `HeartbeatTiming` when the worker starts.
+    job_lease_seconds: int = env_int("JOB_LEASE_SECONDS", 30)
+    job_lease_renew_interval_seconds: int = env_int("JOB_LEASE_RENEW_INTERVAL_SECONDS", 10)
+    job_max_processing_seconds: int = env_int("JOB_MAX_PROCESSING_SECONDS", 300)
 
     # M2: Redis (job records). Defaults match docker-compose.yml.
     redis_host: str = os.getenv("REDIS_HOST", "127.0.0.1")

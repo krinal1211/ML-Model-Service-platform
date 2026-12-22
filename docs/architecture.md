@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the platform as implemented through M3.2: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, and delayed retries through RabbitMQ delay queues from M3.2.
+This document describes the platform as implemented through M3.3: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, delayed retries through RabbitMQ delay queues from M3.2, and lease renewal (heartbeats) for running jobs from M3.3.
 
 ## 1. Components
 
@@ -85,7 +85,7 @@ Key `job:<job_id>`, one hash:
 | `job_id`, `image_ref`, `content_type`, `created_at` | Written at submission |
 | `status` | QUEUED, PROCESSING, COMPLETED or FAILED |
 | `attempts` | Number of claims so far (0 at submission) |
-| `lease_token`, `lease_expires_at` | Present only while PROCESSING |
+| `lease_token`, `lease_expires_at` | Present only while PROCESSING: the owning worker's token and the lease expiry (Redis clock), extended by heartbeats (4.8) |
 | `result` | JSON predictions, only when COMPLETED |
 | `error` | Public error message, only when FAILED |
 | `last_error` | Exception type of the last temporary failure (internal) |
@@ -102,7 +102,7 @@ The worker loads `InferenceService(MobileNetV2Classifier())` once (the same clas
 - **REQUEUE**: wait, then NACK with requeue. Used only when Redis is unavailable or the state is unknown.
 - **REJECT**: no requeue, so RabbitMQ moves the message to the dead-letter queue (4.6).
 
-Atomic state changes are Lua scripts in `JobStore`; Redis executes each as one uninterruptible step, and lease times use the Redis server clock (`TIME`), so workers never disagree about expiry.
+Atomic state changes are Lua scripts in `JobStore`; Redis executes each as one uninterruptible step, and lease times use the Redis server clock (`TIME`), so workers never disagree about expiry. While a claimed job runs, a heartbeat renews its lease (4.8).
 
 **Claim** (`JobStore.claim`):
 
@@ -112,7 +112,7 @@ Atomic state changes are Lua scripts in `JobStore`; Redis executes each as one u
 | COMPLETED / FAILED | FINISHED (duplicate) | delete image, ACK |
 | PROCESSING, lease valid | BUSY | DELAY 5 s; Redis untouched, no attempt counted (never drop: the holder may have crashed) |
 | `attempts ≥ 3` | EXHAUSTED; script marks FAILED | delete image, REJECT → DLQ |
-| otherwise | CLAIMED: `attempts+1`, PROCESSING, 120 s lease, unique token | process |
+| otherwise | CLAIMED: `attempts+1`, PROCESSING, 30 s lease, unique token | process (lease renewed every 10 s, 4.8) |
 
 **After processing** (complete / fail / release only succeed for the current lease holder):
 
@@ -209,6 +209,29 @@ worker: temporary error on attempt 1 or 2, or BUSY
 - **Declaration.** `declare_job_topology` declares the delay queues last, after the main exchange they expire into. A delay's queue name contains the delay, so changing a delay creates a new queue instead of a `PRECONDITION_FAILED` conflict. The old, empty queue has to be removed by hand. No migration of the main queue or DLQ is needed; their arguments are unchanged from M3.1.
 - **Settings:** `JOB_RETRY_DELAYS_MS` (default `5000,15000`; attempt 1 uses the first delay, attempt 2 the second, and later attempts reuse the last), `JOB_BUSY_DELAY_MS` (default `5000`) and `JOB_DELAY_QUEUE_PREFIX` (default `ml.jobs.delay`). One queue is declared per distinct delay.
 
+### 4.8 Leases and heartbeats (M3.3)
+
+**Lease and ownership token.** When a worker claims a job, the claim script stores a random `lease_token` (unique per attempt) and `lease_expires_at` (Redis `TIME` + `JOB_LEASE_SECONDS`, default **30 s**). The token is the proof of ownership. `complete`, `fail`, `release_for_retry` and `renew_lease` all run the same guard first: the job must exist, must not be COMPLETED or FAILED, must be PROCESSING, and must carry the caller's token. Otherwise they write nothing and return MISSING, ALREADY_FINISHED or LEASE_LOST. The expiry only matters to *other* deliveries: a claim on a PROCESSING job whose lease is still valid gets BUSY, and a claim after expiry takes the job over with a new token. From then on the old worker cannot write anything.
+
+**Why renewal is needed.** Without renewal there is a trade-off. A short lease recovers quickly from a crashed worker, but a slow inference could outlive it, and a duplicate delivery would then take the job over and run inference a second time. A long lease (120 s before M3.3) avoided that but made crash recovery slow. With a heartbeat, a running worker keeps renewing its lease, so the lease can be short (fast crash recovery) without risking takeover of a live job.
+
+```text
+claim (CLAIMED, lease = now + 30 s)
+  async with LeaseHeartbeat:                 every 10 s: renew_lease -> lease = Redis TIME + 30 s
+      read image + run inference (worker threads; the event loop stays free)
+  heartbeat fully stopped here
+complete / fail / release_for_retry          (never overlaps a renewal)
+```
+
+- **Atomic renewal.** `_RENEW_SCRIPT` reuses the transition guard and then sets *only* `lease_expires_at` to Redis `TIME` + 30 s. Status, attempts, `updated_at` and the key's TTL are not changed. A finished, QUEUED or missing job is never revived or recreated. If the lease had already expired but no other worker had claimed the job (the token still matches), the renewal is accepted and logged as a "late" WARNING.
+- **Timing.** The heartbeat renews every `JOB_LEASE_RENEW_INTERVAL_SECONDS` (default **10 s**), so two renewals can be missed before the 30 s lease expires. The worker checks the settings at startup, before the model loads: the interval and lease must be positive, `2 × interval < lease`, and `JOB_MAX_PROCESSING_SECONDS > lease`. Otherwise it exits with a clear `ValueError`.
+- **Start and stop.** The heartbeat starts only after a successful claim (never for BUSY, finished, exhausted, missing or malformed deliveries). It covers only image reading and inference, and it is **fully stopped before** `complete`, `fail` or `release_for_retry` runs. Stopping sets an `asyncio.Event` and then waits for the heartbeat task. A renewal that is already running is allowed to finish, because cancelling a Redis call in the middle could leave its connection in an unknown state.
+- **Redis unavailable.** A failed renewal is logged as a WARNING and retried at the next interval. Inference continues. If the outage lasts longer than the remaining lease, another delivery may take the job over. The old worker's final write is then refused (LEASE_LOST) and its message is just ACKed.
+- **Ownership lost** (LEASE_LOST, ALREADY_FINISHED or MISSING). Renewal stops for good, with a WARNING. Inference is not interrupted, but its result is refused by the guard, so it can never overwrite the new owner's state. The image is kept for the new owner.
+- **Processing cap.** After `JOB_MAX_PROCESSING_SECONDS` (default **300 s**) the heartbeat stops renewing and logs an ERROR. The lease then expires within 30 s and another delivery can take the job over (as the next attempt), so a hung inference cannot hold a job forever.
+- **Worker crash.** The heartbeat dies with the process, and RabbitMQ requeues the unacknowledged message. The redelivery is delayed as BUSY (5 s cycles) until the lease expires, then claimed as the next attempt. Recovery takes about 30–35 s, instead of about 2 minutes with the old 120 s lease.
+- **Cancellation and shutdown.** Cancelling the worker during inference stops the heartbeat, writes nothing to Redis and sends no ACK or NACK, so RabbitMQ redelivers the message and the lease expires normally. **Python cannot forcibly terminate a thread that is already running**, so the inference thread itself keeps running until it finishes. On shutdown, `asyncio.run` waits for it before the process exits. Normal inference takes well under a second, but a truly hung thread needs the process to be killed. That is safe: the job is recovered as above.
+
 ### 4.5 Status: `GET /v1/jobs/{job_id}`
 
 FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads the hash with one atomic `HGETALL` and `build_status_response` maps it to `JobStatusResponse`: predictions only for COMPLETED, error only for FAILED, internal fields never exposed. Missing/expired → 404, Redis unavailable → 503, corrupt record → 500 with a generic detail.
@@ -222,10 +245,11 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - `app/core/media_types.py`: supported media types and `<job_id>.<ext>` reference rule (standard library only).
 - `app/schemas/job.py`: `JobStatus`, `JobSubmissionResponse`, `JobStatusResponse`, `JobMessage`.
 - `app/services/image_storage.py`: atomic save, read, idempotent delete, safe references.
-- `app/services/job_store.py`: Redis records, TTL and Lua transitions.
+- `app/services/job_store.py`: Redis records, TTL and Lua transitions, including lease renewal (`renew_lease`).
 - `app/services/job_queue.py`: `JobTopology` (main, dead-letter and delay queue names), topology declaration with clear `JobTopologyMismatchError` reporting, confirmed publishing with definite/uncertain failure classification (`publish_confirmed`), the API's `JobPublisher` and the worker's `DelayedCopyPublisher`.
 - `app/services/job_service.py`: submission orchestration with safe cleanup; status lookup.
-- `app/workers/job_processor.py`: per-message decisions (no RabbitMQ code, fully unit-tested).
+- `app/workers/job_processor.py`: per-message decisions (no RabbitMQ code, fully unit-tested); runs the lease heartbeat around inference.
+- `app/workers/lease_heartbeat.py`: `HeartbeatTiming` (validated lease, interval and cap) and `LeaseHeartbeat` (periodic lease renewal, 4.8).
 - `app/workers/inference_worker.py`: consumer loop, prefetch, carrying out ACK/DELAY/REQUEUE/REJECT (including the DELAY fallback), reconnects, entry point.
 - `app/models/`, `app/services/image_preprocessing.py`, `app/services/inference_service.py`: M1 inference code, reused unchanged by the worker.
 
@@ -243,17 +267,19 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - States are QUEUED/PROCESSING/COMPLETED/FAILED (the PDF also mentions PENDING/RUNNING).
 - The PDF's dead-letter queue is implemented (M3.1); it receives malformed messages and jobs that failed permanently or exhausted their attempts.
 - Retries with increasing delays use RabbitMQ delay queues (M3.2: 5 s, then 15 s), without plugins.
-- Not yet implemented: rate limiter, job scheduler, gRPC, dynamic batching, worker registry and heartbeats, stuck-job recovery, Prometheus metrics, autoscaling.
+- Job-level heartbeats are implemented as Redis lease renewal (M3.3).
+- Not yet implemented: rate limiter, job scheduler, gRPC, dynamic batching, worker registry, stuck-job recovery, Prometheus metrics, autoscaling.
 
 ## 8. Known limitations
 
-1. Recovery from a crashed worker waits for its 120 s lease to expire (measured ≈ 2 minutes in M2.5). Meanwhile the redelivered message cycles through the 5 s delay queue as BUSY (about 24 cheap round trips).
+1. Recovery from a crashed worker waits for its lease to expire: up to 30 s plus the 5 s BUSY delay (4.8). Meanwhile the redelivered message cycles through the 5 s delay queue as BUSY.
+1a. Python cannot forcibly stop an inference thread that is already running. When the worker is cancelled, or the processing cap is reached, the thread keeps running until it finishes. The job is released to other workers, but that worker stays busy, and on shutdown the process waits for the thread before exiting. A truly hung thread therefore needs the process to be killed (4.8).
 2. At-least-once processing: inference may run more than once after crashes or lease takeover; results are identical.
 3. Only Redis outages, unexpected errors and the DELAY fallback (a copy that could not be confirmed) still sleep inside the worker, which takes no other job meanwhile. The fallback can block for up to 15 s.
 3a. A delayed copy can be lost if RabbitMQ crashes at the moment it moves an expired copy from a delay queue back to the main queue, because dead-lettering from classic queues is at-most-once. The job then stays QUEUED until its TTL. Stuck-job recovery (planned for M3.4) is the safety net.
 3b. After a worker crash between a confirmed copy and its ACK, both the original and the copy exist. The atomic claim prevents double results, but a stale copy can skip a backoff and use an attempt early. Exactly three attempts still run, and the job reaches the DLQ at most once.
 4. Redis outages do not consume attempts; messages cycle every 5 s until Redis returns.
-5. Rare race: if a slow worker's lease expires and a duplicate delivery finds attempts exhausted, the job ends FAILED even though a result was computed.
+5. Rare race: if a slow worker's lease expires and a duplicate delivery finds attempts exhausted, the job ends FAILED even though a result was computed. Heartbeats make this much rarer, because a live worker keeps its lease. It can still happen after a Redis outage longer than the lease, or after the processing cap.
 6. The DLQ is for inspection only: nothing replays dead letters automatically, and the oldest are dropped beyond 10,000 messages.
 7. A job can remain QUEUED until its TTL if the API crashes between Redis and publish, or the publish outcome stays unknown; images can be orphaned after some crash sequences. No reconciliation or cleanup task exists yet.
 8. A queue backlog longer than the TTL drops jobs (expired record → message discarded → 404).

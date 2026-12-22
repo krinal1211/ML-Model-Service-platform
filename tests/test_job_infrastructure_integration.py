@@ -10,6 +10,7 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -37,6 +38,7 @@ from app.services.job_store import (
     job_key,
 )
 from app.workers.inference_worker import handle_delivery
+from app.services.image_preprocessing import InvalidImageError
 from app.services.image_storage import LocalImageStorage
 from app.workers.job_processor import Action, Decision, JobProcessor
 from job_fakes import make_png_bytes
@@ -783,6 +785,25 @@ def claim_args(token: str, lease_seconds: int = 120) -> dict:
     }
 
 
+async def wait_for_lease_expiry(client, key: str, timeout: float = 5.0) -> None:
+    """Wait until Redis' own clock is past the stored `lease_expires_at`.
+
+    Called by lease tests instead of a fixed sleep: Redis runs in the Docker
+    VM, whose clock can lag the Windows clock under load, so only Redis
+    `TIME` reliably says whether a lease has expired. Fails the test if the
+    lease has not expired within `timeout` seconds.
+    """
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        expires_at = float(await client.hget(key, "lease_expires_at"))
+        seconds, micros = await client.time()
+        redis_now = seconds + micros / 1_000_000
+        if redis_now > expires_at:
+            return
+        assert asyncio.get_running_loop().time() < deadline, "lease did not expire on the Redis clock"
+        await asyncio.sleep(min(0.1, expires_at - redis_now + 0.02))
+
+
 def test_lua_claim_busy_complete_and_duplicate(require_redis) -> None:
     """Verify claim -> BUSY for a second worker -> COMPLETED -> FINISHED on redelivery.
 
@@ -843,7 +864,8 @@ def test_lua_release_retry_and_exhaustion(require_redis) -> None:
 def test_lua_expired_lease_is_reclaimable(require_redis) -> None:
     """Verify a crashed worker's job can be re-claimed once its lease expires.
 
-    Called by pytest when Redis is reachable; uses a 1-second lease.
+    Called by pytest when Redis is reachable; uses a 1-second lease and waits
+    on the Redis clock (not a fixed sleep) for it to expire.
     """
     async def scenario(store: JobStore, client, job_id) -> None:
         """Claim with a short lease, wait for expiry, claim again.
@@ -852,7 +874,7 @@ def test_lua_expired_lease_is_reclaimable(require_redis) -> None:
         """
         assert (await store.claim(job_id, **claim_args("crashed", lease_seconds=1))).outcome is ClaimOutcome.CLAIMED
         assert (await store.claim(job_id, **claim_args("next"))).outcome is ClaimOutcome.BUSY
-        await asyncio.sleep(1.2)
+        await wait_for_lease_expiry(client, job_key(job_id))
         reclaimed = await store.claim(job_id, **claim_args("next"))
         assert (reclaimed.outcome, reclaimed.attempts) == (ClaimOutcome.CLAIMED, 2)
         now = datetime.now(timezone.utc)
@@ -882,6 +904,260 @@ def test_lua_missing_record_is_never_recreated(require_redis) -> None:
             assert await store.complete(job_id, token="t", predictions=items, now=now) is TransitionOutcome.MISSING
             assert await client.exists(job_key(job_id)) == 0
         finally:
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+# --- M3.3 lease renewal (Lua) against real Redis -----------------------------
+
+
+def test_lua_renew_extends_only_the_lease_of_the_holder(require_redis) -> None:
+    """Verify the lease holder's renewal moves the expiry forward and changes nothing else.
+
+    Called by pytest when Redis is reachable. Claims with a 2 s lease, renews
+    for 30 s, and asserts: OK (not late); the new expiry is about Redis TIME +
+    30 s; status, attempts, updated_at and lease_token are unchanged; the key's
+    TTL was not reset; and a competing claim is still BUSY.
+    """
+    async def scenario(store: JobStore, client, job_id) -> None:
+        """Claim, renew, and compare the record before and after.
+
+        Called by `with_test_job`; performs the assertions.
+        """
+        key = job_key(job_id)
+        assert (await store.claim(job_id, **claim_args("mine", lease_seconds=2))).outcome is ClaimOutcome.CLAIMED
+        await client.expire(key, 500)  # distinctive TTL so a reset to 3600 would show
+        before = await client.hgetall(key)
+        ttl_before = await client.ttl(key)
+
+        result = await store.renew_lease(job_id, token="mine", lease_seconds=30)
+
+        after = await client.hgetall(key)
+        seconds, micros = await client.time()
+        redis_now = seconds + micros / 1_000_000
+        assert (result.outcome, result.late) == (TransitionOutcome.OK, False)
+        assert 29 <= float(after["lease_expires_at"]) - redis_now <= 30
+        assert float(after["lease_expires_at"]) > float(before["lease_expires_at"])
+        unchanged = ("status", "attempts", "updated_at", "lease_token", "created_at")
+        assert {k: after[k] for k in unchanged} == {k: before[k] for k in unchanged}
+        assert set(after) == set(before)
+        assert 0 <= ttl_before - await client.ttl(key) <= 1  # TTL untouched
+        assert (await store.claim(job_id, **claim_args("other"))).outcome is ClaimOutcome.BUSY
+
+    asyncio.run(with_test_job(scenario))
+
+
+def test_lua_renew_refuses_wrong_token_and_queued_jobs(require_redis) -> None:
+    """Verify a non-holder gets LEASE_LOST and a QUEUED job is never revived.
+
+    Called by pytest when Redis is reachable; asserts both records unchanged.
+    """
+    async def scenario(store: JobStore, client, job_id) -> None:
+        """Renew a QUEUED job, then a claimed job with the wrong token.
+
+        Called by `with_test_job`; performs the assertions.
+        """
+        key = job_key(job_id)
+        queued = await client.hgetall(key)
+        result = await store.renew_lease(job_id, token="mine", lease_seconds=30)
+        assert result.outcome is TransitionOutcome.LEASE_LOST
+        assert await client.hgetall(key) == queued and "lease_expires_at" not in queued
+
+        await store.claim(job_id, **claim_args("owner"))
+        claimed = await client.hgetall(key)
+        result = await store.renew_lease(job_id, token="intruder", lease_seconds=30)
+        assert result.outcome is TransitionOutcome.LEASE_LOST
+        assert await client.hgetall(key) == claimed
+
+    asyncio.run(with_test_job(scenario))
+
+
+@pytest.mark.parametrize("final", ["complete", "fail", "release"])
+def test_lua_renew_after_final_transition_writes_nothing(require_redis, final: str) -> None:
+    """Verify a late heartbeat after complete/fail/release cannot change the record.
+
+    Called by pytest per transition: COMPLETED and FAILED give
+    ALREADY_FINISHED, a released (QUEUED) job gives LEASE_LOST; in every case
+    no `lease_expires_at` reappears and the record is identical.
+    """
+    async def scenario(store: JobStore, client, job_id) -> None:
+        """Claim, finish with one transition, then try to renew.
+
+        Called by `with_test_job`; performs the assertions.
+        """
+        key = job_key(job_id)
+        now = datetime.now(timezone.utc)
+        await store.claim(job_id, **claim_args("mine"))
+        if final == "complete":
+            await store.complete(job_id, token="mine", predictions=[PredictionItem(label="tabby", score=0.5)], now=now)
+        elif final == "fail":
+            await store.fail(job_id, token="mine", error="x", now=now)
+        else:
+            await store.release_for_retry(job_id, token="mine", error="Boom", now=now)
+        finished = await client.hgetall(key)
+
+        result = await store.renew_lease(job_id, token="mine", lease_seconds=30)
+
+        expected = TransitionOutcome.LEASE_LOST if final == "release" else TransitionOutcome.ALREADY_FINISHED
+        assert result.outcome is expected
+        assert await client.hgetall(key) == finished and "lease_expires_at" not in finished
+
+    asyncio.run(with_test_job(scenario))
+
+
+def test_lua_renew_missing_record_is_not_recreated(require_redis) -> None:
+    """Verify renewing an expired/unknown job reports MISSING and creates no key.
+
+    Called by pytest when Redis is reachable; a recreated key would have no TTL.
+    """
+    async def scenario() -> None:
+        """Renew a job ID that has no record.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        client = create_redis_client(settings)
+        store = JobStore(client, ttl_seconds=60)
+        job_id = uuid4()
+        try:
+            result = await store.renew_lease(job_id, token="mine", lease_seconds=30)
+            assert result.outcome is TransitionOutcome.MISSING
+            assert await client.exists(job_key(job_id)) == 0
+        finally:
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_lua_late_renewal_only_while_the_token_still_owns_the_job(require_redis) -> None:
+    """Verify an expired lease is renewed (late) unless another worker took the job.
+
+    Called by pytest when Redis is reachable; uses 1 s leases and waits on the
+    Redis clock (not a fixed sleep) for them to expire. First an
+    expired but unclaimed lease is renewed with `late=True` and protects the
+    job again (BUSY). Then, after it expires and another worker claims the
+    job, the old token gets LEASE_LOST and the new owner's lease is untouched.
+    """
+    async def scenario(store: JobStore, client, job_id) -> None:
+        """Expire, renew late, expire again, lose the job, try to renew.
+
+        Called by `with_test_job`; performs the assertions.
+        """
+        key = job_key(job_id)
+        await store.claim(job_id, **claim_args("mine", lease_seconds=1))
+        await wait_for_lease_expiry(client, key)
+
+        late = await store.renew_lease(job_id, token="mine", lease_seconds=1)
+        assert (late.outcome, late.late) == (TransitionOutcome.OK, True)
+        assert (await store.claim(job_id, **claim_args("other"))).outcome is ClaimOutcome.BUSY
+
+        await wait_for_lease_expiry(client, key)
+        taken = await store.claim(job_id, **claim_args("other", lease_seconds=30))
+        assert (taken.outcome, taken.attempts) == (ClaimOutcome.CLAIMED, 2)
+        owner_lease = await client.hget(key, "lease_expires_at")
+
+        lost = await store.renew_lease(job_id, token="mine", lease_seconds=30)
+        assert lost.outcome is TransitionOutcome.LEASE_LOST
+        assert await client.hget(key, "lease_token") == "other"
+        assert await client.hget(key, "lease_expires_at") == owner_lease
+
+    asyncio.run(with_test_job(scenario))
+
+
+class SlowLiveInference:
+    """Inference stand-in that blocks its worker thread, then predicts or raises."""
+
+    def __init__(self, seconds: float, error: Exception | None = None) -> None:
+        """Remember how long to block and what to raise afterwards (if anything).
+
+        Called by the live heartbeat tests.
+        """
+        self.seconds = seconds
+        self.error = error
+
+    def predict(self, image_bytes: bytes) -> list:
+        """Sleep like a slow model in a worker thread, then return or raise.
+
+        Called by `JobProcessor` through `asyncio.to_thread`.
+        """
+        time.sleep(self.seconds)
+        if self.error is not None:
+            raise self.error
+        return [SimpleNamespace(label="cat", score=0.9)]
+
+
+@pytest.mark.parametrize(
+    ("error", "action", "final_status"),
+    [(None, Action.ACK, "COMPLETED"), (RuntimeError("flaky"), Action.DELAY, "QUEUED"),
+     (InvalidImageError("bad"), Action.REJECT, "FAILED")],
+    ids=["completes", "temporary-error-delayed", "permanent-error-dead-lettered"],
+)
+def test_live_heartbeat_keeps_lease_through_inference_longer_than_the_lease(
+    require_redis, tmp_path, error: Exception | None, action: Action, final_status: str
+) -> None:
+    """Verify with real Redis Lua scripts that a 2 s lease survives a 4 s inference.
+
+    Called by pytest when Redis is reachable, using a unique test job and a
+    temporary image folder (no RabbitMQ queues are touched). The processor
+    runs with a 2 s lease renewed every 0.5 s. Once Redis' own clock is past
+    the original lease, the stored expiry has moved forward and a competing
+    claim gets BUSY. After inference the job reaches its usual state with
+    attempt 1, through the existing decision path: completed (ACK), released
+    for a delayed retry (DELAY 5000 ms, M3.2), or FAILED for the DLQ (REJECT,
+    M3.1). No lease fields remain on finished jobs.
+    """
+    async def scenario() -> None:
+        """Run the slow job, compete for it mid-inference, and check the outcome.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        message = make_message()
+        storage = LocalImageStorage(tmp_path)
+        storage.save(message.job_id, "image/png", make_png_bytes())
+        client = create_redis_client(settings)
+        store = JobStore(client, ttl_seconds=600)
+        key = job_key(message.job_id)
+        try:
+            await store.create(
+                NewJobRecord(message.job_id, message.image_ref, "image/png", datetime.now(timezone.utc))
+            )
+            processor = JobProcessor(
+                store=store,
+                storage=storage,
+                inference_service=SlowLiveInference(4.0, error),
+                max_attempts=3,
+                lease_seconds=2,
+                renew_interval_seconds=0.5,
+                max_processing_seconds=30,
+            )
+            task = asyncio.create_task(processor.process(message.model_dump_json().encode()))
+            await asyncio.sleep(0.3)
+            first_expiry = float(await client.hget(key, "lease_expires_at"))
+            while True:  # wait on the Redis clock until the original 2 s lease is over
+                seconds, micros = await client.time()
+                redis_now = seconds + micros / 1_000_000
+                if redis_now > first_expiry + 0.3:
+                    break
+                assert not task.done(), "inference finished before the original lease expired"
+                await asyncio.sleep(0.05)
+
+            renewed_expiry = float(await client.hget(key, "lease_expires_at"))
+            assert first_expiry < redis_now < renewed_expiry  # original lease passed, renewed one valid
+            competing = await store.claim(
+                message.job_id, token="competitor", lease_seconds=2, max_attempts=3,
+                now=datetime.now(timezone.utc), exhausted_error="x",
+            )
+            assert competing.outcome is ClaimOutcome.BUSY
+
+            decision = await task
+            fields = await client.hgetall(key)
+            assert decision.action is action
+            assert (fields["status"], fields["attempts"]) == (final_status, "1")
+            assert "lease_token" not in fields and "lease_expires_at" not in fields
+            if action is Action.DELAY:
+                assert decision.delay_ms == 5000
+        finally:
+            await client.delete(key)
             await store.close()
 
     asyncio.run(scenario())
