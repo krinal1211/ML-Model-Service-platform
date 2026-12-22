@@ -1,0 +1,93 @@
+# M2.1 infrastructure: Redis (job state + results) and RabbitMQ (job queue).
+#
+# Only these two backing services run in containers for now; FastAPI and the
+# ML worker still run from the local .venv. Credentials come from a local,
+# Git-ignored `.env` file (copy `.env.example` to `.env` and change the values).
+# Compose refuses to start if a required variable is missing (`:?` syntax).
+
+# Fixed project name so container, network and volume names stay predictable
+# (e.g. volume `ml-serving_redis-data`) regardless of the folder name.
+name: ml-serving
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: ml-serving-redis
+    # --appendonly yes : log every write to disk so job states survive a restart.
+    # --requirepass    : clients (FastAPI, worker) must authenticate.
+    # --maxmemory      : hard cap on stored data; job results will use TTLs.
+    # noeviction       : when full, reject new writes with an error instead of
+    #                    silently deleting job statuses.
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - noeviction
+    environment:
+      # redis-cli reads this variable, so the health check can authenticate
+      # without putting the password on its command line.
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    ports:
+      # host 127.0.0.1:6379 -> container 6379; reachable only from this laptop.
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      # Healthy only when Redis answers PONG (authentication included).
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 256m   # 128 MB data cap + Redis overhead
+          cpus: "0.50"
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: ml-serving-rabbitmq
+    # RabbitMQ stores its data under a directory named after its node name,
+    # which includes the hostname. A fixed hostname keeps queues and messages
+    # available after the container is recreated.
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Set RABBITMQ_USER in .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5672:5672"     # AMQP: FastAPI publishes, worker consumes
+      - "127.0.0.1:15672:15672"   # Management UI: http://127.0.0.1:15672
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+      # Extra settings (memory alarm). conf.d keeps the image's default config.
+      - ./rabbitmq.conf:/etc/rabbitmq/conf.d/90-ml-serving.conf:ro
+    healthcheck:
+      # Healthy only when RabbitMQ's listeners (AMQP 5672, management 15672)
+      # accept TCP connections, not merely when the Erlang process is running.
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s   # Erlang/RabbitMQ needs time to boot
+    deploy:
+      resources:
+        limits:
+          # Hard cap enforced by Docker. RabbitMQ may not detect this limit by
+          # itself, so rabbitmq.conf sets an absolute 256 MiB memory alarm that
+          # blocks publishers well before the container reaches this cap.
+          memory: 512m
+          cpus: "1.0"
+    restart: unless-stopped
+
+# Named volumes are managed by Docker and survive `docker compose down`.
+# They are deleted only by `docker compose down -v` or `docker volume rm`.
+volumes:
+  redis-data:
+  rabbitmq-data:

@@ -1,15 +1,91 @@
 """Small, centralized application configuration."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Project root (the folder containing `app/`), so relative paths do not depend
+# on the directory a process happens to be started from.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+# Read the local, Git-ignored `.env` (shared with docker-compose.yml) so the API
+# and worker see the same Redis/RabbitMQ credentials. Real environment
+# variables take precedence over values in the file.
+load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+
+def resolve_project_path(value: str) -> Path:
+    """Turn a configured path into an absolute path anchored at the project root.
+
+    Called by `Settings` field defaults with a path string from the environment
+    or a default; returns absolute paths unchanged and resolves relative ones
+    against `PROJECT_ROOT`, so the API and worker processes share one folder.
+    """
+    path = Path(value)
+    return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
+
+
+def env_int(name: str, default: int) -> int:
+    """Read a positive integer setting from the environment.
+
+    Called by `Settings` field defaults with a variable name and default;
+    returns the parsed value or raises `ValueError` with the variable name so a
+    typo in `.env` fails clearly at startup.
+    """
+    raw_value = os.getenv(name)
+    if raw_value is None or raw_value.strip() == "":
+        return default
+    try:
+        value = int(raw_value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw_value!r}.") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be greater than zero, got {value}.")
+    return value
 
 
 @dataclass(frozen=True)
 class Settings:
-    """Settings that can be overridden through environment variables."""
+    """Settings that can be overridden through environment variables.
+
+    Password fields use `repr=False` so printing or logging settings never
+    reveals credentials.
+    """
 
     app_name: str = os.getenv("APP_NAME", "Miniature ML Model Serving Platform")
     app_version: str = os.getenv("APP_VERSION", "0.1.0")
+
+    # M2: folder shared by the API (writes uploads) and the worker (reads them).
+    image_storage_dir: Path = resolve_project_path(
+        os.getenv("IMAGE_STORAGE_DIR", "data/images")
+    )
+
+    # M2: job submission limits and lifetimes.
+    max_upload_bytes: int = env_int("MAX_UPLOAD_BYTES", 10 * 1024 * 1024)
+    job_ttl_seconds: int = env_int("JOB_TTL_SECONDS", 3600)
+    job_max_attempts: int = env_int("JOB_MAX_ATTEMPTS", 3)
+    job_lease_seconds: int = env_int("JOB_LEASE_SECONDS", 120)
+
+    # M2: Redis (job records). Defaults match docker-compose.yml.
+    redis_host: str = os.getenv("REDIS_HOST", "127.0.0.1")
+    redis_port: int = env_int("REDIS_PORT", 6379)
+    redis_db: int = int(os.getenv("REDIS_DB", "0"))
+    redis_password: str = field(default=os.getenv("REDIS_PASSWORD", ""), repr=False)
+    redis_timeout_seconds: int = env_int("REDIS_TIMEOUT_SECONDS", 2)
+
+    # M2: RabbitMQ (job queue). Defaults match docker-compose.yml.
+    rabbitmq_host: str = os.getenv("RABBITMQ_HOST", "127.0.0.1")
+    rabbitmq_port: int = env_int("RABBITMQ_PORT", 5672)
+    rabbitmq_vhost: str = os.getenv("RABBITMQ_VHOST", "/")
+    rabbitmq_user: str = os.getenv("RABBITMQ_USER", "")
+    rabbitmq_password: str = field(default=os.getenv("RABBITMQ_PASSWORD", ""), repr=False)
+    rabbitmq_connect_timeout_seconds: int = env_int("RABBITMQ_CONNECT_TIMEOUT_SECONDS", 3)
+    publish_confirm_timeout_seconds: int = env_int("PUBLISH_CONFIRM_TIMEOUT_SECONDS", 5)
+    job_exchange: str = os.getenv("JOB_EXCHANGE", "ml.jobs")
+    job_queue: str = os.getenv("JOB_QUEUE", "ml.jobs.image_classification")
+    job_routing_key: str = os.getenv("JOB_ROUTING_KEY", "image_classification")
 
 
 settings = Settings()

@@ -16,6 +16,9 @@ ENV/
 .env.*
 !.env.example
 
+# Runtime data (uploaded job images shared by the API and worker)
+/data/
+
 # Generated model artifacts
 *.onnx
 *.pt

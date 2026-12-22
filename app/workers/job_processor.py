@@ -1,0 +1,281 @@
+"""Per-message decision logic for the inference worker, independent of RabbitMQ.
+
+`JobProcessor.process` takes one raw message body and returns a `Decision`
+(ACK, REQUEUE after a delay, or REJECT). The RabbitMQ consumer in
+`inference_worker.py` only carries that decision out, so every rule here can be
+unit-tested with fakes.
+
+Safety rule: ACK is returned only after the job's final state is persisted in
+Redis, or Redis shows there is nothing left for this message to do.
+"""
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+import logging
+from typing import Protocol
+from uuid import UUID, uuid4
+
+from pydantic import ValidationError
+
+from app.schemas.job import JobMessage
+from app.schemas.prediction import PredictionItem
+from app.services.image_preprocessing import InvalidImageError
+from app.services.image_storage import (
+    ImageNotFoundError,
+    ImageStorageError,
+    InvalidImageRefError,
+    LocalImageStorage,
+)
+from app.services.inference_service import InferenceService
+from app.services.job_service import utc_now
+from app.services.job_store import ClaimOutcome, ClaimResult, JobStoreError, TransitionOutcome
+
+logger = logging.getLogger(__name__)
+
+# Public error messages stored on FAILED jobs (details stay in worker logs).
+ERROR_IMAGE_MISSING = "Job image is no longer available."
+ERROR_IMAGE_INVALID = "Uploaded image could not be decoded."
+ERROR_ATTEMPTS_EXHAUSTED = "Job failed after the maximum number of attempts."
+
+
+class Action(StrEnum):
+    """What the consumer must do with the RabbitMQ message."""
+
+    ACK = "ACK"  # Done: remove the message from the queue.
+    REQUEUE = "REQUEUE"  # Wait `delay_seconds`, then NACK with requeue=True.
+    REJECT = "REJECT"  # Malformed message: reject without requeue (DLQ in M3).
+
+
+@dataclass(frozen=True)
+class Decision:
+    """The processor's verdict for one delivery, with a reason for logs."""
+
+    action: Action
+    reason: str
+    delay_seconds: float = 0.0
+
+
+class WorkerJobStore(Protocol):
+    """The Redis operations the worker needs (real `JobStore` or a test fake)."""
+
+    async def claim(
+        self,
+        job_id: UUID,
+        *,
+        token: str,
+        lease_seconds: int,
+        max_attempts: int,
+        now: datetime,
+        exhausted_error: str,
+    ) -> ClaimResult:
+        """Atomically claim one attempt, or report why it cannot be claimed."""
+
+    async def complete(
+        self, job_id: UUID, *, token: str, predictions: list[PredictionItem], now: datetime
+    ) -> TransitionOutcome:
+        """Persist predictions and mark the job COMPLETED."""
+
+    async def fail(self, job_id: UUID, *, token: str, error: str, now: datetime) -> TransitionOutcome:
+        """Mark the job FAILED with a public error message."""
+
+    async def release_for_retry(
+        self, job_id: UUID, *, token: str, error: str, now: datetime
+    ) -> TransitionOutcome:
+        """Return the job to QUEUED so a later delivery can retry it."""
+
+
+class JobProcessor:
+    """Turn one job message into a persisted result and an ACK/NACK decision."""
+
+    def __init__(
+        self,
+        *,
+        store: WorkerJobStore,
+        storage: LocalImageStorage,
+        inference_service: InferenceService,
+        max_attempts: int,
+        lease_seconds: int,
+        retry_delay_seconds: float = 2.0,
+        busy_delay_seconds: float = 5.0,
+        store_unavailable_delay_seconds: float = 5.0,
+        clock: Callable[[], datetime] = utc_now,
+        token_factory: Callable[[], str] = lambda: uuid4().hex,
+    ) -> None:
+        """Wire the worker's collaborators and retry timing.
+
+        Called by the worker entry point (or tests with fakes). The retry delay
+        grows with the attempt number (2 s, 4 s, ...). `clock` and
+        `token_factory` are injectable for predictable tests.
+        """
+        self.store = store
+        self.storage = storage
+        self.inference_service = inference_service
+        self.max_attempts = max_attempts
+        self.lease_seconds = lease_seconds
+        self.retry_delay_seconds = retry_delay_seconds
+        self.busy_delay_seconds = busy_delay_seconds
+        self.store_unavailable_delay_seconds = store_unavailable_delay_seconds
+        self.clock = clock
+        self.token_factory = token_factory
+
+    async def process(self, body: bytes) -> Decision:
+        """Validate, claim, run inference, persist, and decide the message's fate.
+
+        Called by the RabbitMQ consumer with a raw message body; returns the
+        `Decision` to carry out. Never raises for expected failures.
+        """
+        try:
+            message = JobMessage.model_validate_json(body)
+        except ValidationError:
+            logger.error("Rejecting malformed job message (%d bytes).", len(body))
+            return Decision(Action.REJECT, "malformed message")
+
+        token = self.token_factory()
+        try:
+            claim = await self.store.claim(
+                message.job_id,
+                token=token,
+                lease_seconds=self.lease_seconds,
+                max_attempts=self.max_attempts,
+                now=self.clock(),
+                exhausted_error=ERROR_ATTEMPTS_EXHAUSTED,
+            )
+        except JobStoreError:
+            logger.warning("Job %s: Redis unavailable at claim; requeueing.", message.job_id)
+            return self._store_unavailable()
+
+        if claim.outcome is not ClaimOutcome.CLAIMED:
+            return await self._handle_unclaimed(message, claim)
+
+        logger.info("Job %s: attempt %d/%d started.", message.job_id, claim.attempts, self.max_attempts)
+        try:
+            image_bytes = await asyncio.to_thread(self.storage.read, message.image_ref)
+            predictions = await asyncio.to_thread(self.inference_service.predict, image_bytes)
+        except (ImageNotFoundError, InvalidImageRefError):
+            logger.error("Job %s: image missing; failing permanently.", message.job_id)
+            return await self._fail(message, token, ERROR_IMAGE_MISSING)
+        except InvalidImageError:
+            logger.error("Job %s: image undecodable; failing permanently.", message.job_id)
+            return await self._fail(message, token, ERROR_IMAGE_INVALID)
+        except Exception as exc:  # Temporary: storage I/O, inference runtime errors, etc.
+            logger.warning("Job %s: attempt %d failed: %r", message.job_id, claim.attempts, exc)
+            return await self._retry_or_fail(message, token, claim.attempts, exc)
+
+        items = [PredictionItem(label=item.label, score=item.score) for item in predictions]
+        return await self._complete(message, token, items)
+
+    async def _handle_unclaimed(self, message: JobMessage, claim: ClaimResult) -> Decision:
+        """Decide what to do when this delivery could not claim the job.
+
+        Called by `process` with the message and a non-CLAIMED result. MISSING,
+        FINISHED and EXHAUSTED leave nothing to do (the image is removed and the
+        message ACKed); BUSY means another worker holds a valid lease, so the
+        message is requeued, never dropped, in case that worker crashes.
+        """
+        if claim.outcome is ClaimOutcome.BUSY:
+            logger.info("Job %s: another worker holds the lease; deferring.", message.job_id)
+            return Decision(Action.REQUEUE, "lease held by another worker", self.busy_delay_seconds)
+
+        reasons = {
+            ClaimOutcome.MISSING: "record expired or removed",
+            ClaimOutcome.FINISHED: "duplicate delivery of a finished job",
+            ClaimOutcome.EXHAUSTED: "attempts exhausted; marked FAILED",
+        }
+        logger.info("Job %s: %s; acknowledging.", message.job_id, reasons[claim.outcome])
+        await self._delete_image_quietly(message)
+        return Decision(Action.ACK, reasons[claim.outcome])
+
+    async def _complete(self, message: JobMessage, token: str, items: list[PredictionItem]) -> Decision:
+        """Persist predictions as COMPLETED, then allow the ACK.
+
+        Called by `process` after successful inference. If Redis fails, the
+        message is requeued, not ACKed, so the result can be recomputed.
+        """
+        try:
+            outcome = await self.store.complete(
+                message.job_id, token=token, predictions=items, now=self.clock()
+            )
+        except JobStoreError:
+            logger.warning("Job %s: could not store result; requeueing.", message.job_id)
+            return self._store_unavailable()
+        return await self._after_transition(message, outcome, "completed")
+
+    async def _fail(self, message: JobMessage, token: str, error: str) -> Decision:
+        """Persist a FAILED state with a public error, then allow the ACK.
+
+        Called by `process` for permanent errors and by `_retry_or_fail` on the
+        last attempt. If Redis fails, the message is requeued, not ACKed.
+        """
+        try:
+            outcome = await self.store.fail(message.job_id, token=token, error=error, now=self.clock())
+        except JobStoreError:
+            logger.warning("Job %s: could not store failure; requeueing.", message.job_id)
+            return self._store_unavailable()
+        return await self._after_transition(message, outcome, "failed")
+
+    async def _retry_or_fail(
+        self, message: JobMessage, token: str, attempt: int, exc: Exception
+    ) -> Decision:
+        """Handle a temporary error: fail on the last attempt, otherwise retry.
+
+        Called by `process` with the attempt number just used. Before the
+        message is requeued the job goes back to QUEUED in Redis, so the next
+        delivery can claim it immediately instead of waiting for the lease.
+        """
+        if attempt >= self.max_attempts:
+            return await self._fail(message, token, ERROR_ATTEMPTS_EXHAUSTED)
+        try:
+            outcome = await self.store.release_for_retry(
+                message.job_id, token=token, error=type(exc).__name__, now=self.clock()
+            )
+        except JobStoreError:
+            # The lease stays in place; a later delivery claims it once it expires.
+            logger.warning("Job %s: could not release for retry; requeueing.", message.job_id)
+            return self._store_unavailable()
+        if outcome is TransitionOutcome.OK:
+            delay = self.retry_delay_seconds * attempt
+            return Decision(Action.REQUEUE, f"temporary error, retry after attempt {attempt}", delay)
+        return await self._after_transition(message, outcome, "released")
+
+    async def _after_transition(
+        self, message: JobMessage, outcome: TransitionOutcome, verb: str
+    ) -> Decision:
+        """Turn a persisted (or pre-empted) state change into an ACK.
+
+        Called after `complete`, `fail` or `release_for_retry`. The image is
+        deleted unless the lease was lost, because then another worker owns
+        the job and still needs the image. Every outcome ends in ACK: either our
+        state is saved, or Redis shows another delivery is responsible.
+        """
+        if outcome is TransitionOutcome.LEASE_LOST:
+            logger.warning("Job %s: lease lost to another worker; leaving the job to it.", message.job_id)
+            return Decision(Action.ACK, "lease lost to another delivery")
+        await self._delete_image_quietly(message)
+        if outcome is TransitionOutcome.OK:
+            logger.info("Job %s: %s.", message.job_id, verb)
+            return Decision(Action.ACK, verb)
+        logger.info("Job %s: %s; acknowledging.", message.job_id, outcome.value.lower())
+        return Decision(Action.ACK, outcome.value.lower())
+
+    def _store_unavailable(self) -> Decision:
+        """Build the decision used whenever Redis cannot be updated.
+
+        Called by the methods above; returns REQUEUE with the configured delay.
+        The message is never ACKed because the job's state is not persisted.
+        """
+        return Decision(Action.REQUEUE, "Redis unavailable", self.store_unavailable_delay_seconds)
+
+    async def _delete_image_quietly(self, message: JobMessage) -> None:
+        """Remove a job's image once it is no longer needed; never raises.
+
+        Called when a job is finished or abandoned. Deletion is idempotent and
+        failures are only logged (leaving an orphaned file), because the job's
+        state is already decided.
+        """
+        try:
+            await asyncio.to_thread(self.storage.delete, message.image_ref)
+        except (ImageStorageError, InvalidImageRefError):
+            logger.warning("Job %s: could not delete image.", message.job_id, exc_info=True)

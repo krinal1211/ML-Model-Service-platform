@@ -7,10 +7,15 @@ import logging
 from fastapi import FastAPI
 
 from app.api.routes.health import router as health_router
+from app.api.routes.jobs import router as jobs_router
 from app.api.routes.prediction import router as prediction_router
 from app.core.config import settings
 from app.models.image_classification_model import MobileNetV2Classifier
+from app.services.image_storage import LocalImageStorage
 from app.services.inference_service import InferenceService
+from app.services.job_queue import create_job_publisher
+from app.services.job_service import JobService
+from app.services.job_store import JobStore, create_redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -23,11 +28,27 @@ def create_inference_service() -> InferenceService:
     return InferenceService(MobileNetV2Classifier())
 
 
+def create_job_service() -> JobService:
+    """Build the asynchronous job-submission service from settings.
+
+    Called by lifespan with no input; returns a `JobService` for app state and
+    the jobs route. No network I/O happens here: Redis and RabbitMQ connect on
+    first use, so `/health` and `/v1/predict` keep working when they are down.
+    """
+    return JobService(
+        storage=LocalImageStorage(settings.image_storage_dir),
+        store=JobStore(create_redis_client(settings), settings.job_ttl_seconds),
+        publisher=create_job_publisher(settings),
+        max_upload_bytes=settings.max_upload_bytes,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Manage the inference service for one FastAPI application lifetime.
+    """Manage the inference and job services for one FastAPI application lifetime.
 
-    Called by FastAPI with the app; stores the service before serving, yields, then clears it at shutdown.
+    Called by FastAPI with the app; stores both services before serving, yields,
+    then closes the job service's connections and clears both at shutdown.
     """
     try:
         app.state.inference_service = create_inference_service()
@@ -37,9 +58,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "Application startup failed because the inference service could not initialize."
         ) from exc
 
-    yield
+    job_service = create_job_service()
+    app.state.job_service = job_service
 
-    app.state.inference_service = None
+    try:
+        yield
+    finally:
+        await job_service.close()
+        app.state.job_service = None
+        app.state.inference_service = None
 
 app = FastAPI(
     title=settings.app_name,
@@ -50,3 +77,4 @@ app = FastAPI(
 
 app.include_router(health_router)
 app.include_router(prediction_router)
+app.include_router(jobs_router)

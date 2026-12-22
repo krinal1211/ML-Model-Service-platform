@@ -10,3 +10,8 @@ python-multipart>=0.0.9,<1.0
 torch==2.14.1
 torchvision==0.29.1
 Pillow>=10,<14
+
+# M2: asynchronous jobs (Redis job records, RabbitMQ queue, .env loading).
+redis>=8.2,<9
+aio-pika>=10.2,<11
+python-dotenv>=1.2,<2

@@ -1,44 +1,70 @@
 # Miniature Distributed ML Model Serving Platform
 
-A local-first M.Tech CSE project that will grow into a miniature distributed machine-learning inference platform. The target is CPU-based development on Windows 11 with an Intel i5-10300H and 8 GB RAM.
+A local-first M.Tech CSE project that is growing into a miniature distributed machine-learning inference platform. The target is CPU-based development on Windows 11 with an Intel i5-10300H and 8 GB RAM, with no paid cloud services.
 
 ## Implementation status
 
 - **M0 complete:** modular FastAPI application and `GET /health` endpoint.
 - **M1 Part 1 complete:** standalone MobileNetV2 image classifier and image preprocessing.
-- **M1 Part 2 complete locally:** `POST /v1/predict` uploads an image and returns predictions from the existing classifier. The model is initialized once during FastAPI lifespan startup.
-- **Not implemented:** queues, distributed workers, dynamic batching, result storage, recovery, monitoring, autoscaling, Docker, or Kubernetes.
+- **M1 Part 2 complete:** synchronous `POST /v1/predict`; the model is initialized once during FastAPI lifespan startup.
+- **M2 complete:** asynchronous jobs. `POST /v1/jobs` stores the image, records the job in Redis and queues it in RabbitMQ; a separate worker process runs the same MobileNetV2 code and stores the result; `GET /v1/jobs/{job_id}` returns status and predictions. Includes atomic job claiming, three-attempt retries, duplicate-delivery handling and worker-crash recovery.
+- **Not implemented yet:** job scheduler, gRPC, dynamic batching, rate limiting, dead-letter queue, heartbeats, monitoring, autoscaling, containerized API/worker, Kubernetes.
 
-## Initial architecture
-
-The ASGI server loads `app.main:app`. During FastAPI lifespan startup, the entry point initializes one classifier and stores an `InferenceService` on `app.state`. The prediction route receives that service through dependency injection. The existing health route remains independent of inference.
+## Architecture
 
 ```text
-HTTP client -> Uvicorn -> FastAPI app
-  -> GET /health -> health response -> JSON
-  -> POST /v1/predict -> UploadFile -> inference service -> existing preprocessing and classifier -> response -> JSON
+                      ┌──────────── synchronous (M1) ────────────┐
+HTTP client ─▶ FastAPI ─ POST /v1/predict ─▶ InferenceService ─▶ MobileNetV2 ─▶ JSON
+                │
+                │ asynchronous (M2)
+                ├─ POST /v1/jobs ──▶ 1. save image ─────▶ data/images/<job_id>.<ext>
+                │                    2. record QUEUED ──▶ Redis   job:<job_id>  (TTL 1 h)
+                │                    3. publish + confirm ▶ RabbitMQ ml.jobs ─▶ ml.jobs.image_classification
+                │                    ◀─ 202 {job_id, status_url}
+                │
+                │                         Worker process (python -m app.workers.inference_worker)
+                │                           consume (prefetch=1) ─▶ claim in Redis (attempt +1, 120 s lease)
+                │                           ─▶ read image ─▶ same InferenceService + MobileNetV2
+                │                           ─▶ store COMPLETED + predictions ─▶ delete image ─▶ ACK
+                │
+                └─ GET /v1/jobs/{job_id} ─▶ Redis ─▶ status, predictions or error
 ```
+
+FastAPI and the worker run as two separate processes from the same `.venv` and share the `data/images` folder. Redis and RabbitMQ run in Docker Compose. Design details, failure handling and the Redis/RabbitMQ contracts are in [docs/architecture.md](docs/architecture.md).
 
 ## Folder structure
 
 ```text
 app/
-  api/routes/       Health and image prediction endpoints
-  core/             Shared configuration
+  api/routes/
+    health.py         GET /health
+    prediction.py     POST /v1/predict (synchronous)
+    jobs.py           POST /v1/jobs and GET /v1/jobs/{job_id}
+  core/
+    config.py         Settings from environment variables and .env
+    media_types.py    Supported image types and image-reference naming
   models/
-    image_classification_model.py  Reused model and top-five inference
-  schemas/          Pydantic API models
-    prediction.py   Prediction response validation
+    image_classification_model.py   MobileNetV2 loading and top-five inference
+  schemas/
+    prediction.py     Prediction response models
+    job.py            Job status, API responses and the queue message
   services/
-    image_preprocessing.py         Image validation and transforms
-    inference_service.py           Reuses the classifier for API requests
-  main.py           FastAPI application entry point
-tests/
-  test_health.py
-  test_image_classification.py     Isolated M1 preprocessing/inference tests
-docs/               Project design notes (for future milestones)
-requirements.txt    Python dependencies
-README.md           Project guide
+    image_preprocessing.py   Image validation and official transforms
+    inference_service.py     Shared classifier adapter (API and worker)
+    image_storage.py         Atomic local image storage shared by API and worker
+    job_store.py             Redis job records and atomic Lua state changes
+    job_queue.py             RabbitMQ topology and confirmed publishing
+    job_service.py           Job submission and status lookup
+  workers/
+    job_processor.py         Per-message claim / ACK / retry decisions
+    inference_worker.py      RabbitMQ consumer and worker entry point
+  main.py             FastAPI application and lifespan
+tests/                Unit tests (fakes) and Redis/RabbitMQ integration tests
+docs/architecture.md  Architecture and design decisions
+docker-compose.yml    Redis and RabbitMQ for local development
+rabbitmq.conf         RabbitMQ memory alarm (256 MiB)
+.env.example          Template for local credentials and optional settings
+requirements.txt      Python dependencies
 ```
 
 ## M1 Part 1: standalone image inference
@@ -82,7 +108,7 @@ for prediction in predictions:
     print(prediction.label, f"{prediction.score:.4f}")
 ```
 
-### M1 Part 2: FastAPI prediction endpoint
+## M1 Part 2: synchronous prediction endpoint
 
 `POST /v1/predict` accepts one multipart form field named `file`. Supported media types are JPEG, PNG, WebP, GIF, BMP, and TIFF. The route checks the declared media type, while the existing Pillow preprocessing decodes the content so a renamed or malformed file is rejected.
 
@@ -101,13 +127,55 @@ Unsupported media types return HTTP 415, invalid image contents return HTTP 400,
 
 `UploadFile` represents a multipart upload as a spooled temporary file. Small uploads can stay in memory and larger uploads can spill to disk. The synchronous route reads it and runs CPU inference in FastAPI's worker thread pool.
 
-To try the endpoint in Swagger UI, start the server, open <http://127.0.0.1:8000/docs>, expand **POST /v1/predict**, select **Try it out**, choose an image in the `file` field, and click **Execute**. The response body contains up to five `label` and `score` pairs. You can also send the same multipart request with `curl.exe -F file=@C:/path/to/image.jpg http://127.0.0.1:8000/v1/predict`.
+## M2: asynchronous job processing
+
+### Why
+
+With `/v1/predict` the client waits while the model runs, and every request occupies a server thread. With jobs, FastAPI only validates and records the request, returns a job ID immediately (HTTP 202), and a separate worker process does the CPU-heavy work. Workers can be stopped, restarted or added without losing accepted jobs.
+
+### Endpoints
+
+| Endpoint | Purpose | Responses |
+|---|---|---|
+| `POST /v1/jobs` | Submit one image (multipart field `file`, max 10 MB) | **202** `{"job_id", "status": "QUEUED", "status_url"}` + `Location` header · 400 empty/invalid image · 413 too large · 415 unsupported type · 503 storage/Redis/RabbitMQ unavailable (503 with `job_id` if the queue outcome is unknown) |
+| `GET /v1/jobs/{job_id}` | Read status and result | **200** `JobStatusResponse` · 404 unknown or expired · 422 not a UUID · 503 Redis unavailable · 500 corrupt record |
+| `POST /v1/predict` | Synchronous prediction (unchanged) | as in M1 |
+| `GET /health` | Liveness (unchanged; does not check Redis/RabbitMQ) | 200 `{"status": "ok"}` |
+
+Example completed job:
+
+```json
+{
+  "job_id": "efbd79f7-be52-489a-be05-dd14442cb10a",
+  "status": "COMPLETED",
+  "created_at": "2026-12-22T06:43:22.826563Z",
+  "updated_at": "2026-12-22T06:43:23.078051Z",
+  "predictions": [{"label": "pinwheel", "score": 0.0606}, {"label": "television", "score": 0.0235}],
+  "error": null
+}
+```
+
+`predictions` is present only for COMPLETED jobs and `error` only for FAILED jobs. Internal fields (attempt count, lease, image reference) are never returned.
+
+### Job lifecycle
+
+```text
+QUEUED ──claim──▶ PROCESSING ──success──▶ COMPLETED
+   ▲                  │
+   └── temporary ─────┤  (attempts 1–2: back to QUEUED, retried after 2 s / 4 s)
+       error          └──permanent error or 3rd failed attempt──▶ FAILED
+```
+
+- Job IDs are random UUID4 values created by the API.
+- An attempt is counted when a worker **claims** the job, so a worker crash also uses an attempt. After three attempts the job is FAILED.
+- Permanent errors (image missing, image undecodable) fail immediately without retry.
+- Records expire one hour after their last update (`JOB_TTL_SECONDS`); afterwards `GET` returns 404.
 
 ## Requirements
 
-- Windows 11
+- Windows 11 with WSL2 (Ubuntu) and Docker Desktop (for Redis and RabbitMQ)
 - Python 3.11 or newer
-- Git (for version control)
+- Git
 
 ## Installation (Windows Command Prompt)
 
@@ -123,15 +191,52 @@ python -m pip install -r requirements.txt
 
 Python 3.11 is supported by PyTorch on Windows. The PyTorch and Torchvision versions above are a matched pair, and this install selects CPU-only wheels, so CUDA is not required. The pretrained MobileNetV2 weights are downloaded on the first real model initialization (about 13.6 MB) and cached locally. ([PyTorch Windows installation guidance](https://pytorch.org/get-started/locally/), [official CPU wheel version pair](https://pytorch.org/get-started/previous-versions/))
 
-## Run the application
+## Configuration
 
-With the virtual environment active:
+Create your local `.env` from the template and replace the placeholder passwords (avoid `$` in values):
 
 ```cmd
-python -m uvicorn app.main:app --reload
+copy .env.example .env
 ```
 
-Open <http://127.0.0.1:8000/health>. The expected response is `{"status":"ok"}`. Interactive API documentation is at <http://127.0.0.1:8000/docs>.
+`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (upload limit, TTL, attempts, lease, hosts, queue names) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized.
+
+## Run the platform
+
+1. **Start Redis and RabbitMQ** (from the Ubuntu/WSL terminal, in the project folder):
+
+   ```bash
+   cd /mnt/e/projects/ML_model_serving_platform
+   docker compose up -d
+   docker compose ps          # both services should show "(healthy)"
+   ```
+
+   Ports are bound to `127.0.0.1` only. RabbitMQ's management UI is at <http://127.0.0.1:15672>. Data lives in the named volumes `ml-serving_redis-data` and `ml-serving_rabbitmq-data`; `docker compose down` keeps them, `docker compose down -v` deletes them.
+
+2. **Start the API** (Command Prompt, virtual environment active):
+
+   ```cmd
+   python -m uvicorn app.main:app
+   ```
+
+3. **Start a worker** (a second Command Prompt, virtual environment active):
+
+   ```cmd
+   python -m app.workers.inference_worker
+   ```
+
+   It logs `Worker consuming from 'ml.jobs.image_classification' (prefetch=1)`. More workers can be started the same way (each loads its own model, about 340 MB RAM). Ctrl+C stops a worker; a job it was processing is returned to the queue by RabbitMQ.
+
+4. **Try it** (Command Prompt):
+
+   ```cmd
+   curl.exe -F "file=@C:/path/to/image.jpg;type=image/jpeg" http://127.0.0.1:8000/v1/jobs
+   curl.exe http://127.0.0.1:8000/v1/jobs/<job_id>
+   ```
+
+   Swagger UI at <http://127.0.0.1:8000/docs> also exposes all endpoints.
+
+The API starts even when Redis or RabbitMQ are down: `/health` and `/v1/predict` keep working and `/v1/jobs` returns 503 until the services are back (no restart needed).
 
 ## Run tests
 
@@ -139,4 +244,25 @@ Open <http://127.0.0.1:8000/health>. The expected response is `{"status":"ok"}`.
 python -m pytest -q
 ```
 
-The tests send an in-process HTTP request to `/health` and exercise image preprocessing and prediction result structure. Prediction tests inject a fake model, so running pytest does not download the pretrained weights. No separate server is needed for pytest.
+- Unit tests use in-memory fakes for Redis and RabbitMQ and a tiny fake network for MobileNetV2, so they need neither Docker nor the pretrained weights.
+- `tests/test_job_infrastructure_integration.py` runs against the real Redis and RabbitMQ when they are reachable, using temporary keys and queues that it removes. Its tests that need the services are skipped automatically when they are down; the three tests that check behaviour against an unreachable server (a closed local port) always run.
+
+## Verified end-to-end behaviour (M2.5)
+
+Run on 2026-12-22 with both containers, the API and one worker running from `.venv` at the same time (API ≈ 343 MB, worker ≈ 337 MB RAM):
+
+- `POST /v1/jobs` returned 202; the first `GET` (≈ 250 ms later) returned COMPLETED with top-five predictions **identical** to `POST /v1/predict` for the same image.
+- Redis held `status=COMPLETED`, `attempts=1`, the result JSON and a TTL of ~3600 s; the queue had 0 ready / 0 unacked messages; the image was deleted from `data/images`.
+- **Worker-crash recovery:** with the worker stopped, a dedicated test job was claimed by a helper process that then killed itself without ACK. RabbitMQ requeued the message automatically (Redis: PROCESSING, attempt 1). A restarted worker deferred it while the dead process's 120 s lease was valid, claimed it as attempt 2 four seconds after the lease expired, and completed it. Recovery took about 2 minutes; no data was lost.
+- `/health`, `/v1/predict`, 404 for unknown jobs and 422 for invalid IDs were confirmed on the live server.
+
+## Known limitations
+
+- **Crash recovery waits for the lease:** a job held by a crashed worker is retried only after its 120 s lease expires (heartbeats are planned for M3).
+- **At-least-once processing:** after a crash or lease takeover, inference can run more than once; results are identical, so this only costs CPU.
+- **Retry delays block the worker:** with prefetch=1, a worker waiting 2–5 s before requeueing takes no other job. Delayed retry queues and a dead-letter queue are planned for M3.
+- **Malformed queue messages are dropped** (rejected without requeue) until a dead-letter queue exists.
+- **Stuck or orphaned data after rare crashes:** a job can remain QUEUED until its TTL if the API crashes between writing Redis and publishing (or the publish outcome stays unknown); an image file can be left behind after some crash sequences. No cleanup task exists yet.
+- **Backlogs longer than the TTL** lose jobs: an expired record makes the worker drop the message, and `GET` returns 404.
+- **Single machine only:** image sharing uses a local folder; multiple hosts would need shared network storage.
+- **`/health` is liveness only;** it does not report Redis or RabbitMQ status.
