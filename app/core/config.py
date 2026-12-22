@@ -87,5 +87,14 @@ class Settings:
     job_queue: str = os.getenv("JOB_QUEUE", "ml.jobs.image_classification")
     job_routing_key: str = os.getenv("JOB_ROUTING_KEY", "image_classification")
 
+    # M3.1: dead-lettering. Messages the worker rejects (permanent failures,
+    # malformed bodies) are routed by RabbitMQ to this exchange and queue.
+    job_dead_letter_exchange: str = os.getenv("JOB_DEAD_LETTER_EXCHANGE", "ml.jobs.dlx")
+    job_dead_letter_queue: str = os.getenv("JOB_DEAD_LETTER_QUEUE", "ml.jobs.dead")
+    job_dead_letter_routing_key: str = os.getenv(
+        "JOB_DEAD_LETTER_ROUTING_KEY", "image_classification.dead"
+    )
+    job_dead_letter_max_length: int = env_int("JOB_DEAD_LETTER_MAX_LENGTH", 10000)
+
 
 settings = Settings()

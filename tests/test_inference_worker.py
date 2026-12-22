@@ -19,6 +19,7 @@ from app.schemas.job import JobMessage
 from app.services.image_preprocessing import InvalidImageError
 from app.services.image_storage import LocalImageStorage
 from app.services.inference_service import InferenceService, InferenceServiceError
+from app.services.job_queue import JobTopologyMismatchError
 from app.services.job_store import JobStoreError
 import app.workers.inference_worker as worker_module
 from app.workers.inference_worker import PREFETCH_COUNT, handle_delivery
@@ -262,8 +263,8 @@ def test_crashed_worker_job_is_reclaimed_after_lease_expires(tmp_path: Path) -> 
 def test_attempts_exhausted_by_crashes_fail_without_running(tmp_path: Path) -> None:
     """Verify a job that crashed workers three times is failed, not run a fourth time.
 
-    Called by pytest with an expired third attempt; asserts ACK, FAILED with
-    the exhaustion error, no inference and the image removed.
+    Called by pytest with an expired third attempt; asserts REJECT (dead
+    letter), FAILED with the exhaustion error, no inference and the image removed.
     """
     processor, store, _storage, inference = build(
         tmp_path, status="PROCESSING", attempts=3, lease_token="crashed", lease_expires_at=-1.0
@@ -272,7 +273,7 @@ def test_attempts_exhausted_by_crashes_fail_without_running(tmp_path: Path) -> N
     decision = run(processor)
 
     record = store.records[JOB_ID]
-    assert decision.action is Action.ACK
+    assert decision.action is Action.REJECT
     assert (record["status"], record["error"]) == ("FAILED", ERROR_ATTEMPTS_EXHAUSTED)
     assert inference.classifier.model.calls == 0 and not image_exists(tmp_path)
 
@@ -309,14 +310,15 @@ def test_lost_lease_acks_but_keeps_image_for_new_owner(tmp_path: Path) -> None:
 def test_missing_image_fails_permanently(tmp_path: Path) -> None:
     """Verify a job whose image file is gone is FAILED immediately (no retry).
 
-    Called by pytest; asserts ACK, FAILED with the public message, one attempt.
+    Called by pytest; asserts REJECT (dead letter), FAILED with the public
+    message, one attempt.
     """
     processor, store, _storage, _inference = build(tmp_path, with_image=False)
 
     decision = run(processor)
 
     record = store.records[JOB_ID]
-    assert decision.action is Action.ACK
+    assert decision.action is Action.REJECT
     assert (record["status"], record["error"], record["attempts"]) == ("FAILED", ERROR_IMAGE_MISSING, 1)
 
 
@@ -324,14 +326,14 @@ def test_undecodable_image_fails_permanently(tmp_path: Path) -> None:
     """Verify an image the existing preprocessing rejects is FAILED, not retried.
 
     Called by pytest with corrupt stored bytes and the real inference service;
-    asserts ACK, FAILED with the public message and the image removed.
+    asserts REJECT (dead letter), FAILED with the public message and the image removed.
     """
     processor, store, storage, _inference = build(tmp_path, with_image=False)
     (tmp_path / f"{JOB_ID}.png").write_bytes(b"corrupt")
 
     decision = run(processor)
 
-    assert decision.action is Action.ACK
+    assert decision.action is Action.REJECT
     assert (store.records[JOB_ID]["status"], store.records[JOB_ID]["error"]) == ("FAILED", ERROR_IMAGE_INVALID)
     assert not image_exists(tmp_path)
 
@@ -344,7 +346,7 @@ def test_temporary_errors_retry_with_backoff_then_fail_on_third_attempt(tmp_path
 
     Called by pytest with an inference fake that always fails; asserts the
     growing delays (2 s, 4 s), QUEUED with `last_error` between attempts, and
-    FAILED + ACK + image removed after the third attempt.
+    FAILED + REJECT (dead letter) + image removed after the third attempt.
     """
     errors = [InferenceServiceError("boom")] * 3
     processor, store, _storage, inference = build(tmp_path, ScriptedInference(errors))
@@ -359,7 +361,7 @@ def test_temporary_errors_retry_with_backoff_then_fail_on_third_attempt(tmp_path
 
     third = run(processor)
     record = store.records[JOB_ID]
-    assert third.action is Action.ACK
+    assert third.action is Action.REJECT
     assert (record["status"], record["error"], record["attempts"]) == ("FAILED", ERROR_ATTEMPTS_EXHAUSTED, 3)
     assert inference.calls == 3 and not image_exists(tmp_path)
 
@@ -381,12 +383,12 @@ def test_temporary_error_then_success_completes_on_retry(tmp_path: Path) -> None
 def test_invalid_image_error_is_not_retried(tmp_path: Path) -> None:
     """Verify `InvalidImageError` from inference is permanent even on attempt 1.
 
-    Called by pytest with a scripted error; asserts one call and FAILED.
+    Called by pytest with a scripted error; asserts one call, FAILED and REJECT.
     """
     inference = ScriptedInference([InvalidImageError("bad")])
     processor, store, _storage, _inference = build(tmp_path, inference)
 
-    assert run(processor).action is Action.ACK
+    assert run(processor).action is Action.REJECT
     assert store.records[JOB_ID]["status"] == "FAILED" and inference.calls == 1
 
 
@@ -547,3 +549,241 @@ def test_create_job_processor_reuses_existing_classifier(monkeypatch: pytest.Mon
         assert processor.storage.root == worker_module.settings.image_storage_dir
     finally:
         asyncio.run(store.close())
+
+
+# --- M3.1: dead-letter routing of permanent failures --------------------------
+
+
+class SnapshotDelivery(FakeDelivery):
+    """Fake delivery that records the job's Redis status at the moment of each action."""
+
+    def __init__(self, body: bytes, store: FakeWorkerJobStore) -> None:
+        """Hold the body, the fake store to inspect, and an empty snapshot list.
+
+        Called by ordering tests with a message body and the processor's store.
+        """
+        super().__init__(body)
+        self.store = store
+        self.status_at_action: list[str] = []
+
+    async def ack(self) -> None:
+        """Record the stored status, then the ACK.
+
+        Called by `handle_delivery`.
+        """
+        self.status_at_action.append(self.store.records[JOB_ID]["status"])
+        await super().ack()
+
+    async def nack(self, requeue: bool = True) -> None:
+        """Record the stored status, then the NACK.
+
+        Called by `handle_delivery`.
+        """
+        self.status_at_action.append(self.store.records[JOB_ID]["status"])
+        await super().nack(requeue)
+
+    async def reject(self, requeue: bool = False) -> None:
+        """Record the stored status, then the REJECT.
+
+        Called by `handle_delivery`.
+        """
+        self.status_at_action.append(self.store.records[JOB_ID]["status"])
+        await super().reject(requeue)
+
+
+def deliver_through_consumer(processor: JobProcessor, store: FakeWorkerJobStore) -> SnapshotDelivery:
+    """Run one delivery end to end through `handle_delivery` without real sleeps.
+
+    Called by ordering tests with a processor and its store; returns the
+    delivery with its action log and status snapshots.
+    """
+    delivery = SnapshotDelivery(make_body(), store)
+
+    async def no_sleep(_seconds: float) -> None:
+        """Skip the requeue delay.
+
+        Called by `handle_delivery` before a NACK.
+        """
+
+    asyncio.run(handle_delivery(delivery, processor, sleep=no_sleep))
+    return delivery
+
+
+def test_failed_state_is_persisted_before_message_is_dead_lettered(tmp_path: Path) -> None:
+    """Verify a permanent failure is stored as FAILED before RabbitMQ sees the REJECT.
+
+    Called by pytest with a missing image; asserts exactly one
+    reject(requeue=False) and that Redis already said FAILED at that moment.
+    """
+    processor, store, _storage, _inference = build(tmp_path, with_image=False)
+
+    delivery = deliver_through_consumer(processor, store)
+
+    assert delivery.actions == [("reject", False)]
+    assert delivery.status_at_action == ["FAILED"]
+
+
+def test_redis_down_while_failing_requeues_and_never_dead_letters(tmp_path: Path) -> None:
+    """Verify a failure that cannot be stored is requeued, not sent to the DLQ.
+
+    Called by pytest with a missing image and a Redis error on `fail`; asserts
+    a NACK with requeue, no reject, and the job still PROCESSING.
+    """
+    processor, store, _storage, _inference = build(tmp_path, with_image=False)
+    store.failures["fail"] = JobStoreError("down")
+
+    delivery = deliver_through_consumer(processor, store)
+
+    assert delivery.actions == [("nack", True)]
+    assert store.records[JOB_ID]["status"] == "PROCESSING"
+
+
+def test_successful_job_is_acked_not_dead_lettered(tmp_path: Path) -> None:
+    """Verify the normal success path still ends in a plain ACK after COMPLETED.
+
+    Called by pytest; asserts one ACK and COMPLETED stored before it.
+    """
+    processor, store, _storage, _inference = build(tmp_path)
+
+    delivery = deliver_through_consumer(processor, store)
+
+    assert delivery.actions == [("ack", None)]
+    assert delivery.status_at_action == ["COMPLETED"]
+
+
+@pytest.mark.parametrize("status", ["COMPLETED", "FAILED"])
+def test_duplicate_of_finished_job_is_acked_not_dead_lettered(tmp_path: Path, status: str) -> None:
+    """Verify a duplicate delivery of a finished job (even a FAILED one) is only ACKed.
+
+    Called by pytest with each terminal status; asserts one ACK and no reject,
+    so the DLQ receives each failed job at most once.
+    """
+    processor, store, _storage, _inference = build(tmp_path, status=status, attempts=1)
+
+    delivery = deliver_through_consumer(processor, store)
+
+    assert delivery.actions == [("ack", None)]
+
+
+def test_failure_after_another_delivery_finished_is_acked(tmp_path: Path) -> None:
+    """Verify a permanent failure that loses the race to a finished job is ACKed.
+
+    Called by pytest; another delivery completes the job just before this one
+    stores FAILED, so `fail` reports ALREADY_FINISHED. Asserts ACK (not REJECT)
+    and the COMPLETED result untouched.
+    """
+    processor, store, _storage, _inference = build(tmp_path, with_image=False)
+    original_fail = store.fail
+
+    async def finished_elsewhere_then_fail(job_id, **kwargs):
+        """Simulate another delivery finishing the job first.
+
+        Called by `JobProcessor` in place of `fail`; returns its outcome.
+        """
+        store.records[job_id]["status"] = "COMPLETED"
+        return await original_fail(job_id, **kwargs)
+
+    store.fail = finished_elsewhere_then_fail
+
+    decision = run(processor)
+
+    assert decision.action is Action.ACK
+    assert store.records[JOB_ID]["status"] == "COMPLETED"
+
+
+def test_failure_after_lease_lost_is_acked_not_dead_lettered(tmp_path: Path) -> None:
+    """Verify a worker whose lease was taken over never dead-letters the job.
+
+    Called by pytest; another worker re-claims before `fail`, so it reports
+    LEASE_LOST. Asserts ACK and the new owner's PROCESSING state intact.
+    """
+    processor, store, _storage, _inference = build(tmp_path, with_image=False)
+    original_fail = store.fail
+
+    async def steal_then_fail(job_id, **kwargs):
+        """Simulate another worker re-claiming just before this one fails the job.
+
+        Called by `JobProcessor` in place of `fail`; returns its outcome.
+        """
+        store.records[job_id]["lease_token"] = "new-owner"
+        return await original_fail(job_id, **kwargs)
+
+    store.fail = steal_then_fail
+
+    decision = run(processor)
+
+    assert decision.action is Action.ACK and decision.reason == "lease lost to another delivery"
+    assert store.records[JOB_ID]["status"] == "PROCESSING"
+
+
+def test_temporary_failures_are_never_dead_lettered(tmp_path: Path) -> None:
+    """Verify attempts 1 and 2 of a temporary error keep the M2 requeue behaviour.
+
+    Called by pytest through the consumer; asserts NACK with requeue (never a
+    reject) and the job back in QUEUED for the next attempt.
+    """
+    errors = [InferenceServiceError("boom")] * 2
+    processor, store, _storage, _inference = build(tmp_path, ScriptedInference(errors))
+
+    first = deliver_through_consumer(processor, store)
+    second = deliver_through_consumer(processor, store)
+
+    assert first.actions == second.actions == [("nack", True)]
+    assert first.status_at_action == second.status_at_action == ["QUEUED"]
+
+
+class ClosableStore:
+    """Minimal store stand-in whose `close` is observable."""
+
+    def __init__(self) -> None:
+        """Start not closed.
+
+        Called by `test_run_worker_reports_topology_mismatch_and_keeps_retrying`.
+        """
+        self.closed = False
+
+    async def close(self) -> None:
+        """Mark the store closed.
+
+        Called by `run_worker` on exit.
+        """
+        self.closed = True
+
+
+def test_run_worker_reports_topology_mismatch_and_keeps_retrying(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify an incompatible existing queue is logged with the migration command.
+
+    Called by pytest; the first `consume` raises `JobTopologyMismatchError`,
+    the second stops the loop. Asserts an ERROR log naming the queue and the
+    `--if-empty` delete command, a retry (second consume), and Redis closed.
+    """
+    store = ClosableStore()
+    calls: list[int] = []
+
+    async def fake_consume(_config, _processor) -> None:
+        """Fail with a mismatch first, then stop the worker loop.
+
+        Called by `run_worker` in place of the RabbitMQ consumer.
+        """
+        calls.append(1)
+        if len(calls) == 1:
+            raise JobTopologyMismatchError(
+                "queue", "ml.jobs.image_classification", "PRECONDITION_FAILED - inequivalent arg"
+            )
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker_module, "create_job_processor", lambda _config: (FixedProcessor(), store))
+    monkeypatch.setattr(worker_module, "consume", fake_consume)
+    monkeypatch.setattr(worker_module, "RECONNECT_DELAY_SECONDS", 0)
+
+    with caplog.at_level("ERROR", logger=worker_module.__name__):
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(worker_module.run_worker(worker_module.settings))
+
+    errors = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert "ml.jobs.image_classification" in errors[0]
+    assert "rabbitmqctl delete_queue ml.jobs.image_classification --if-empty" in errors[0]
+    assert len(calls) == 2 and store.closed

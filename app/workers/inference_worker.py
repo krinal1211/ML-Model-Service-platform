@@ -21,7 +21,7 @@ from app.core.config import Settings, settings
 from app.models.image_classification_model import MobileNetV2Classifier
 from app.services.image_storage import LocalImageStorage
 from app.services.inference_service import InferenceService
-from app.services.job_queue import declare_job_topology
+from app.services.job_queue import JobTopology, JobTopologyMismatchError, declare_job_topology
 from app.services.job_store import JobStore, create_redis_client
 from app.workers.job_processor import Action, Decision, JobProcessor
 
@@ -43,7 +43,7 @@ class Delivery(Protocol):
         """Return (or drop) the message without processing it."""
 
     async def reject(self, requeue: bool = False) -> None:
-        """Refuse the message; without requeue it is dropped (or dead-lettered)."""
+        """Refuse the message; without requeue RabbitMQ moves it to the dead-letter queue."""
 
 
 class MessageProcessor(Protocol):
@@ -86,9 +86,11 @@ async def consume(config: Settings, processor: MessageProcessor) -> None:
     """Connect to RabbitMQ and process the job queue until cancelled.
 
     Called by `run_worker` with settings and a processor. Declares the same
-    topology as the API (idempotent), sets prefetch=1 so each worker holds at
-    most one unacknowledged job, and handles messages one by one. Returns or
-    raises when the connection is lost; the caller reconnects.
+    topology as the API (idempotent, including the dead-letter exchange and
+    queue), sets prefetch=1 so each worker holds at most one unacknowledged
+    job, and handles messages one by one. Returns or raises when the
+    connection is lost; raises `JobTopologyMismatchError` if the existing
+    queue needs migration. The caller reconnects.
     """
     connection = await aio_pika.connect(
         host=config.rabbitmq_host,
@@ -101,7 +103,7 @@ async def consume(config: Settings, processor: MessageProcessor) -> None:
     try:
         channel = await connection.channel()
         await channel.set_qos(prefetch_count=PREFETCH_COUNT)
-        await declare_job_topology(channel, config.job_exchange, config.job_queue, config.job_routing_key)
+        await declare_job_topology(channel, JobTopology.from_settings(config))
         queue = await channel.get_queue(config.job_queue)
         logger.info("Worker consuming from %r (prefetch=%d).", config.job_queue, PREFETCH_COUNT)
         async with queue.iterator() as messages:
@@ -134,7 +136,10 @@ async def run_worker(config: Settings = settings) -> None:
     """Run the worker forever, reconnecting to RabbitMQ after connection loss.
 
     Called by `main` with settings. The model is loaded before connecting, so
-    a reconnect never reloads it. Closes Redis when the worker stops.
+    a reconnect never reloads it. An incompatible existing queue is logged
+    as an error with the migration instruction (nothing is deleted), and the
+    worker keeps retrying so it recovers once the migration is done. Closes
+    Redis when the worker stops.
     """
     processor, store = create_job_processor(config)
     logger.info("Model loaded; images from %s.", config.image_storage_dir)
@@ -144,6 +149,8 @@ async def run_worker(config: Settings = settings) -> None:
                 await consume(config, processor)
             except asyncio.CancelledError:
                 raise
+            except JobTopologyMismatchError as exc:
+                logger.error("%s Retrying in %.0f s.", exc, RECONNECT_DELAY_SECONDS)
             except Exception:
                 logger.warning(
                     "RabbitMQ connection failed or was lost; retrying in %.0f s.",

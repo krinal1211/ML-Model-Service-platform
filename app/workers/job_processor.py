@@ -5,8 +5,11 @@
 `inference_worker.py` only carries that decision out, so every rule here can be
 unit-tested with fakes.
 
-Safety rule: ACK is returned only after the job's final state is persisted in
-Redis, or Redis shows there is nothing left for this message to do.
+Safety rule: ACK or REJECT is returned only after the job's final state is
+persisted in Redis, or Redis shows there is nothing left for this message to
+do. REJECT (no requeue) sends the message to the dead-letter queue: it is used
+for malformed messages and for permanent failures once FAILED is stored.
+Completed and duplicate deliveries are ACKed; temporary errors are requeued.
 """
 
 import asyncio
@@ -46,7 +49,7 @@ class Action(StrEnum):
 
     ACK = "ACK"  # Done: remove the message from the queue.
     REQUEUE = "REQUEUE"  # Wait `delay_seconds`, then NACK with requeue=True.
-    REJECT = "REJECT"  # Malformed message: reject without requeue (DLQ in M3).
+    REJECT = "REJECT"  # Reject without requeue -> dead-letter queue (malformed or FAILED).
 
 
 @dataclass(frozen=True)
@@ -170,22 +173,27 @@ class JobProcessor:
     async def _handle_unclaimed(self, message: JobMessage, claim: ClaimResult) -> Decision:
         """Decide what to do when this delivery could not claim the job.
 
-        Called by `process` with the message and a non-CLAIMED result. MISSING,
-        FINISHED and EXHAUSTED leave nothing to do (the image is removed and the
-        message ACKed); BUSY means another worker holds a valid lease, so the
-        message is requeued, never dropped, in case that worker crashes.
+        Called by `process` with the message and a non-CLAIMED result. MISSING
+        and FINISHED leave nothing to do (image removed, message ACKed).
+        EXHAUSTED means the claim script has already stored FAILED (e.g. the
+        job crashed workers on every attempt), so the message is rejected to
+        the dead-letter queue. BUSY means another worker holds a valid lease,
+        so the message is requeued, never dropped, in case that worker crashes.
         """
         if claim.outcome is ClaimOutcome.BUSY:
             logger.info("Job %s: another worker holds the lease; deferring.", message.job_id)
             return Decision(Action.REQUEUE, "lease held by another worker", self.busy_delay_seconds)
 
+        await self._delete_image_quietly(message)
+        if claim.outcome is ClaimOutcome.EXHAUSTED:
+            logger.error("Job %s: attempts exhausted; marked FAILED, dead-lettering.", message.job_id)
+            return Decision(Action.REJECT, "attempts exhausted; marked FAILED")
+
         reasons = {
             ClaimOutcome.MISSING: "record expired or removed",
             ClaimOutcome.FINISHED: "duplicate delivery of a finished job",
-            ClaimOutcome.EXHAUSTED: "attempts exhausted; marked FAILED",
         }
         logger.info("Job %s: %s; acknowledging.", message.job_id, reasons[claim.outcome])
-        await self._delete_image_quietly(message)
         return Decision(Action.ACK, reasons[claim.outcome])
 
     async def _complete(self, message: JobMessage, token: str, items: list[PredictionItem]) -> Decision:
@@ -204,17 +212,19 @@ class JobProcessor:
         return await self._after_transition(message, outcome, "completed")
 
     async def _fail(self, message: JobMessage, token: str, error: str) -> Decision:
-        """Persist a FAILED state with a public error, then allow the ACK.
+        """Persist a FAILED state with a public error, then dead-letter the message.
 
         Called by `process` for permanent errors and by `_retry_or_fail` on the
-        last attempt. If Redis fails, the message is requeued, not ACKed.
+        last attempt. Only after Redis confirms FAILED is REJECT returned (the
+        message moves to the dead-letter queue). If Redis fails, the message
+        is requeued, never rejected, so the failure is not lost.
         """
         try:
             outcome = await self.store.fail(message.job_id, token=token, error=error, now=self.clock())
         except JobStoreError:
             logger.warning("Job %s: could not store failure; requeueing.", message.job_id)
             return self._store_unavailable()
-        return await self._after_transition(message, outcome, "failed")
+        return await self._after_transition(message, outcome, "failed", on_success=Action.REJECT)
 
     async def _retry_or_fail(
         self, message: JobMessage, token: str, attempt: int, exc: Exception
@@ -241,14 +251,20 @@ class JobProcessor:
         return await self._after_transition(message, outcome, "released")
 
     async def _after_transition(
-        self, message: JobMessage, outcome: TransitionOutcome, verb: str
+        self,
+        message: JobMessage,
+        outcome: TransitionOutcome,
+        verb: str,
+        on_success: Action = Action.ACK,
     ) -> Decision:
-        """Turn a persisted (or pre-empted) state change into an ACK.
+        """Turn a persisted (or pre-empted) state change into the final action.
 
-        Called after `complete`, `fail` or `release_for_retry`. The image is
-        deleted unless the lease was lost, because then another worker owns
-        the job and still needs the image. Every outcome ends in ACK: either our
-        state is saved, or Redis shows another delivery is responsible.
+        Called after `complete`, `fail` or `release_for_retry`; `on_success` is
+        the action once our own state change is saved (REJECT for FAILED, ACK
+        otherwise). The image is deleted unless the lease was lost, because
+        then another worker owns the job and still needs the image. Outcomes
+        where Redis shows another delivery is responsible (lease lost, already
+        finished, expired) are plain ACKs, never dead-lettered.
         """
         if outcome is TransitionOutcome.LEASE_LOST:
             logger.warning("Job %s: lease lost to another worker; leaving the job to it.", message.job_id)
@@ -256,7 +272,7 @@ class JobProcessor:
         await self._delete_image_quietly(message)
         if outcome is TransitionOutcome.OK:
             logger.info("Job %s: %s.", message.job_id, verb)
-            return Decision(Action.ACK, verb)
+            return Decision(on_success, verb)
         logger.info("Job %s: %s; acknowledging.", message.job_id, outcome.value.lower())
         return Decision(Action.ACK, outcome.value.lower())
 

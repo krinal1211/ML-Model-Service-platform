@@ -8,7 +8,8 @@ A local-first M.Tech CSE project that is growing into a miniature distributed ma
 - **M1 Part 1 complete:** standalone MobileNetV2 image classifier and image preprocessing.
 - **M1 Part 2 complete:** synchronous `POST /v1/predict`; the model is initialized once during FastAPI lifespan startup.
 - **M2 complete:** asynchronous jobs. `POST /v1/jobs` stores the image, records the job in Redis and queues it in RabbitMQ; a separate worker process runs the same MobileNetV2 code and stores the result; `GET /v1/jobs/{job_id}` returns status and predictions. Includes atomic job claiming, three-attempt retries, duplicate-delivery handling and worker-crash recovery.
-- **Not implemented yet:** job scheduler, gRPC, dynamic batching, rate limiting, dead-letter queue, heartbeats, monitoring, autoscaling, containerized API/worker, Kubernetes.
+- **M3.1 implemented:** dead-letter exchange `ml.jobs.dlx` and dead-letter queue `ml.jobs.dead`. Malformed messages and FAILED jobs are moved there (after FAILED is stored in Redis) instead of being dropped. See [docs/architecture.md](docs/architecture.md) §4.6, including the one-time queue migration needed after M2.
+- **Not implemented yet:** job scheduler, gRPC, dynamic batching, rate limiting, delayed retry queues, heartbeats, monitoring, autoscaling, containerized API/worker, Kubernetes.
 
 ## Architecture
 
@@ -169,6 +170,7 @@ QUEUED ──claim──▶ PROCESSING ──success──▶ COMPLETED
 - Job IDs are random UUID4 values created by the API.
 - An attempt is counted when a worker **claims** the job, so a worker crash also uses an attempt. After three attempts the job is FAILED.
 - Permanent errors (image missing, image undecodable) fail immediately without retry.
+- When a job becomes FAILED, its queue message is moved to the dead-letter queue `ml.jobs.dead` for inspection.
 - Records expire one hour after their last update (`JOB_TTL_SECONDS`); afterwards `GET` returns 404.
 
 ## Requirements
@@ -260,8 +262,8 @@ Run on 2026-12-22 with both containers, the API and one worker running from `.ve
 
 - **Crash recovery waits for the lease:** a job held by a crashed worker is retried only after its 120 s lease expires (heartbeats are planned for M3).
 - **At-least-once processing:** after a crash or lease takeover, inference can run more than once; results are identical, so this only costs CPU.
-- **Retry delays block the worker:** with prefetch=1, a worker waiting 2–5 s before requeueing takes no other job. Delayed retry queues and a dead-letter queue are planned for M3.
-- **Malformed queue messages are dropped** (rejected without requeue) until a dead-letter queue exists.
+- **Retry delays block the worker:** with prefetch=1, a worker waiting 2–5 s before requeueing takes no other job. Delayed retry queues are planned for M3.2.
+- **Upgrading from M2 needs a one-time queue migration:** the M2 queue has no dead-letter arguments, so `POST /v1/jobs` returns 503 and the worker logs the migration command until the empty queue is deleted and recreated (docs/architecture.md §4.6).
 - **Stuck or orphaned data after rare crashes:** a job can remain QUEUED until its TTL if the API crashes between writing Redis and publishing (or the publish outcome stays unknown); an image file can be left behind after some crash sequences. No cleanup task exists yet.
 - **Backlogs longer than the TTL** lose jobs: an expired record makes the worker drop the message, and `GET` returns 404.
 - **Single machine only:** image sharing uses a local folder; multiple hosts would need shared network storage.
