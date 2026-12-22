@@ -46,6 +46,29 @@ def env_int(name: str, default: int) -> int:
     return value
 
 
+def env_int_list(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
+    """Read a comma-separated list of positive integers from the environment.
+
+    Called by `Settings` field defaults with a variable name and default (for
+    example the retry delays "5000,15000"); returns a tuple so the frozen
+    settings stay hashable, or raises `ValueError` naming the variable when the
+    list is empty or any item is not a positive integer.
+    """
+    raw_value = os.getenv(name)
+    if raw_value is None or raw_value.strip() == "":
+        return default
+    values = []
+    for item in raw_value.split(","):
+        try:
+            value = int(item.strip())
+        except ValueError as exc:
+            raise ValueError(f"{name} must be comma-separated integers, got {raw_value!r}.") from exc
+        if value <= 0:
+            raise ValueError(f"{name} values must be greater than zero, got {value}.")
+        values.append(value)
+    return tuple(values)
+
+
 @dataclass(frozen=True)
 class Settings:
     """Settings that can be overridden through environment variables.
@@ -95,6 +118,14 @@ class Settings:
         "JOB_DEAD_LETTER_ROUTING_KEY", "image_classification.dead"
     )
     job_dead_letter_max_length: int = env_int("JOB_DEAD_LETTER_MAX_LENGTH", 10000)
+
+    # M3.2: delayed retries. One durable delay queue per delay, named
+    # "<prefix>.<delay>ms" with a fixed message TTL; expired messages return
+    # to the job exchange. Retry delays are used per attempt (1st, 2nd, ...);
+    # the busy delay is used when another worker holds the job's lease.
+    job_delay_queue_prefix: str = os.getenv("JOB_DELAY_QUEUE_PREFIX", "ml.jobs.delay")
+    job_retry_delays_ms: tuple[int, ...] = env_int_list("JOB_RETRY_DELAYS_MS", (5000, 15000))
+    job_busy_delay_ms: int = env_int("JOB_BUSY_DELAY_MS", 5000)
 
 
 settings = Settings()

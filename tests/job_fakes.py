@@ -240,12 +240,13 @@ class FakeWorkerJobStore:
 class FakeDelivery:
     """Stand-in for an aio-pika incoming message that records what was done to it."""
 
-    def __init__(self, body: bytes) -> None:
-        """Hold the message body and an empty action log.
+    def __init__(self, body: bytes, message_id: str | None = None) -> None:
+        """Hold the message body, its optional `message_id` and an empty action log.
 
-        Called by consumer tests with a body.
+        Called by consumer tests with a body (and a job ID for delayed copies).
         """
         self.body = body
+        self.message_id = message_id
         self.actions: list[tuple[str, bool | None]] = []
 
     async def ack(self) -> None:

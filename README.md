@@ -9,7 +9,8 @@ A local-first M.Tech CSE project that is growing into a miniature distributed ma
 - **M1 Part 2 complete:** synchronous `POST /v1/predict`; the model is initialized once during FastAPI lifespan startup.
 - **M2 complete:** asynchronous jobs. `POST /v1/jobs` stores the image, records the job in Redis and queues it in RabbitMQ; a separate worker process runs the same MobileNetV2 code and stores the result; `GET /v1/jobs/{job_id}` returns status and predictions. Includes atomic job claiming, three-attempt retries, duplicate-delivery handling and worker-crash recovery.
 - **M3.1 implemented:** dead-letter exchange `ml.jobs.dlx` and dead-letter queue `ml.jobs.dead`. Malformed messages and FAILED jobs are moved there (after FAILED is stored in Redis) instead of being dropped. See [docs/architecture.md](docs/architecture.md) §4.6, including the one-time queue migration needed after M2.
-- **Not implemented yet:** job scheduler, gRPC, dynamic batching, rate limiting, delayed retry queues, heartbeats, monitoring, autoscaling, containerized API/worker, Kubernetes.
+- **M3.2 implemented:** delayed retries through RabbitMQ delay queues `ml.jobs.delay.5000ms` and `ml.jobs.delay.15000ms`, so the worker no longer sleeps between attempts. A temporary failure is retried after 5 s, then after 15 s. A job whose lease another worker holds is re-checked after 5 s. See [docs/architecture.md](docs/architecture.md) §4.7.
+- **Not implemented yet:** job scheduler, gRPC, dynamic batching, rate limiting, heartbeats, stuck-job recovery, monitoring, autoscaling, containerized API/worker, Kubernetes.
 
 ## Architecture
 
@@ -163,13 +164,15 @@ Example completed job:
 ```text
 QUEUED ──claim──▶ PROCESSING ──success──▶ COMPLETED
    ▲                  │
-   └── temporary ─────┤  (attempts 1–2: back to QUEUED, retried after 2 s / 4 s)
+   └── temporary ─────┤  (attempts 1–2: back to QUEUED, retried after 5 s / 15 s via delay queues)
        error          └──permanent error or 3rd failed attempt──▶ FAILED
 ```
 
 - Job IDs are random UUID4 values created by the API.
 - An attempt is counted when a worker **claims** the job, so a worker crash also uses an attempt. After three attempts the job is FAILED.
 - Permanent errors (image missing, image undecodable) fail immediately without retry.
+- Retries wait inside RabbitMQ, not in the worker. The worker sets the job back to QUEUED in Redis, publishes a copy of the message into a delay queue, waits for RabbitMQ to confirm it, and only then acknowledges the original. When the delay expires, RabbitMQ puts the copy back on the main queue. If the copy cannot be confirmed, the original is kept: the worker waits for the same delay and requeues it.
+- If another worker is still processing the job (its lease is valid), the delivery is re-checked after 5 s without changing Redis or counting an attempt.
 - When a job becomes FAILED, its queue message is moved to the dead-letter queue `ml.jobs.dead` for inspection.
 - Records expire one hour after their last update (`JOB_TTL_SECONDS`); afterwards `GET` returns 404.
 
@@ -201,7 +204,7 @@ Create your local `.env` from the template and replace the placeholder passwords
 copy .env.example .env
 ```
 
-`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (upload limit, TTL, attempts, lease, hosts, queue names) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized.
+`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (upload limit, TTL, attempts, lease, hosts, queue names, retry and busy delays) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized.
 
 ## Run the platform
 
@@ -258,11 +261,25 @@ Run on 2026-12-22 with both containers, the API and one worker running from `.ve
 - **Worker-crash recovery:** with the worker stopped, a dedicated test job was claimed by a helper process that then killed itself without ACK. RabbitMQ requeued the message automatically (Redis: PROCESSING, attempt 1). A restarted worker deferred it while the dead process's 120 s lease was valid, claimed it as attempt 2 four seconds after the lease expired, and completed it. Recovery took about 2 minutes; no data was lost.
 - `/health`, `/v1/predict`, 404 for unknown jobs and 422 for invalid IDs were confirmed on the live server.
 
+## Verified end-to-end behaviour (M3.2)
+
+Run on 2026-12-22 with both containers, the API and one worker running:
+
+- **Topology:** on its first publish the API declared `ml.jobs.delay.5000ms` and `ml.jobs.delay.15000ms`. Both are classic queues with `x-message-ttl` 5000 / 15000, dead-lettering to `ml.jobs` with key `image_classification`. The main queue and DLQ arguments were unchanged.
+- **Normal job:** `POST /v1/jobs` returned 202, and the job was COMPLETED on attempt 1 about 0.16 s later.
+- **Temporary failures:** an external test harness locked one test job's image file, so the worker's reads failed with a temporary storage error. No application code was changed. Observed sequence:
+  - Attempt 1 failed. Redis went to QUEUED (attempts 1, `last_error=ImageStorageError`), the copy was confirmed in the 5 s queue, and the original was ACKed.
+  - Attempt 2 started about 4.9 s later and failed. Redis went to QUEUED (attempts 2) and the copy was confirmed in the 15 s queue.
+  - The lock was then released. Attempt 3 started about 15.4 s later and COMPLETED, with top-5 labels identical to `POST /v1/predict`. The image was deleted and the TTL was about 3600 s.
+- **Third failure → DLQ:** checked by the live integration test `test_live_retries_go_through_delay_queues[dead-lettered]`, which runs against the real Redis and RabbitMQ using isolated test queues. It was not repeated on the real queues, because that would have left an extra message in the real `ml.jobs.dead`.
+
 ## Known limitations
 
 - **Crash recovery waits for the lease:** a job held by a crashed worker is retried only after its 120 s lease expires (heartbeats are planned for M3).
 - **At-least-once processing:** after a crash or lease takeover, inference can run more than once; results are identical, so this only costs CPU.
-- **Retry delays block the worker:** with prefetch=1, a worker waiting 2–5 s before requeueing takes no other job. Delayed retry queues are planned for M3.2.
+- **Some waits still block the worker:** retries no longer do, but a Redis outage (5 s), an unexpected error (5 s) and the fallback after an unconfirmed delayed copy (5 or 15 s) are still sleeps, during which the worker takes no other job.
+- **A delayed retry can be lost in a broker crash:** RabbitMQ moves expired copies out of a delay queue at most once. If it crashes at that moment, the job stays QUEUED until its TTL. Stuck-job recovery is planned for M3.4.
+- **A stale retry copy can skip a backoff:** if a worker dies after its retry copy is confirmed but before acknowledging the original, both copies are delivered. Redis' atomic claim prevents duplicate results, but the extra copy can use an attempt early. At most three attempts still run.
 - **Upgrading from M2 needs a one-time queue migration:** the M2 queue has no dead-letter arguments, so `POST /v1/jobs` returns 503 and the worker logs the migration command until the empty queue is deleted and recreated (docs/architecture.md §4.6).
 - **Stuck or orphaned data after rare crashes:** a job can remain QUEUED until its TTL if the API crashes between writing Redis and publishing (or the publish outcome stays unknown); an image file can be left behind after some crash sequences. No cleanup task exists yet.
 - **Backlogs longer than the TTL** lose jobs: an expired record makes the worker drop the message, and `GET` returns 404.

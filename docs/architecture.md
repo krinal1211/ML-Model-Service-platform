@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the platform as implemented through M3.1: the synchronous inference path from M1, the asynchronous job pipeline from M2, and dead-lettering of failed messages from M3.1.
+This document describes the platform as implemented through M3.2: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, and delayed retries through RabbitMQ delay queues from M3.2.
 
 ## 1. Components
 
@@ -9,7 +9,7 @@ This document describes the platform as implemented through M3.1: the synchronou
 | FastAPI app (`app/main.py`) | `python -m uvicorn app.main:app` | HTTP API: health, synchronous prediction, job submission and status |
 | Inference worker (`app/workers/`) | `python -m app.workers.inference_worker` | Consumes job messages, runs MobileNetV2, stores results |
 | Redis 7 | Docker Compose | Job records (status, attempts, lease, result) with TTL |
-| RabbitMQ 4 | Docker Compose | Durable job queue with publisher confirms and manual ACK; dead-letter queue for failed messages |
+| RabbitMQ 4 | Docker Compose | Durable job queue with publisher confirms and manual ACK; dead-letter queue for failed messages; delay queues for retries |
 | `data/images/` | Local folder | Uploaded job images shared by API and worker |
 
 The API and worker are separate OS processes, so CPU-bound inference in the worker never blocks the API's event loop and several workers can run in parallel (bypassing Python's GIL).
@@ -65,7 +65,7 @@ Redis is written **before** publishing so a fast worker never receives a message
 
 ### 4.2 RabbitMQ topology and message
 
-- Exchange `ml.jobs` (direct, durable) → queue `ml.jobs.image_classification` (classic, durable), routing key `image_classification`. Declared idempotently by both API and worker, together with the dead-letter path described in 4.6.
+- Exchange `ml.jobs` (direct, durable) → queue `ml.jobs.image_classification` (classic, durable), routing key `image_classification`. Declared idempotently by both API and worker, together with the dead-letter path (4.6) and the delay queues (4.7).
 - Classic rather than quorum queue: quorum queues target multi-node clusters and can hold large Raft logs in memory, too much for a 512 MiB container on an 8 GB laptop.
 - Message body (`JobMessage`, JSON, `delivery_mode=PERSISTENT`, `message_id=job_id`):
 
@@ -95,7 +95,12 @@ Every write sets the TTL (`JOB_TTL_SECONDS`, default 3600) in the same atomic st
 
 ### 4.4 Worker and ACK rules
 
-The worker loads `InferenceService(MobileNetV2Classifier())` once (the same classes as the API), connects with `prefetch=1`, and passes each message body to `JobProcessor`, which returns ACK, REQUEUE (NACK after a delay) or REJECT (no requeue, so RabbitMQ moves the message to the dead-letter queue).
+The worker loads `InferenceService(MobileNetV2Classifier())` once (the same classes as the API), connects with `prefetch=1`, and passes each message body to `JobProcessor`, which returns one of four decisions:
+
+- **ACK**: done, remove the message.
+- **DELAY** (M3.2): publish a confirmed copy into a delay queue, then ACK the original (4.7).
+- **REQUEUE**: wait, then NACK with requeue. Used only when Redis is unavailable or the state is unknown.
+- **REJECT**: no requeue, so RabbitMQ moves the message to the dead-letter queue (4.6).
 
 Atomic state changes are Lua scripts in `JobStore`; Redis executes each as one uninterruptible step, and lease times use the Redis server clock (`TIME`), so workers never disagree about expiry.
 
@@ -105,7 +110,7 @@ Atomic state changes are Lua scripts in `JobStore`; Redis executes each as one u
 |---|---|---|
 | missing (expired) | MISSING | delete image, ACK |
 | COMPLETED / FAILED | FINISHED (duplicate) | delete image, ACK |
-| PROCESSING, lease valid | BUSY | wait 5 s, requeue (never drop: the holder may have crashed) |
+| PROCESSING, lease valid | BUSY | DELAY 5 s; Redis untouched, no attempt counted (never drop: the holder may have crashed) |
 | `attempts ≥ 3` | EXHAUSTED; script marks FAILED | delete image, REJECT → DLQ |
 | otherwise | CLAIMED: `attempts+1`, PROCESSING, 120 s lease, unique token | process |
 
@@ -115,7 +120,8 @@ Atomic state changes are Lua scripts in `JobStore`; Redis executes each as one u
 |---|---|---|
 | Success | COMPLETED + predictions | delete image, ACK |
 | Image missing or undecodable | FAILED (permanent) | delete image, REJECT → DLQ |
-| Other error, attempts 1–2 | back to QUEUED, `last_error` | wait 2 s × attempt, requeue |
+| Other error, attempt 1 | back to QUEUED, `last_error`, lease cleared | DELAY 5 s |
+| Other error, attempt 2 | back to QUEUED, `last_error`, lease cleared | DELAY 15 s |
 | Other error, attempt 3 | FAILED ("maximum number of attempts") | delete image, REJECT → DLQ |
 | Lease taken over by another delivery | nothing | ACK, keep image for the new owner |
 | FAILED/COMPLETED already stored by another delivery | nothing | delete image, ACK (never dead-lettered twice) |
@@ -136,7 +142,8 @@ API --publish (image_classification)--> ml.jobs --> ml.jobs.image_classification
 worker:
   COMPLETED stored          -> ACK      (message removed)
   duplicate / expired       -> ACK      (Redis shows nothing left to do)
-  temporary error, attempt 1-2 -> QUEUED stored, NACK requeue (unchanged from M2)
+  temporary error, attempt 1-2 -> QUEUED stored, delayed copy + ACK (4.7)
+  BUSY (another lease holder) -> delayed copy + ACK (4.7)
   Redis error while saving  -> NACK requeue (never ACK or REJECT)
   FAILED stored             -> REJECT requeue=False --+
   malformed body            -> REJECT requeue=False --+
@@ -169,6 +176,39 @@ wsl.exe -e sh -c 'docker exec ml-serving-rabbitmq rabbitmqctl delete_queue ml.jo
 
 Then start the API and worker again; the first one to connect recreates the queue with the dead-letter arguments.
 
+### 4.7 Delayed retries (M3.2)
+
+Before M3.2 the worker waited by sleeping, then NACKed the message back to the main queue, and with `prefetch=1` it could do nothing else meanwhile. Now the wait happens inside RabbitMQ. A **delay queue** is a queue with no consumers and a fixed message TTL (`x-message-ttl`). When a message's TTL expires, the queue dead-letters it back to the main exchange, which puts it on the main job queue again. No RabbitMQ plugin is needed.
+
+```text
+worker: temporary error on attempt 1 or 2, or BUSY
+  1. Redis: PROCESSING -> QUEUED   (temporary error only; BUSY leaves Redis untouched)
+  2. publish fresh copy  --default exchange, key = queue name, mandatory, confirm-->
+         ml.jobs.delay.5000ms   (x-message-ttl 5000)
+         ml.jobs.delay.15000ms  (x-message-ttl 15000)
+         both: classic, durable, no consumers,
+               x-dead-letter-exchange = ml.jobs, x-dead-letter-routing-key = image_classification
+  3. broker confirm received -> ACK the original
+  ... TTL expires -> RabbitMQ moves the copy to ml.jobs -> ml.jobs.image_classification -> claim again
+```
+
+| Situation | Redis | Delay queue |
+|---|---|---|
+| Temporary error, attempt 1 | QUEUED (`release_for_retry`), attempts = 1 | `ml.jobs.delay.5000ms` |
+| Temporary error, attempt 2 | QUEUED, attempts = 2 | `ml.jobs.delay.15000ms` |
+| Temporary error, attempt 3 | FAILED stored | none: REJECT → DLQ (4.6) |
+| BUSY (another worker's lease is valid) | **unchanged**: no attempt, lease kept | `ml.jobs.delay.5000ms` |
+| Redis unavailable | unknown | none: sleep 5 s, NACK requeue |
+
+- **Order of operations.** Redis is set to QUEUED first, then the copy is published and confirmed, and only then is the original ACKed. The original is never ACKed before a confirmed copy exists, so a worker crash cannot lose a job. A crash after QUEUED and before the confirm only means the original is redelivered at once and retried without the backoff.
+- **BUSY never writes to Redis.** Setting QUEUED would let the copy start a second inference while the real lease holder is still running.
+- **Publishing.** The worker publishes copies on a **separate channel** with `publisher_confirms=True` and `on_return_raises=True`. That way a copy that cannot be routed (for example, a delay queue that is missing) raises an error instead of looking successful. The copy goes through RabbitMQ's **default exchange**, which routes by queue name, so delay queues need no bindings. ACKs stay on the consuming channel.
+- **Fresh copies.** A copy has the same body and `message_id`, is persistent and has content type JSON. It has **no headers**, so the `x-death` header of an earlier round is never copied. Each returning copy therefore carries one fresh `x-death` entry (reason `expired`).
+- **Fallback.** If the copy is rejected, unroutable, unconfirmed (timeout or connection loss) or fails unexpectedly, the original is **never ACKed**. The worker falls back to the M2 behaviour: it sleeps for the intended delay (5 s or 15 s), then NACKs with requeue. Redis is already QUEUED, so the requeued message is claimed normally.
+- **No head-of-line blocking.** Each delay queue has a single fixed TTL, so its oldest message is always the next to expire. Per-message TTLs in one shared queue would block, because classic queues expire messages only from the head.
+- **Declaration.** `declare_job_topology` declares the delay queues last, after the main exchange they expire into. A delay's queue name contains the delay, so changing a delay creates a new queue instead of a `PRECONDITION_FAILED` conflict. The old, empty queue has to be removed by hand. No migration of the main queue or DLQ is needed; their arguments are unchanged from M3.1.
+- **Settings:** `JOB_RETRY_DELAYS_MS` (default `5000,15000`; attempt 1 uses the first delay, attempt 2 the second, and later attempts reuse the last), `JOB_BUSY_DELAY_MS` (default `5000`) and `JOB_DELAY_QUEUE_PREFIX` (default `ml.jobs.delay`). One queue is declared per distinct delay.
+
 ### 4.5 Status: `GET /v1/jobs/{job_id}`
 
 FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads the hash with one atomic `HGETALL` and `build_status_response` maps it to `JobStatusResponse`: predictions only for COMPLETED, error only for FAILED, internal fields never exposed. Missing/expired → 404, Redis unavailable → 503, corrupt record → 500 with a generic detail.
@@ -183,10 +223,10 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - `app/schemas/job.py`: `JobStatus`, `JobSubmissionResponse`, `JobStatusResponse`, `JobMessage`.
 - `app/services/image_storage.py`: atomic save, read, idempotent delete, safe references.
 - `app/services/job_store.py`: Redis records, TTL and Lua transitions.
-- `app/services/job_queue.py`: `JobTopology` (main and dead-letter names), topology declaration with clear `JobTopologyMismatchError` reporting, and confirmed publishing with definite/uncertain failure classification.
+- `app/services/job_queue.py`: `JobTopology` (main, dead-letter and delay queue names), topology declaration with clear `JobTopologyMismatchError` reporting, confirmed publishing with definite/uncertain failure classification (`publish_confirmed`), the API's `JobPublisher` and the worker's `DelayedCopyPublisher`.
 - `app/services/job_service.py`: submission orchestration with safe cleanup; status lookup.
 - `app/workers/job_processor.py`: per-message decisions (no RabbitMQ code, fully unit-tested).
-- `app/workers/inference_worker.py`: consumer loop, prefetch, reconnects, entry point.
+- `app/workers/inference_worker.py`: consumer loop, prefetch, carrying out ACK/DELAY/REQUEUE/REJECT (including the DELAY fallback), reconnects, entry point.
 - `app/models/`, `app/services/image_preprocessing.py`, `app/services/inference_service.py`: M1 inference code, reused unchanged by the worker.
 
 ## 6. Infrastructure (`docker-compose.yml`)
@@ -202,13 +242,16 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - Images are passed by reference through shared storage instead of inside the message.
 - States are QUEUED/PROCESSING/COMPLETED/FAILED (the PDF also mentions PENDING/RUNNING).
 - The PDF's dead-letter queue is implemented (M3.1); it receives malformed messages and jobs that failed permanently or exhausted their attempts.
-- Not yet implemented: rate limiter, job scheduler, gRPC, dynamic batching, worker registry and heartbeats, delayed retry queues, Prometheus metrics, autoscaling.
+- Retries with increasing delays use RabbitMQ delay queues (M3.2: 5 s, then 15 s), without plugins.
+- Not yet implemented: rate limiter, job scheduler, gRPC, dynamic batching, worker registry and heartbeats, stuck-job recovery, Prometheus metrics, autoscaling.
 
 ## 8. Known limitations
 
-1. Recovery from a crashed worker waits for its 120 s lease to expire (measured ≈ 2 minutes in M2.5).
+1. Recovery from a crashed worker waits for its 120 s lease to expire (measured ≈ 2 minutes in M2.5). Meanwhile the redelivered message cycles through the 5 s delay queue as BUSY (about 24 cheap round trips).
 2. At-least-once processing: inference may run more than once after crashes or lease takeover; results are identical.
-3. Retry and busy delays are implemented as sleeps inside the worker, which takes no other job meanwhile.
+3. Only Redis outages, unexpected errors and the DELAY fallback (a copy that could not be confirmed) still sleep inside the worker, which takes no other job meanwhile. The fallback can block for up to 15 s.
+3a. A delayed copy can be lost if RabbitMQ crashes at the moment it moves an expired copy from a delay queue back to the main queue, because dead-lettering from classic queues is at-most-once. The job then stays QUEUED until its TTL. Stuck-job recovery (planned for M3.4) is the safety net.
+3b. After a worker crash between a confirmed copy and its ACK, both the original and the copy exist. The atomic claim prevents double results, but a stale copy can skip a backoff and use an attempt early. Exactly three attempts still run, and the job reaches the DLQ at most once.
 4. Redis outages do not consume attempts; messages cycle every 5 s until Redis returns.
 5. Rare race: if a slow worker's lease expires and a duplicate delivery finds attempts exhausted, the job ends FAILED even though a result was computed.
 6. The DLQ is for inspection only: nothing replays dead letters automatically, and the oldest are dropped beyond 10,000 messages.

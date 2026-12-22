@@ -7,8 +7,10 @@ queue is never touched.
 """
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
 import aio_pika
@@ -18,6 +20,7 @@ from app.core.config import settings
 from app.schemas.job import JobMessage
 from app.schemas.prediction import PredictionItem
 from app.services.job_queue import (
+    DelayedCopyPublisher,
     JobPublishFailedError,
     JobPublisher,
     JobTopology,
@@ -33,6 +36,10 @@ from app.services.job_store import (
     create_redis_client,
     job_key,
 )
+from app.workers.inference_worker import handle_delivery
+from app.services.image_storage import LocalImageStorage
+from app.workers.job_processor import Action, Decision, JobProcessor
+from job_fakes import make_png_bytes
 
 
 async def redis_is_reachable() -> bool:
@@ -96,11 +103,14 @@ def require_rabbitmq() -> None:
         pytest.skip("RabbitMQ is not reachable (start it with `docker compose up -d`).")
 
 
-def make_topology(suffix: str, dead_letter_max_length: int = 10000) -> JobTopology:
-    """Build a unique, test-only topology (main + dead-letter path).
+def make_topology(
+    suffix: str, dead_letter_max_length: int = 10000, delays_ms: tuple[int, ...] = (5000, 15000)
+) -> JobTopology:
+    """Build a unique, test-only topology (main, dead-letter and delay queues).
 
-    Called by RabbitMQ tests with a random suffix and an optional DLQ cap;
-    returns names that never collide with the real `ml.jobs` objects.
+    Called by RabbitMQ tests with a random suffix, an optional DLQ cap and
+    optional (short) delays; returns names that never collide with the real
+    `ml.jobs` objects.
     """
     return JobTopology(
         exchange=f"ml.jobs.test.{suffix}",
@@ -110,6 +120,8 @@ def make_topology(suffix: str, dead_letter_max_length: int = 10000) -> JobTopolo
         dead_letter_queue=f"ml.jobs.test.{suffix}.dead",
         dead_letter_routing_key="test.dead",
         dead_letter_max_length=dead_letter_max_length,
+        delay_queue_prefix=f"ml.jobs.test.{suffix}.delay",
+        delays_ms=delays_ms,
     )
 
 
@@ -120,7 +132,8 @@ async def delete_topology(connection, topology: JobTopology) -> None:
     connection; uses a fresh channel because a failed test may have closed one.
     """
     channel = await connection.channel()
-    for queue_name in (topology.queue, topology.dead_letter_queue):
+    delay_queues = [topology.delay_queue_name(delay_ms) for delay_ms in topology.delays_ms]
+    for queue_name in (topology.queue, topology.dead_letter_queue, *delay_queues):
         await channel.queue_delete(queue_name)
     for exchange_name in (topology.exchange, topology.dead_letter_exchange):
         await channel.exchange_delete(exchange_name)
@@ -428,6 +441,306 @@ def test_incompatible_existing_queue_is_reported_and_kept(require_rabbitmq) -> N
             assert existing.declaration_result.message_count == 1
         finally:
             await publisher.close()
+            await delete_topology(admin, topology)
+            await admin.close()
+
+    asyncio.run(scenario())
+
+
+# --- M3.2 delay queues against real RabbitMQ ---------------------------------
+
+
+def test_delay_queues_expire_back_to_main_queue_in_ttl_order(require_rabbitmq) -> None:
+    """Verify delay queue TTLs and their dead-letter route back to the main queue.
+
+    Called by pytest when RabbitMQ is reachable; uses an isolated test
+    topology with short delays (400 ms and 1500 ms) so the real `ml.jobs`
+    queues are never touched. Publishes one confirmed, mandatory copy to each
+    delay queue through the default exchange (the long one first), and
+    asserts: nothing reaches the main queue before its TTL; the short-delay
+    copy returns first, then the long one, each unchanged, via the main
+    exchange and routing key, with `x-death` reason "expired"; nothing is
+    dead-lettered to the DLQ; and the delay queues end up empty.
+    """
+    async def scenario() -> None:
+        """Publish to both delay queues, wait for expiry, check, and clean up.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        topology = make_topology(uuid4().hex, delays_ms=(400, 1500))
+        short_queue, long_queue = (topology.delay_queue_name(delay) for delay in topology.delays_ms)
+        admin = await aio_pika.connect(**rabbitmq_options())
+        try:
+            channel = await admin.channel(publisher_confirms=True, on_return_raises=True)
+            await declare_job_topology(channel, topology)
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            for body, queue_name in ((b"long", long_queue), (b"short", short_queue)):
+                await channel.default_exchange.publish(
+                    aio_pika.Message(
+                        body,
+                        message_id=body.decode(),
+                        content_type="application/json",
+                        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                    ),
+                    routing_key=queue_name,
+                    mandatory=True,
+                    timeout=5,
+                )
+
+            main_queue = await channel.declare_queue(topology.queue, passive=True)
+            assert main_queue.declaration_result.message_count == 0  # still waiting in delay queues
+
+            arrivals = []
+            for _ in range(2):
+                delivered = await get_with_wait(await channel.get_queue(topology.queue), timeout=6)
+                assert delivered is not None
+                arrivals.append((delivered, loop.time() - started))
+                await delivered.ack()
+
+            (first, first_after), (second, second_after) = arrivals
+            assert (first.body, second.body) == (b"short", b"long")
+            assert first_after >= 0.35 and second_after >= 1.4
+            for message, source in ((first, short_queue), (second, long_queue)):
+                assert message.message_id == message.body.decode()
+                assert message.delivery_mode == aio_pika.DeliveryMode.PERSISTENT
+                assert message.exchange == topology.exchange and message.routing_key == topology.routing_key
+                death = message.headers["x-death"][0]
+                assert death["queue"] == source and death["reason"] == "expired"
+
+            for queue_name in (short_queue, long_queue, topology.dead_letter_queue):
+                remaining = await channel.declare_queue(queue_name, passive=True)
+                assert remaining.declaration_result.message_count == 0
+        finally:
+            await delete_topology(admin, topology)
+            await admin.close()
+
+    asyncio.run(scenario())
+
+
+def test_unroutable_delayed_copy_is_a_definite_failure(require_rabbitmq) -> None:
+    """Verify a copy for a missing delay queue raises instead of looking confirmed.
+
+    Called by pytest when RabbitMQ is reachable; declares an isolated test
+    topology with only a 400 ms delay queue, then publishes with a publisher
+    whose topology also lists 900 ms (never declared). Asserts
+    `JobPublishFailedError` (the confirm channel's `on_return_raises=True`
+    works), and that the same publisher still delivers a valid 400 ms copy.
+    """
+    async def scenario() -> None:
+        """Publish to a missing and an existing delay queue, check, and clean up.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        topology = make_topology(uuid4().hex, delays_ms=(400,))
+        admin = await aio_pika.connect(**rabbitmq_options())
+        worker_connection = await aio_pika.connect(**rabbitmq_options())
+        try:
+            await declare_job_topology(await admin.channel(), topology)
+            publisher_topology = replace(topology, delays_ms=(400, 900))
+            publisher = DelayedCopyPublisher(worker_connection, publisher_topology, confirm_timeout_seconds=5)
+
+            with pytest.raises(JobPublishFailedError):
+                await publisher.publish_copy(b"{}", "job-1", 900)
+
+            await publisher.publish_copy(b"{}", "job-1", 400)
+            check = await admin.channel()
+            delay_queue = await check.declare_queue(topology.delay_queue_name(400), passive=True)
+            assert delay_queue.declaration_result.message_count == 1
+        finally:
+            await worker_connection.close()
+            await delete_topology(admin, topology)
+            await admin.close()
+
+    asyncio.run(scenario())
+
+
+class DelayProcessor:
+    """Processor stand-in that always asks for a delayed retry."""
+
+    def __init__(self, delay_ms: int) -> None:
+        """Remember the delay to request.
+
+        Called by the delayed-retry round-trip test.
+        """
+        self.delay_ms = delay_ms
+
+    async def process(self, body: bytes) -> Decision:
+        """Return a DELAY decision for any body.
+
+        Called by `handle_delivery`.
+        """
+        return Decision(Action.DELAY, "retry later", delay_ms=self.delay_ms)
+
+
+def test_delay_decision_round_trip_acks_after_confirm_with_fresh_headers(require_rabbitmq) -> None:
+    """Verify a real delivery's DELAY: confirmed copy, ACK, return after TTL, fresh headers.
+
+    Called by pytest when RabbitMQ is reachable; uses an isolated test
+    topology (400 ms delay). A real job message is consumed from the main
+    queue and handled by `handle_delivery` with a DELAY decision, twice in a
+    row. Each time: the original is ACKed (the main queue is empty and has no
+    unacked message), the copy comes back after the TTL with the same body and
+    message_id, and its `x-death` has exactly one entry with count 1, proving
+    the second copy did not carry the first copy's headers.
+    """
+    async def scenario() -> None:
+        """Publish a job, delay it twice through the worker path, check, clean up.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        topology = make_topology(uuid4().hex, delays_ms=(400,))
+        publisher = make_publisher(topology)
+        message = make_message()
+        admin = await aio_pika.connect(**rabbitmq_options())
+        worker_connection = await aio_pika.connect(**rabbitmq_options())
+        try:
+            await publisher.publish(message)
+            consumer = await worker_connection.channel()
+            delayed = DelayedCopyPublisher(worker_connection, topology, confirm_timeout_seconds=5)
+            processor = DelayProcessor(400)
+            delivered = await get_with_wait(await consumer.get_queue(topology.queue))
+            assert delivered is not None and "x-death" not in (delivered.headers or {})
+
+            for _round in range(2):
+                action = await handle_delivery(delivered, processor, delayed_publisher=delayed)
+                assert action is Action.DELAY
+
+                check = await admin.channel()
+                main_queue = await check.declare_queue(topology.queue, passive=True)
+                assert main_queue.declaration_result.message_count == 0  # original ACKed, copy waiting
+
+                delivered = await get_with_wait(await consumer.get_queue(topology.queue), timeout=6)
+                assert delivered is not None
+                assert json.loads(delivered.body) == json.loads(message.model_dump_json())
+                assert delivered.message_id == str(message.job_id)
+                assert delivered.delivery_mode == aio_pika.DeliveryMode.PERSISTENT
+                deaths = delivered.headers["x-death"]
+                assert len(deaths) == 1
+                assert deaths[0]["queue"] == topology.delay_queue_name(400)
+                assert deaths[0]["reason"] == "expired" and deaths[0]["count"] == 1
+
+            await delivered.ack()
+            dead = await check.declare_queue(topology.dead_letter_queue, passive=True)
+            assert dead.declaration_result.message_count == 0
+        finally:
+            await publisher.close()
+            await worker_connection.close()
+            await delete_topology(admin, topology)
+            await admin.close()
+
+    asyncio.run(scenario())
+
+
+class FlakyInference:
+    """Inference stand-in that fails a set number of times, then predicts "cat"."""
+
+    def __init__(self, failures: int) -> None:
+        """Remember how many calls must fail.
+
+        Called by the live retry test.
+        """
+        self.failures = failures
+        self.calls = 0
+
+    def predict(self, image_bytes: bytes) -> list:
+        """Raise a temporary error for the first calls, then return one prediction.
+
+        Called by `JobProcessor` in a worker thread with image bytes.
+        """
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise RuntimeError(f"temporary failure {self.calls}")
+        return [SimpleNamespace(label="cat", score=0.9)]
+
+
+@pytest.mark.parametrize(
+    ("failures", "final_status"), [(2, "COMPLETED"), (3, "FAILED")], ids=["recovers", "dead-lettered"]
+)
+def test_live_retries_go_through_delay_queues(
+    require_redis, require_rabbitmq, tmp_path, failures: int, final_status: str
+) -> None:
+    """Verify M3.2 end to end with real Redis Lua scripts and real delay queues.
+
+    Called by pytest when both services are reachable, once for a job that
+    succeeds on attempt 3 and once for a job that fails all three. Uses an
+    isolated test topology with short delays (300 ms, then 900 ms) and a
+    unique Redis key. Each delivery is handled by the real `JobProcessor` and
+    `handle_delivery`. Asserts: attempts 1 and 2 are DELAYed with Redis
+    already QUEUED, each copy returns no earlier than its delay, and attempt 3
+    either completes (ACK) or is stored FAILED and lands once in the DLQ.
+    """
+    async def scenario() -> None:
+        """Submit, run three deliveries through the worker path, check, clean up.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        topology = make_topology(uuid4().hex, delays_ms=(300, 900))
+        publisher = make_publisher(topology)
+        message = make_message()
+        storage = LocalImageStorage(tmp_path)
+        storage.save(message.job_id, "image/png", make_png_bytes())
+        client = create_redis_client(settings)
+        store = JobStore(client, ttl_seconds=600)
+        admin = await aio_pika.connect(**rabbitmq_options())
+        worker_connection = await aio_pika.connect(**rabbitmq_options())
+        try:
+            await store.create(
+                NewJobRecord(message.job_id, message.image_ref, "image/png", datetime.now(timezone.utc))
+            )
+            processor = JobProcessor(
+                store=store,
+                storage=storage,
+                inference_service=FlakyInference(failures),
+                max_attempts=3,
+                lease_seconds=30,
+                retry_delays_ms=(300, 900),
+                busy_delay_ms=300,
+            )
+            delayed = DelayedCopyPublisher(worker_connection, topology, confirm_timeout_seconds=5)
+            consumer = await worker_connection.channel()
+            loop = asyncio.get_running_loop()
+            await publisher.publish(message)
+
+            actions, gaps = [], []
+            handled_at = None
+            for _attempt in range(3):
+                delivered = await get_with_wait(await consumer.get_queue(topology.queue), timeout=6)
+                assert delivered is not None
+                if handled_at is not None:
+                    gaps.append(loop.time() - handled_at)
+                actions.append(await handle_delivery(delivered, processor, delayed_publisher=delayed))
+                handled_at = loop.time()
+                if len(actions) < 3:
+                    record = await store.get(message.job_id)
+                    assert record["status"] == "QUEUED" and record["attempts"] == str(len(actions))
+
+            record = await store.get(message.job_id)
+            assert actions[:2] == [Action.DELAY, Action.DELAY]
+            assert gaps[0] >= 0.25 and gaps[1] >= 0.85
+            assert (record["status"], record["attempts"]) == (final_status, "3")
+
+            check = await admin.channel()
+            dead_queue = await check.declare_queue(topology.dead_letter_queue, passive=True)
+            if final_status == "COMPLETED":
+                assert actions[2] is Action.ACK
+                assert dead_queue.declaration_result.message_count == 0
+            else:
+                assert actions[2] is Action.REJECT
+                dead = await get_with_wait(dead_queue)
+                assert dead is not None and dead.message_id == str(message.job_id)
+                assert dead.headers["x-death"][0]["reason"] == "rejected"
+                await dead.ack()
+            for delay_ms in topology.delays_ms:
+                queue = await check.declare_queue(topology.delay_queue_name(delay_ms), passive=True)
+                assert queue.declaration_result.message_count == 0
+            main_queue = await check.declare_queue(topology.queue, passive=True)
+            assert main_queue.declaration_result.message_count == 0
+        finally:
+            await client.delete(job_key(message.job_id))
+            await store.close()
+            await publisher.close()
+            await worker_connection.close()
             await delete_topology(admin, topology)
             await admin.close()
 

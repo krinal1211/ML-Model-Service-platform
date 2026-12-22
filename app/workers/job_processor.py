@@ -1,7 +1,8 @@
 """Per-message decision logic for the inference worker, independent of RabbitMQ.
 
 `JobProcessor.process` takes one raw message body and returns a `Decision`
-(ACK, REQUEUE after a delay, or REJECT). The RabbitMQ consumer in
+(ACK, DELAY via a delay queue, REQUEUE after a sleep, or REJECT). The
+RabbitMQ consumer in
 `inference_worker.py` only carries that decision out, so every rule here can be
 unit-tested with fakes.
 
@@ -9,7 +10,10 @@ Safety rule: ACK or REJECT is returned only after the job's final state is
 persisted in Redis, or Redis shows there is nothing left for this message to
 do. REJECT (no requeue) sends the message to the dead-letter queue: it is used
 for malformed messages and for permanent failures once FAILED is stored.
-Completed and duplicate deliveries are ACKed; temporary errors are requeued.
+Completed and duplicate deliveries are ACKed. Temporary errors (after Redis
+is set back to QUEUED) and jobs whose lease another worker holds (Redis left
+untouched) are DELAYed: retried through a RabbitMQ delay queue (5 s, then
+15 s by default). Only Redis outages and unknown states still sleep + requeue.
 """
 
 import asyncio
@@ -50,15 +54,23 @@ class Action(StrEnum):
     ACK = "ACK"  # Done: remove the message from the queue.
     REQUEUE = "REQUEUE"  # Wait `delay_seconds`, then NACK with requeue=True.
     REJECT = "REJECT"  # Reject without requeue -> dead-letter queue (malformed or FAILED).
+    # Publish a confirmed copy to the `delay_ms` delay queue, then ACK; if the
+    # publish fails, wait `delay_ms` and NACK with requeue=True instead.
+    DELAY = "DELAY"
 
 
 @dataclass(frozen=True)
 class Decision:
-    """The processor's verdict for one delivery, with a reason for logs."""
+    """The processor's verdict for one delivery, with a reason for logs.
+
+    `delay_seconds` is the wait before a REQUEUE; `delay_ms` selects the delay
+    queue for a DELAY.
+    """
 
     action: Action
     reason: str
     delay_seconds: float = 0.0
+    delay_ms: int = 0
 
 
 class WorkerJobStore(Protocol):
@@ -101,25 +113,31 @@ class JobProcessor:
         inference_service: InferenceService,
         max_attempts: int,
         lease_seconds: int,
-        retry_delay_seconds: float = 2.0,
-        busy_delay_seconds: float = 5.0,
+        retry_delays_ms: tuple[int, ...] = (5000, 15000),
+        busy_delay_ms: int = 5000,
         store_unavailable_delay_seconds: float = 5.0,
         clock: Callable[[], datetime] = utc_now,
         token_factory: Callable[[], str] = lambda: uuid4().hex,
     ) -> None:
         """Wire the worker's collaborators and retry timing.
 
-        Called by the worker entry point (or tests with fakes). The retry delay
-        grows with the attempt number (2 s, 4 s, ...). `clock` and
-        `token_factory` are injectable for predictable tests.
+        Called by the worker entry point (or tests with fakes).
+        `retry_delays_ms` lists the delay after each failed attempt (attempt 1
+        uses the first entry, attempt 2 the second, later attempts the last);
+        each must have a declared delay queue. `busy_delay_ms` is used when
+        another worker holds the lease. `clock` and `token_factory` are
+        injectable for predictable tests. Raises `ValueError` for an empty
+        delay list.
         """
+        if not retry_delays_ms:
+            raise ValueError("retry_delays_ms must contain at least one delay.")
         self.store = store
         self.storage = storage
         self.inference_service = inference_service
         self.max_attempts = max_attempts
         self.lease_seconds = lease_seconds
-        self.retry_delay_seconds = retry_delay_seconds
-        self.busy_delay_seconds = busy_delay_seconds
+        self.retry_delays_ms = tuple(retry_delays_ms)
+        self.busy_delay_ms = busy_delay_ms
         self.store_unavailable_delay_seconds = store_unavailable_delay_seconds
         self.clock = clock
         self.token_factory = token_factory
@@ -177,12 +195,14 @@ class JobProcessor:
         and FINISHED leave nothing to do (image removed, message ACKed).
         EXHAUSTED means the claim script has already stored FAILED (e.g. the
         job crashed workers on every attempt), so the message is rejected to
-        the dead-letter queue. BUSY means another worker holds a valid lease,
-        so the message is requeued, never dropped, in case that worker crashes.
+        the dead-letter queue. BUSY means another worker holds a valid lease:
+        the message is delayed (re-checked later), never dropped, in case that
+        worker crashes. BUSY changes nothing in Redis: no attempt is counted
+        and the other worker's lease is left alone.
         """
         if claim.outcome is ClaimOutcome.BUSY:
-            logger.info("Job %s: another worker holds the lease; deferring.", message.job_id)
-            return Decision(Action.REQUEUE, "lease held by another worker", self.busy_delay_seconds)
+            logger.info("Job %s: another worker holds the lease; delaying.", message.job_id)
+            return Decision(Action.DELAY, "lease held by another worker", delay_ms=self.busy_delay_ms)
 
         await self._delete_image_quietly(message)
         if claim.outcome is ClaimOutcome.EXHAUSTED:
@@ -231,9 +251,11 @@ class JobProcessor:
     ) -> Decision:
         """Handle a temporary error: fail on the last attempt, otherwise retry.
 
-        Called by `process` with the attempt number just used. Before the
-        message is requeued the job goes back to QUEUED in Redis, so the next
-        delivery can claim it immediately instead of waiting for the lease.
+        Called by `process` with the attempt number just used. The job goes
+        back to QUEUED in Redis first, and only then is DELAY returned, so the
+        delayed copy can be claimed as soon as it returns (and, if the worker
+        dies before the copy is confirmed, the redelivered original can be
+        claimed at once). The delay comes from `retry_delay_for`.
         """
         if attempt >= self.max_attempts:
             return await self._fail(message, token, ERROR_ATTEMPTS_EXHAUSTED)
@@ -246,8 +268,10 @@ class JobProcessor:
             logger.warning("Job %s: could not release for retry; requeueing.", message.job_id)
             return self._store_unavailable()
         if outcome is TransitionOutcome.OK:
-            delay = self.retry_delay_seconds * attempt
-            return Decision(Action.REQUEUE, f"temporary error, retry after attempt {attempt}", delay)
+            delay_ms = self.retry_delay_for(attempt)
+            return Decision(
+                Action.DELAY, f"temporary error, retry after attempt {attempt}", delay_ms=delay_ms
+            )
         return await self._after_transition(message, outcome, "released")
 
     async def _after_transition(
@@ -275,6 +299,16 @@ class JobProcessor:
             return Decision(on_success, verb)
         logger.info("Job %s: %s; acknowledging.", message.job_id, outcome.value.lower())
         return Decision(Action.ACK, outcome.value.lower())
+
+    def retry_delay_for(self, attempt: int) -> int:
+        """Return the delay in ms after failed attempt number `attempt` (1-based).
+
+        Called by `_retry_or_fail`. Attempt 1 uses the first configured delay,
+        attempt 2 the second, and any later attempt the last one, so raising
+        `JOB_MAX_ATTEMPTS` never needs an undeclared delay queue.
+        """
+        index = min(max(attempt, 1), len(self.retry_delays_ms)) - 1
+        return self.retry_delays_ms[index]
 
     def _store_unavailable(self) -> Decision:
         """Build the decision used whenever Redis cannot be updated.

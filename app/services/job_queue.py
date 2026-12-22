@@ -10,6 +10,12 @@ Topology (declared idempotently by both the API and the worker):
         --(image_classification.dead)--> exchange "ml.jobs.dlx" (direct, durable)
         --> queue "ml.jobs.dead" (classic, durable, max 10,000, drop oldest)
 
+    delayed retry copy --(default exchange, key = queue name)-->
+        queue "ml.jobs.delay.5000ms" / "ml.jobs.delay.15000ms" (classic, durable,
+            fixed x-message-ttl, no consumers)
+        --(on expiry: dead-lettered to "ml.jobs" with key image_classification)-->
+        main job queue again
+
 Every publish failure is classified so the caller knows whether cleanup is safe:
 - `JobPublishFailedError`: the message was definitely NOT queued.
 - `JobPublishUncertainError`: the message MAY have been queued.
@@ -44,13 +50,17 @@ class JobTopology:
     dead_letter_queue: str
     dead_letter_routing_key: str
     dead_letter_max_length: int
+    delay_queue_prefix: str
+    delays_ms: tuple[int, ...]
 
     @classmethod
     def from_settings(cls, settings: Settings) -> Self:
         """Build the topology from application settings.
 
         Called by `create_job_publisher` and the worker's `consume` with the
-        settings; returns the topology both processes must agree on.
+        settings; returns the topology both processes must agree on. One delay
+        queue is declared for every distinct retry delay and the busy delay,
+        in ascending order (5000 ms and 15000 ms by default).
         """
         return cls(
             exchange=settings.job_exchange,
@@ -60,7 +70,35 @@ class JobTopology:
             dead_letter_queue=settings.job_dead_letter_queue,
             dead_letter_routing_key=settings.job_dead_letter_routing_key,
             dead_letter_max_length=settings.job_dead_letter_max_length,
+            delay_queue_prefix=settings.job_delay_queue_prefix,
+            delays_ms=tuple(sorted({*settings.job_retry_delays_ms, settings.job_busy_delay_ms})),
         )
+
+    def delay_queue_name(self, delay_ms: int) -> str:
+        """Return the name of the delay queue for one delay, e.g. "ml.jobs.delay.5000ms".
+
+        Called by `declare_job_topology` (and later by the worker's retry
+        publisher) with a delay in milliseconds. Putting the delay in the name
+        means changing a delay creates a new queue instead of conflicting with
+        the arguments of an existing one.
+        """
+        return f"{self.delay_queue_prefix}.{delay_ms}ms"
+
+    def delay_queue_arguments(self, delay_ms: int) -> dict[str, str | int]:
+        """Return the arguments of the delay queue for one delay.
+
+        Called by `declare_job_topology` with a delay in milliseconds. Every
+        message in the queue expires after the same fixed TTL, so the oldest
+        message is always the first to expire (no head-of-line blocking), and
+        RabbitMQ dead-letters it back to the main job exchange with the main
+        routing key, which puts it on the main job queue again.
+        """
+        return {
+            "x-queue-type": "classic",
+            "x-message-ttl": delay_ms,
+            "x-dead-letter-exchange": self.exchange,
+            "x-dead-letter-routing-key": self.routing_key,
+        }
 
     def main_queue_arguments(self) -> dict[str, str]:
         """Return the arguments of the main job queue.
@@ -181,30 +219,19 @@ class JobPublisher:
         outcome is unknown (confirm timeout or connection lost after sending).
         """
         exchange = await self._get_exchange()
-        amqp_message = aio_pika.Message(
-            body=message.model_dump_json().encode("utf-8"),
-            content_type="application/json",
-            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-            message_id=str(message.job_id),
+        amqp_message = build_job_amqp_message(
+            message.model_dump_json().encode("utf-8"), str(message.job_id)
         )
         try:
-            await exchange.publish(
+            await publish_confirmed(
+                exchange,
                 amqp_message,
                 routing_key=self.topology.routing_key,
-                mandatory=True,
                 timeout=self.confirm_timeout_seconds,
             )
-        except DeliveryError as exc:
-            # Broker answered Nack, or returned the message as unroutable
-            # (PublishError is a DeliveryError subclass): not queued.
-            raise JobPublishFailedError("RabbitMQ rejected the job message.") from exc
-        except Exception as exc:
-            # Timeout or connection/channel loss after the frames may have been
-            # sent: we cannot know whether the broker stored the message.
+        except JobPublishUncertainError:
             await self._reset()
-            raise JobPublishUncertainError(
-                "RabbitMQ did not confirm the job message."
-            ) from exc
+            raise
 
     async def close(self) -> None:
         """Close the RabbitMQ connection if one is open.
@@ -265,12 +292,120 @@ class JobPublisher:
                 logger.warning("Ignoring error while closing RabbitMQ connection.", exc_info=True)
 
 
+def build_job_amqp_message(body: bytes, message_id: str | None) -> aio_pika.Message:
+    """Build a fresh persistent JSON job message with no headers.
+
+    Called by `JobPublisher.publish` (new jobs) and `DelayedCopyPublisher`
+    (retry copies) with the JSON body and the job ID as `message_id`; returns
+    the message to publish. Headers are never set, so broker-added headers of
+    an earlier delivery (such as `x-death`) are never carried into a copy.
+    """
+    return aio_pika.Message(
+        body=body,
+        content_type="application/json",
+        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+        message_id=message_id,
+    )
+
+
+async def publish_confirmed(
+    exchange: AbstractExchange, message: aio_pika.Message, *, routing_key: str, timeout: float
+) -> None:
+    """Publish one mandatory message and wait for the broker's confirm.
+
+    Called by `JobPublisher.publish` and `DelayedCopyPublisher.publish_copy`
+    with an exchange on a channel opened with `publisher_confirms=True` and
+    `on_return_raises=True`. Returns only after RabbitMQ confirmed it stored
+    the message. Raises `JobPublishFailedError` when the broker answered Nack
+    or returned the message as unroutable (definitely not queued), and
+    `JobPublishUncertainError` on a timeout or connection/channel loss (it may
+    have been queued).
+    """
+    try:
+        await exchange.publish(message, routing_key=routing_key, mandatory=True, timeout=timeout)
+    except DeliveryError as exc:
+        # Broker answered Nack, or returned the message as unroutable
+        # (PublishError is a DeliveryError subclass): not queued.
+        raise JobPublishFailedError("RabbitMQ rejected the job message.") from exc
+    except Exception as exc:
+        # Timeout or connection/channel loss after the frames may have been
+        # sent: we cannot know whether the broker stored the message.
+        raise JobPublishUncertainError("RabbitMQ did not confirm the job message.") from exc
+
+
+class DelayedCopyPublisher:
+    """Publish confirmed retry copies of job messages into the delay queues.
+
+    Used by the worker. The copy goes through RabbitMQ's default exchange with
+    the delay queue's name as routing key; when its TTL expires, the delay
+    queue dead-letters it back to the main job queue. The worker ACKs the
+    original delivery only after this publisher returns (confirm received).
+    """
+
+    def __init__(
+        self, connection: AbstractConnection, topology: JobTopology, confirm_timeout_seconds: float
+    ) -> None:
+        """Store the worker's connection and topology; no channel is opened yet.
+
+        Called by the worker's `consume` with its open connection (whose
+        topology, including the delay queues, is already declared), the job
+        topology and the confirm timeout.
+        """
+        self._connection = connection
+        self.topology = topology
+        self.confirm_timeout_seconds = confirm_timeout_seconds
+        self._channel: AbstractChannel | None = None
+
+    async def publish_copy(self, body: bytes, message_id: str | None, delay_ms: int) -> None:
+        """Publish a fresh copy of a job message into the delay queue for `delay_ms`.
+
+        Called by the worker's `handle_delivery` with the original delivery's
+        body and `message_id` (never its headers) and one of the topology's
+        delays. Returns after the broker's confirm. Raises
+        `JobPublishFailedError` if the delay is not one of the declared delay
+        queues, the channel cannot be opened, or the copy was rejected or
+        unroutable (not queued); raises `JobPublishUncertainError` if the
+        confirm did not arrive (it may have been queued).
+        """
+        if delay_ms not in self.topology.delays_ms:
+            raise JobPublishFailedError(f"No delay queue is declared for {delay_ms} ms.")
+        channel = await self._get_channel()
+        await publish_confirmed(
+            channel.default_exchange,
+            build_job_amqp_message(body, message_id),
+            routing_key=self.topology.delay_queue_name(delay_ms),
+            timeout=self.confirm_timeout_seconds,
+        )
+
+    async def _get_channel(self) -> AbstractChannel:
+        """Return the publishing channel, opening a new one if needed.
+
+        Called by `publish_copy`. The channel is separate from the consuming
+        channel and has `on_return_raises=True`, so an unroutable copy raises
+        instead of looking like a success. If a previous channel was closed,
+        a new one is opened on the same connection. Raises
+        `JobPublishFailedError` if that fails (nothing was sent).
+        """
+        if self._channel is None or self._channel.is_closed:
+            try:
+                self._channel = await self._connection.channel(
+                    publisher_confirms=True, on_return_raises=True
+                )
+            except Exception as exc:
+                self._channel = None
+                raise JobPublishFailedError("Could not open the RabbitMQ publishing channel.") from exc
+        return self._channel
+
+
 async def declare_job_topology(channel: AbstractChannel, topology: JobTopology) -> AbstractExchange:
-    """Declare the dead-letter path and the main job path, and bind them.
+    """Declare the dead-letter path, the main job path and the delay queues.
 
     Called by `JobPublisher` and the worker's `consume` with an open channel
     and the topology. The dead-letter exchange and queue are declared first,
-    so a rejected message always has a destination. Declarations are
+    so a rejected message always has a destination; the delay queues come
+    last, after the main exchange they expire into. Delay queues need no
+    binding: copies are published to them through RabbitMQ's default
+    exchange, which routes by queue name. Declarations are
     idempotent, so every process can run this safely. Raises
     `JobTopologyMismatchError` (never deletes anything) if an object exists
     with different settings. Returns the main exchange used for publishing.
@@ -284,6 +419,11 @@ async def declare_job_topology(channel: AbstractChannel, topology: JobTopology) 
     exchange = await _declare_exchange(channel, topology.exchange)
     queue = await _declare_queue(channel, topology.queue, topology.main_queue_arguments())
     await queue.bind(exchange, routing_key=topology.routing_key)
+
+    for delay_ms in topology.delays_ms:
+        await _declare_queue(
+            channel, topology.delay_queue_name(delay_ms), topology.delay_queue_arguments(delay_ms)
+        )
     return exchange
 
 
