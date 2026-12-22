@@ -134,5 +134,19 @@ class Settings:
     job_retry_delays_ms: tuple[int, ...] = env_int_list("JOB_RETRY_DELAYS_MS", (5000, 15000))
     job_busy_delay_ms: int = env_int("JOB_BUSY_DELAY_MS", 5000)
 
+    # M3.4: recovery sweep run by `python -m app.workers.maintenance`. Every
+    # JOB_RECOVERY_INTERVAL_SECONDS it republishes QUEUED jobs untouched for
+    # JOB_RECOVERY_QUEUED_STALE_SECONDS and PROCESSING jobs whose lease expired
+    # JOB_RECOVERY_PROCESSING_GRACE_SECONDS ago, at most once per
+    # JOB_RECOVERY_REMARK_INTERVAL_SECONDS per job and at most
+    # JOB_RECOVERY_MAX_MARKS_PER_SWEEP jobs per sweep (SCAN COUNT
+    # JOB_RECOVERY_SCAN_COUNT). All must be positive integers.
+    job_recovery_interval_seconds: int = env_int("JOB_RECOVERY_INTERVAL_SECONDS", 60)
+    job_recovery_queued_stale_seconds: int = env_int("JOB_RECOVERY_QUEUED_STALE_SECONDS", 300)
+    job_recovery_processing_grace_seconds: int = env_int("JOB_RECOVERY_PROCESSING_GRACE_SECONDS", 60)
+    job_recovery_remark_interval_seconds: int = env_int("JOB_RECOVERY_REMARK_INTERVAL_SECONDS", 300)
+    job_recovery_max_marks_per_sweep: int = env_int("JOB_RECOVERY_MAX_MARKS_PER_SWEEP", 100)
+    job_recovery_scan_count: int = env_int("JOB_RECOVERY_SCAN_COUNT", 100)
+
 
 settings = Settings()

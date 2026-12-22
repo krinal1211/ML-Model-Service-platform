@@ -8,11 +8,11 @@ queue is never touched.
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import time
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import aio_pika
 import pytest
@@ -28,11 +28,15 @@ from app.services.job_queue import (
     JobTopologyMismatchError,
     declare_job_topology,
 )
+from app.services.job_recovery import JobRecoverySweep, RecoverySettings
 from app.services.job_store import (
     ClaimOutcome,
+    JobRecordUnreadableError,
     JobStore,
     JobStoreError,
     NewJobRecord,
+    RecoveryKind,
+    RecoveryMarkOutcome,
     TransitionOutcome,
     create_redis_client,
     job_key,
@@ -41,7 +45,8 @@ from app.workers.inference_worker import handle_delivery
 from app.services.image_preprocessing import InvalidImageError
 from app.services.image_storage import LocalImageStorage
 from app.workers.job_processor import Action, Decision, JobProcessor
-from job_fakes import make_png_bytes
+from app.workers.maintenance import MaintenanceComponents, run_maintenance
+from job_fakes import FakePublisher, make_png_bytes
 
 
 async def redis_is_reachable() -> bool:
@@ -1062,6 +1067,658 @@ def test_lua_late_renewal_only_while_the_token_still_owns_the_job(require_redis)
         assert await client.hget(key, "lease_expires_at") == owner_lease
 
     asyncio.run(with_test_job(scenario))
+
+
+# --- M3.4a recovery marking (real Lua, isolated test keys) --------------------
+
+RECOVERY_FIELDS = {"recovered_at", "recovery_count"}
+
+
+async def redis_now(client) -> float:
+    """Return the Redis server clock (`TIME`) in epoch seconds.
+
+    Called by recovery tests: staleness and lease expiry are judged on this
+    clock, which can differ from the Windows clock, so test timestamps are
+    built from it instead of from `time.time()`.
+    """
+    seconds, micros = await client.time()
+    return seconds + micros / 1_000_000
+
+
+def iso_at(epoch: float, style: str = "utc") -> str:
+    """Format an instant as an ISO 8601 `updated_at` string in a given style.
+
+    Called by recovery tests. "utc" is what the API/worker write
+    (`+00:00`, microseconds); the others write the same instant as "Z"
+    without microseconds, or with +05:30 / -04:00 offsets, to exercise the
+    script's timestamp parser.
+    """
+    instant = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    if style == "utc":
+        return instant.isoformat()
+    if style == "z-seconds":
+        return instant.isoformat(timespec="seconds").replace("+00:00", "Z")
+    offset = {"plus-0530": timedelta(hours=5, minutes=30), "minus-0400": timedelta(hours=-4)}[style]
+    return instant.astimezone(timezone(offset)).isoformat()
+
+
+async def make_stale_queued(client, job_id, age_seconds: float, style: str = "utc") -> str:
+    """Set a test job's `updated_at` to `age_seconds` before Redis' now; return it.
+
+    Called by QUEUED recovery tests to simulate a job waiting that long
+    without sleeping.
+    """
+    updated_at = iso_at(await redis_now(client) - age_seconds, style)
+    await client.hset(job_key(job_id), "updated_at", updated_at)
+    return updated_at
+
+
+def mark_queued(store: JobStore, job_id, observed: str, threshold: float = 300, interval: float = 300):
+    """Return the coroutine marking a QUEUED candidate (observed updated_at).
+
+    Called by recovery tests.
+    """
+    return store.mark_for_recovery(
+        job_id, kind=RecoveryKind.QUEUED, observed=observed,
+        threshold_seconds=threshold, remark_interval_seconds=interval,
+    )
+
+
+def mark_processing(store: JobStore, job_id, token: str, grace: float = 0, interval: float = 300):
+    """Return the coroutine marking a PROCESSING candidate (observed lease_token).
+
+    Called by recovery tests.
+    """
+    return store.mark_for_recovery(
+        job_id, kind=RecoveryKind.PROCESSING, observed=token,
+        threshold_seconds=grace, remark_interval_seconds=interval,
+    )
+
+
+def without_recovery_fields(fields: dict) -> dict:
+    """Return a hash's fields minus `recovered_at` and `recovery_count`.
+
+    Called by recovery tests to assert that marking changed nothing else.
+    """
+    return {name: value for name, value in fields.items() if name not in RECOVERY_FIELDS}
+
+
+@pytest.mark.parametrize("style", ["utc", "z-seconds", "plus-0530", "minus-0400"])
+def test_lua_mark_stale_queued_job_writes_only_recovery_fields(require_redis, style: str) -> None:
+    """Verify a QUEUED job waiting past the threshold is marked, and only marked.
+
+    Called by pytest per `updated_at` style (all denote the same instant).
+    A job 200 s old is NOT_STALE for a 300 s threshold; at 400 s it is
+    MARKED with count 1, `recovered_at` taken from Redis' clock, and every
+    other field (status, attempts, updated_at...) byte-identical.
+    """
+    async def scenario(store: JobStore, client, job_id) -> None:
+        """Check a fresh-enough and a stale timestamp, then the stored fields.
+
+        Called by `with_test_job`; performs the assertions.
+        """
+        key = job_key(job_id)
+        young = await make_stale_queued(client, job_id, 200, style)
+        assert (await mark_queued(store, job_id, young)).outcome is RecoveryMarkOutcome.NOT_STALE
+
+        observed = await make_stale_queued(client, job_id, 400, style)
+        before = await client.hgetall(key)
+        result = await mark_queued(store, job_id, observed)
+        marked_at_or_before = await redis_now(client)
+
+        assert (result.outcome, result.recovery_count) == (RecoveryMarkOutcome.MARKED, 1)
+        after = await client.hgetall(key)
+        assert without_recovery_fields(after) == before
+        assert after["recovery_count"] == "1"
+        assert marked_at_or_before - 2 < float(after["recovered_at"]) <= marked_at_or_before
+
+    asyncio.run(with_test_job(scenario))
+
+
+def test_lua_mark_refuses_fresh_changed_or_unreadable_queued_jobs(require_redis) -> None:
+    """Verify fresh, changed-updated_at, wrong-kind and unparseable QUEUED jobs are left alone.
+
+    Called by pytest; the record (including no recovery fields) must be
+    identical after every refused attempt.
+    """
+    async def scenario(store: JobStore, client, job_id) -> None:
+        """Try each refused case in turn.
+
+        Called by `with_test_job`; performs the assertions.
+        """
+        key = job_key(job_id)
+        fresh = await client.hget(key, "updated_at")  # just created by the API path
+        assert (await mark_queued(store, job_id, fresh)).outcome is RecoveryMarkOutcome.NOT_STALE
+
+        stale_seen = await make_stale_queued(client, job_id, 900)
+        await make_stale_queued(client, job_id, 800)  # e.g. a worker released it meanwhile
+        assert (await mark_queued(store, job_id, stale_seen)).outcome is RecoveryMarkOutcome.STATE_CHANGED
+
+        current = await client.hget(key, "updated_at")
+        wrong_kind = await mark_processing(store, job_id, current)
+        assert wrong_kind.outcome is RecoveryMarkOutcome.STATE_CHANGED
+
+        for unreadable in ("not-a-time", "2026-12-22T10:00:00"):  # the second has no UTC offset
+            await client.hset(key, "updated_at", unreadable)
+            result = await mark_queued(store, job_id, unreadable, threshold=0)
+            assert result.outcome is RecoveryMarkOutcome.INVALID_RECORD
+
+        assert not RECOVERY_FIELDS & set(await client.hgetall(key))
+
+    asyncio.run(with_test_job(scenario))
+
+
+def test_lua_mark_expired_processing_job_after_the_grace_period(require_redis) -> None:
+    """Verify an expired lease is marked only once it is older than the grace period.
+
+    Called by pytest; uses a 1 s lease and waits on the Redis clock. Just
+    after expiry a 3600 s grace still gives LEASE_ACTIVE; grace 0 marks it.
+    Status, attempts, token, lease expiry and updated_at stay identical.
+    """
+    async def scenario(store: JobStore, client, job_id) -> None:
+        """Claim with a short lease, let it expire, then try both graces.
+
+        Called by `with_test_job`; performs the assertions.
+        """
+        key = job_key(job_id)
+        await store.claim(job_id, **claim_args("crashed-worker", lease_seconds=1))
+        await wait_for_lease_expiry(client, key)
+
+        within_grace = await mark_processing(store, job_id, "crashed-worker", grace=3600)
+        assert within_grace.outcome is RecoveryMarkOutcome.LEASE_ACTIVE
+
+        before = await client.hgetall(key)
+        result = await mark_processing(store, job_id, "crashed-worker", grace=0)
+        after = await client.hgetall(key)
+
+        assert (result.outcome, result.recovery_count) == (RecoveryMarkOutcome.MARKED, 1)
+        assert without_recovery_fields(after) == before
+        assert (after["status"], after["attempts"], after["lease_token"]) == ("PROCESSING", "1", "crashed-worker")
+
+    asyncio.run(with_test_job(scenario))
+
+
+def test_lua_mark_refuses_live_lease_other_token_and_finished_jobs(require_redis) -> None:
+    """Verify a valid lease, another worker's token, COMPLETED and FAILED are never marked.
+
+    Called by pytest; each refused attempt must leave the record unchanged.
+    """
+    async def scenario(store: JobStore, client, job_id) -> None:
+        """Walk the job through PROCESSING, COMPLETED and FAILED, trying to mark each.
+
+        Called by `with_test_job`; performs the assertions.
+        """
+        key = job_key(job_id)
+        await store.claim(job_id, **claim_args("live-worker", lease_seconds=30))
+        before = await client.hgetall(key)
+        assert (await mark_processing(store, job_id, "live-worker")).outcome is RecoveryMarkOutcome.LEASE_ACTIVE
+        assert (await mark_processing(store, job_id, "old-token")).outcome is RecoveryMarkOutcome.STATE_CHANGED
+        assert await client.hgetall(key) == before
+
+        now = datetime.now(timezone.utc)
+        await store.complete(job_id, token="live-worker", predictions=[], now=now)
+        completed = await client.hgetall(key)
+        updated_at = completed["updated_at"]
+        assert (await mark_processing(store, job_id, "live-worker")).outcome is RecoveryMarkOutcome.FINISHED
+        assert (await mark_queued(store, job_id, updated_at, threshold=0)).outcome is RecoveryMarkOutcome.FINISHED
+        assert await client.hgetall(key) == completed
+
+        await client.hset(key, "status", "FAILED")
+        failed = await client.hgetall(key)
+        assert (await mark_queued(store, job_id, updated_at, threshold=0)).outcome is RecoveryMarkOutcome.FINISHED
+        assert await client.hgetall(key) == failed
+
+    asyncio.run(with_test_job(scenario))
+
+
+def test_lua_mark_missing_record_is_not_recreated(require_redis) -> None:
+    """Verify marking an unknown/expired job reports MISSING and creates no key.
+
+    Called by pytest when Redis is reachable.
+    """
+    async def scenario() -> None:
+        """Mark a job ID that has no record, as both kinds.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        client = create_redis_client(settings)
+        store = JobStore(client, ttl_seconds=60)
+        job_id = uuid4()
+        try:
+            assert (await mark_queued(store, job_id, "x", threshold=0)).outcome is RecoveryMarkOutcome.MISSING
+            assert (await mark_processing(store, job_id, "t")).outcome is RecoveryMarkOutcome.MISSING
+            assert await client.exists(job_key(job_id)) == 0
+        finally:
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_lua_concurrent_marks_succeed_exactly_once(require_redis) -> None:
+    """Verify that of ten simultaneous marks on separate connections exactly one wins.
+
+    Called by pytest; models several sweeps (or sweep instances) racing for
+    the same stale job. No lock is used: the script's atomic check-and-write
+    alone must let one through and report RECENTLY_RECOVERED to the rest.
+    """
+    async def scenario(store: JobStore, client, job_id) -> None:
+        """Race ten stores (own clients) against one stale QUEUED job.
+
+        Called by `with_test_job`; performs the assertions.
+        """
+        observed = await make_stale_queued(client, job_id, 600)
+        racers = [JobStore(create_redis_client(settings), ttl_seconds=3600) for _ in range(10)]
+        try:
+            results = await asyncio.gather(*(mark_queued(racer, job_id, observed) for racer in racers))
+        finally:
+            for racer in racers:
+                await racer.close()
+
+        outcomes = sorted(result.outcome.value for result in results)
+        assert outcomes == ["MARKED"] + ["RECENTLY_RECOVERED"] * 9
+        assert await client.hget(job_key(job_id), "recovery_count") == "1"
+
+    asyncio.run(with_test_job(scenario))
+
+
+@pytest.mark.parametrize("kind", [RecoveryKind.QUEUED, RecoveryKind.PROCESSING])
+def test_lua_recovery_marker_blocks_an_immediate_second_mark(require_redis, kind: RecoveryKind) -> None:
+    """Verify a fresh `recovered_at` prevents re-marking until the interval has passed.
+
+    Called by pytest for both kinds. The second mark with a 300 s interval
+    is RECENTLY_RECOVERED and writes nothing; with interval 0 (as if the
+    interval had passed) the job is marked again and the count reaches 2.
+    """
+    async def scenario(store: JobStore, client, job_id) -> None:
+        """Mark, retry immediately, then retry with no interval.
+
+        Called by `with_test_job`; performs the assertions.
+        """
+        key = job_key(job_id)
+        if kind is RecoveryKind.QUEUED:
+            observed = await make_stale_queued(client, job_id, 600)
+            attempt = lambda interval: mark_queued(store, job_id, observed, interval=interval)  # noqa: E731
+        else:
+            await store.claim(job_id, **claim_args("crashed-worker", lease_seconds=1))
+            await wait_for_lease_expiry(client, key)
+            attempt = lambda interval: mark_processing(store, job_id, "crashed-worker", interval=interval)  # noqa: E731
+
+        assert (await attempt(300)).outcome is RecoveryMarkOutcome.MARKED
+        after_first = await client.hgetall(key)
+        second = await attempt(300)
+        assert (second.outcome, second.recovery_count) == (RecoveryMarkOutcome.RECENTLY_RECOVERED, 1)
+        assert await client.hgetall(key) == after_first
+
+        third = await attempt(0)
+        assert (third.outcome, third.recovery_count) == (RecoveryMarkOutcome.MARKED, 2)
+
+    asyncio.run(with_test_job(scenario))
+
+
+def test_lua_mark_extends_but_never_shortens_the_ttl(require_redis) -> None:
+    """Verify marking raises a short TTL to the store TTL and leaves longer/no TTLs alone.
+
+    Called by pytest with a 3600 s store TTL: a 100 s TTL becomes about
+    3600 s, a 7200 s TTL stays about 7200 s, and a key without TTL keeps none.
+    """
+    async def scenario(store: JobStore, client, job_id) -> None:
+        """Mark three times (interval 0) under different starting TTLs.
+
+        Called by `with_test_job`; performs the assertions.
+        """
+        key = job_key(job_id)
+        observed = await make_stale_queued(client, job_id, 600)
+
+        await client.expire(key, 100)
+        assert (await mark_queued(store, job_id, observed, interval=0)).outcome is RecoveryMarkOutcome.MARKED
+        assert 3590 <= await client.ttl(key) <= 3600
+
+        await client.expire(key, 7200)
+        assert (await mark_queued(store, job_id, observed, interval=0)).outcome is RecoveryMarkOutcome.MARKED
+        assert 7190 <= await client.ttl(key) <= 7200
+
+        await client.persist(key)
+        assert (await mark_queued(store, job_id, observed, interval=0)).outcome is RecoveryMarkOutcome.MARKED
+        assert await client.ttl(key) == -1
+
+    asyncio.run(with_test_job(scenario))
+
+
+# --- M3.4b recovery sweep (real Redis/Lua; keys isolated by a random prefix) ----
+
+
+def prefixed_job_ids(count: int) -> tuple[str, list[UUID]]:
+    """Return a random 8-hex prefix and `count` job IDs starting with it.
+
+    Called by live sweep tests: scanning `job:<prefix>*` sees only these
+    test records, never real jobs in the development Redis.
+    """
+    prefix = uuid4().hex[:8]
+    return prefix, [UUID(prefix + str(uuid4())[8:]) for _ in range(count)]
+
+
+async def create_test_record(store: JobStore, job_id: UUID) -> None:
+    """Create a QUEUED record exactly as the API does (image ref matching the job).
+
+    Called by live sweep tests.
+    """
+    await store.create(NewJobRecord(job_id, f"{job_id}.png", "image/png", datetime.now(timezone.utc)))
+
+
+def test_live_scan_pages_through_matching_job_keys_and_reads_only_needed_fields(require_redis) -> None:
+    """Verify SCAN (COUNT 1, many pages) finds every prefixed job and the HMGET read is safe.
+
+    Called by pytest when Redis is reachable. A non-UUID key under the
+    prefix is skipped, a missing job reads as None, a non-hash key raises
+    `JobRecordUnreadableError`, and the read never includes `result`.
+    """
+    async def scenario() -> None:
+        """Create five records plus two odd keys, scan, read, clean up.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        client = create_redis_client(settings)
+        store = JobStore(client, ttl_seconds=60)
+        prefix, job_ids = prefixed_job_ids(5)
+        odd_key, string_id = f"job:{prefix}-not-a-uuid", UUID(prefix + str(uuid4())[8:])
+        try:
+            for job_id in job_ids:
+                await create_test_record(store, job_id)
+            await client.hset(job_key(job_ids[0]), "result", "[1, 2, 3]")
+            await client.set(odd_key, "x", ex=60)
+            await client.set(job_key(string_id), "not a hash", ex=60)
+
+            found, cursor, pages = [], 0, 0
+            while True:
+                cursor, page = await store.scan_job_ids(cursor, count=1, match=f"job:{prefix}*")
+                found.extend(page)
+                pages += 1
+                if cursor == 0:
+                    break
+            assert set(found) == {*job_ids, string_id} and pages > 1
+
+            fields = await store.get_recovery_fields(job_ids[0])
+            assert fields["status"] == "QUEUED" and "result" not in fields
+            assert await store.get_recovery_fields(uuid4()) is None
+            with pytest.raises(JobRecordUnreadableError):
+                await store.get_recovery_fields(string_id)
+        finally:
+            await client.delete(odd_key, job_key(string_id), *(job_key(job_id) for job_id in job_ids))
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_live_sweep_republishes_only_stuck_jobs_once(require_redis) -> None:
+    """Verify a real-Redis sweep republishes a stale QUEUED and an expired PROCESSING job only.
+
+    Called by pytest when Redis is reachable; uses a recording fake
+    publisher. A fresh QUEUED job, a live lease and a COMPLETED job are left
+    alone; the stuck jobs keep status, attempts and lease; an immediate
+    second sweep publishes nothing (RECENTLY_RECOVERED).
+    """
+    async def scenario() -> None:
+        """Build five prefixed jobs in different states and sweep twice.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        client = create_redis_client(settings)
+        store = JobStore(client, ttl_seconds=3600)
+        prefix, (stale, fresh, crashed, live, done) = prefixed_job_ids(5)
+        try:
+            for job_id in (stale, fresh, crashed, live, done):
+                await create_test_record(store, job_id)
+            await make_stale_queued(client, stale, 400)
+            await store.claim(crashed, **claim_args("crashed-worker", lease_seconds=1))
+            await store.claim(live, **claim_args("live-worker", lease_seconds=30))
+            await store.claim(done, **claim_args("done-worker", lease_seconds=30))
+            await store.complete(done, token="done-worker", predictions=[], now=datetime.now(timezone.utc))
+            await wait_for_lease_expiry(client, job_key(crashed))
+            crashed_before = await client.hgetall(job_key(crashed))
+
+            publisher = FakePublisher()
+            sweep = JobRecoverySweep(store=store, publisher=publisher, settings=RecoverySettings(
+                processing_grace_seconds=0, scan_count=2, scan_match=f"job:{prefix}*"))
+            report = await sweep.sweep()
+
+            assert sorted(str(message.job_id) for message in publisher.attempts) == sorted([str(stale), str(crashed)])
+            assert (report.marked, report.published, report.stopped_early) == (2, 2, None)
+            assert report.skipped == {"NOT_STALE": 1, "LEASE_ACTIVE": 1, "finished": 1}
+            assert without_recovery_fields(await client.hgetall(job_key(crashed))) == crashed_before
+            assert await client.hget(job_key(stale), "status") == "QUEUED"
+
+            again = await sweep.sweep()
+            assert again.published == 0 and again.skipped["RECENTLY_RECOVERED"] == 2
+        finally:
+            await client.delete(*(job_key(job_id) for job_id in (stale, fresh, crashed, live, done)))
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_live_sweep_publishes_through_the_real_job_publisher(require_redis, require_rabbitmq) -> None:
+    """Verify the republished message is the confirmed, persistent original, in an isolated queue.
+
+    Called by pytest when Redis and RabbitMQ are reachable. The sweep uses
+    the existing `JobPublisher` (confirms, mandatory, persistent) on a
+    test-only topology; the queued message must carry the job ID as
+    `message_id` and the same JSON body the API would have published.
+    """
+    async def scenario() -> None:
+        """Make one stuck job, sweep with a real publisher, read the queue, clean up.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        client = create_redis_client(settings)
+        store = JobStore(client, ttl_seconds=3600)
+        prefix, (job_id,) = prefixed_job_ids(1)
+        topology = make_topology(uuid4().hex[:8])
+        publisher = make_publisher(topology)
+        admin = await aio_pika.connect(**rabbitmq_options())
+        try:
+            await create_test_record(store, job_id)
+            record = await client.hgetall(job_key(job_id))
+            await make_stale_queued(client, job_id, 400)
+            sweep = JobRecoverySweep(store=store, publisher=publisher,
+                                     settings=RecoverySettings(scan_match=f"job:{prefix}*"))
+
+            report = await sweep.sweep()
+            assert (report.marked, report.published) == (1, 1)
+
+            channel = await admin.channel()
+            queue = await channel.declare_queue(topology.queue, passive=True)
+            delivered = await queue.get(timeout=5)
+            await delivered.ack()
+            expected = JobMessage(job_id=job_id, image_ref=record["image_ref"],
+                                  content_type=record["content_type"], submitted_at=record["created_at"])
+            assert JobMessage.model_validate_json(delivered.body) == expected
+            assert delivered.message_id == str(job_id)
+            assert delivered.delivery_mode == aio_pika.DeliveryMode.PERSISTENT
+            assert await queue.get(fail=False) is None
+        finally:
+            await publisher.close()
+            await delete_topology(admin, topology)
+            await admin.close()
+            await client.delete(job_key(job_id))
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+# --- M3.4c maintenance process (real Redis/RabbitMQ, isolated keys and queues) ----
+
+
+def stop_after_first_wait(stop: asyncio.Event):
+    """Return a wait function that ends the maintenance loop after its first sweep.
+
+    Called by live maintenance tests in place of the real interval wait.
+    """
+    async def wait(_stop: asyncio.Event, _timeout: float) -> None:
+        """Request shutdown instead of waiting for the interval."""
+        stop.set()
+
+    return wait
+
+
+async def make_stuck_jobs(store: JobStore, client, job_ids) -> None:
+    """Create QUEUED records for `job_ids` that have waited 400 s on the Redis clock.
+
+    Called by live maintenance tests.
+    """
+    for job_id in job_ids:
+        await create_test_record(store, job_id)
+        await make_stale_queued(client, job_id, 400)
+
+
+def test_live_maintenance_loop_republishes_through_a_real_publisher_and_closes_it(
+    require_redis, require_rabbitmq
+) -> None:
+    """Verify one maintenance run recovers a stuck job into an isolated queue and closes its clients.
+
+    Called by pytest when Redis and RabbitMQ are reachable. The components
+    are built like `create_maintenance` (real `JobStore`, real
+    `JobPublisher`), only on a test topology and a prefixed key pattern.
+    """
+    async def scenario() -> None:
+        """Run maintenance once, read the test queue, clean up.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        client = create_redis_client(settings)
+        prefix, (job_id,) = prefixed_job_ids(1)
+        topology = make_topology(uuid4().hex[:8])
+        admin = await aio_pika.connect(**rabbitmq_options())
+        store = JobStore(create_redis_client(settings), ttl_seconds=3600)
+        publisher = make_publisher(topology)
+        try:
+            await make_stuck_jobs(store, client, [job_id])
+            owned = MaintenanceComponents(
+                sweep=JobRecoverySweep(store=store, publisher=publisher,
+                                       settings=RecoverySettings(scan_match=f"job:{prefix}*")),
+                store=store, publisher=publisher,
+            )
+            stop = asyncio.Event()
+            sweeps = await run_maintenance(settings, stop=stop, components_factory=lambda _c: owned,
+                                           wait=stop_after_first_wait(stop))
+
+            assert sweeps == 1 and publisher._connection is None
+            channel = await admin.channel()
+            queue = await channel.declare_queue(topology.queue, passive=True)
+            delivered = await queue.get(timeout=5)
+            await delivered.ack()
+            assert delivered.message_id == str(job_id)
+            assert await client.hget(job_key(job_id), "recovery_count") == "1"
+            assert await client.hget(job_key(job_id), "status") == "QUEUED"
+        finally:
+            await delete_topology(admin, topology)
+            await admin.close()
+            await client.delete(job_key(job_id))
+            await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_live_concurrent_maintenance_instances_republish_each_job_once(require_redis) -> None:
+    """Verify three maintenance loops racing over 20 stuck jobs publish each exactly once.
+
+    Called by pytest when Redis is reachable. No leader lock exists: the
+    atomic Lua mark alone decides. Each instance has its own Redis client
+    and a recording publisher; together they must publish 20 distinct jobs,
+    and every record ends with recovery_count 1.
+    """
+    async def scenario() -> None:
+        """Start three loops at once over the same prefixed jobs.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        client = create_redis_client(settings)
+        setup_store = JobStore(client, ttl_seconds=3600)
+        prefix, job_ids = prefixed_job_ids(20)
+        publishers = [FakePublisher() for _ in range(3)]
+        try:
+            await make_stuck_jobs(setup_store, client, job_ids)
+
+            async def instance(publisher: FakePublisher) -> int:
+                """Run one maintenance instance for a single sweep."""
+                store = JobStore(create_redis_client(settings), ttl_seconds=3600)
+                owned = MaintenanceComponents(
+                    sweep=JobRecoverySweep(store=store, publisher=publisher, settings=RecoverySettings(
+                        scan_count=3, scan_match=f"job:{prefix}*")),
+                    store=store, publisher=publisher,
+                )
+                stop = asyncio.Event()
+                return await run_maintenance(settings, stop=stop, components_factory=lambda _c: owned,
+                                             wait=stop_after_first_wait(stop))
+
+            assert await asyncio.gather(*(instance(p) for p in publishers)) == [1, 1, 1]
+
+            published = [message.job_id for p in publishers for message in p.attempts]
+            assert len(published) == 20 and set(published) == set(job_ids)
+            for job_id in job_ids:
+                assert await client.hget(job_key(job_id), "recovery_count") == "1"
+            assert all(p.closed for p in publishers)
+        finally:
+            await client.delete(*(job_key(job_id) for job_id in job_ids))
+            await setup_store.close()
+
+    asyncio.run(scenario())
+
+
+def test_live_rabbitmq_outage_keeps_the_job_and_marker_and_the_loop_alive(require_redis) -> None:
+    """Verify a real `JobPublisher` that cannot reach RabbitMQ leaves the job QUEUED with its marker.
+
+    Called by pytest when Redis is reachable; the publisher points at a
+    closed port, so `JobPublishFailedError` is raised for real. Two sweeps
+    run: the first marks and fails to publish (sweep stopped early), the
+    second sees RECENTLY_RECOVERED; status and attempts never change.
+    """
+    async def scenario() -> None:
+        """Run two sweeps against a dead broker port.
+
+        Called by `asyncio.run`; performs the assertions.
+        """
+        client = create_redis_client(settings)
+        prefix, (job_id,) = prefixed_job_ids(1)
+        store = JobStore(create_redis_client(settings), ttl_seconds=3600)
+        publisher = make_publisher(make_topology(uuid4().hex[:8]), port=1)
+        reports = []
+        try:
+            await make_stuck_jobs(store, client, [job_id])
+            before = await client.hgetall(job_key(job_id))
+            inner = JobRecoverySweep(store=store, publisher=publisher,
+                                     settings=RecoverySettings(scan_match=f"job:{prefix}*"))
+
+            class Recording:
+                """Keep each report of the real sweep."""
+
+                settings = inner.settings
+
+                async def sweep(self):
+                    """Run the real sweep and keep its report."""
+                    reports.append(await inner.sweep())
+                    return reports[-1]
+
+            stop, calls = asyncio.Event(), {"n": 0}
+
+            async def wait(_stop, _timeout):
+                """Stop after the second sweep."""
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    stop.set()
+
+            owned = MaintenanceComponents(sweep=Recording(), store=store, publisher=publisher)
+            assert await run_maintenance(settings, stop=stop, components_factory=lambda _c: owned, wait=wait) == 2
+
+            assert [(r.marked, r.publish_failures, r.stopped_early) for r in reports] == [
+                (1, 1, "publish failed"), (0, 0, None)]
+            assert reports[1].skipped == {"RECENTLY_RECOVERED": 1}
+            after = await client.hgetall(job_key(job_id))
+            assert without_recovery_fields(after) == before and after["recovery_count"] == "1"
+        finally:
+            await client.delete(job_key(job_id))
+            await client.aclose()
+
+    asyncio.run(scenario())
 
 
 class SlowLiveInference:

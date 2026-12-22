@@ -1,7 +1,8 @@
 """In-memory stand-ins for Redis and RabbitMQ used by job tests (not a test module)."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
+from typing import Callable
 from uuid import UUID
 
 from PIL import Image
@@ -12,6 +13,10 @@ from app.services.job_store import (
     ClaimOutcome,
     ClaimResult,
     NewJobRecord,
+    RECOVERY_READ_FIELDS,
+    RecoveryKind,
+    RecoveryMarkOutcome,
+    RecoveryMarkResult,
     RenewResult,
     TransitionOutcome,
 )
@@ -295,3 +300,176 @@ class FakeDelivery:
         Called by `handle_delivery`.
         """
         self.actions.append(("reject", requeue))
+
+
+class FakeRecoveryStore:
+    """In-memory stand-in for the Redis side of the recovery sweep (M3.4b).
+
+    Records are dicts of string fields keyed by job ID, like Redis hashes.
+    `now` (epoch seconds) plays the Redis clock. `mark_for_recovery` follows
+    the same rules, in the same order, as `_MARK_RECOVERY_SCRIPT` (whose real
+    behaviour is tested against Redis). SCAN is paged `page_size` IDs at a
+    time, or follows `pages` exactly when a test sets it (to script
+    duplicates). `failures` maps "scan", "read" or "mark" to an exception
+    raised once; `before_read` / `before_mark` hooks let a test change or
+    delete a record at exactly that moment.
+    """
+
+    BASE_TIME = 1_800_000_000.0
+
+    def __init__(self, page_size: int = 3) -> None:
+        """Start empty at `BASE_TIME`.
+
+        Called by recovery tests with an optional SCAN page size.
+        """
+        self.records: dict[UUID, dict[str, str]] = {}
+        self.now = self.BASE_TIME
+        self.page_size = page_size
+        self.pages: list[list[UUID]] | None = None
+        self.failures: dict[str, Exception] = {}
+        self.before_read: Callable[[UUID], None] | None = None
+        self.before_mark: Callable[[UUID], None] | None = None
+        self.mark_calls: list[dict] = []
+        self.scan_calls: list[dict] = []
+
+    @staticmethod
+    def iso(epoch: float) -> str:
+        """Format epoch seconds the way the API/worker write `updated_at`.
+
+        Called by the record helpers below.
+        """
+        return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+    def add(self, job_id: UUID, status: str, **fields: str) -> dict[str, str]:
+        """Insert a record with valid message fields for `job_id`; return it.
+
+        Called by tests; `fields` override or extend the defaults.
+        """
+        created = self.iso(self.now - 3600)
+        record = {
+            "job_id": str(job_id),
+            "status": status,
+            "image_ref": f"{job_id}.png",
+            "content_type": "image/png",
+            "created_at": created,
+            "updated_at": created,
+            "attempts": "0",
+            **fields,
+        }
+        self.records[job_id] = record
+        return record
+
+    def add_queued(self, job_id: UUID, age_seconds: float, **fields: str) -> dict[str, str]:
+        """Insert a QUEUED record last updated `age_seconds` ago.
+
+        Called by tests.
+        """
+        return self.add(job_id, "QUEUED", updated_at=self.iso(self.now - age_seconds), **fields)
+
+    def add_processing(
+        self, job_id: UUID, token: str, expired_seconds_ago: float, **fields: str
+    ) -> dict[str, str]:
+        """Insert a PROCESSING record whose lease ended `expired_seconds_ago` (negative = still valid).
+
+        Called by tests.
+        """
+        return self.add(
+            job_id, "PROCESSING", attempts="1", lease_token=token,
+            lease_expires_at=f"{self.now - expired_seconds_ago:.6f}", **fields,
+        )
+
+    def _maybe_fail(self, operation: str) -> None:
+        """Raise and forget the injected failure for `operation`, if any.
+
+        Called at the start of each fake operation.
+        """
+        if operation in self.failures:
+            raise self.failures.pop(operation)
+
+    async def scan_job_ids(self, cursor: int = 0, *, count: int = 100, match: str = "job:*") -> tuple[int, list[UUID]]:
+        """Return one SCAN page and the next cursor (0 when done).
+
+        Called by the sweep; IDs are snapshotted from the records when the
+        sweep starts (cursor 0), like a SCAN over a key space that only
+        guarantees keys present for the whole scan.
+        """
+        self._maybe_fail("scan")
+        self.scan_calls.append({"cursor": cursor, "count": count, "match": match})
+        if self.pages is not None:
+            page = self.pages[cursor]
+            return (cursor + 1 if cursor + 1 < len(self.pages) else 0), list(page)
+        if cursor == 0:
+            self._snapshot = sorted(self.records, key=str)
+        page = self._snapshot[cursor:cursor + self.page_size]
+        next_cursor = cursor + self.page_size
+        return (next_cursor if next_cursor < len(self._snapshot) else 0), page
+
+    async def get_recovery_fields(self, job_id: UUID) -> dict[str, str] | None:
+        """Return the sweep's fields of a record, or None if it is gone.
+
+        Called by the sweep after SCAN; runs `before_read` first.
+        """
+        if self.before_read:
+            self.before_read(job_id)
+        self._maybe_fail("read")
+        record = self.records.get(job_id)
+        if record is None:
+            return None
+        return {name: record[name] for name in RECOVERY_READ_FIELDS if name in record}
+
+    async def mark_for_recovery(
+        self,
+        job_id: UUID,
+        *,
+        kind: RecoveryKind,
+        observed: str,
+        threshold_seconds: float,
+        remark_interval_seconds: float,
+    ) -> RecoveryMarkResult:
+        """Apply `_MARK_RECOVERY_SCRIPT`'s rules to the in-memory record.
+
+        Called by the sweep; runs `before_mark` first and records the call.
+        Writes only `recovered_at` and `recovery_count` when MARKED.
+        """
+        if self.before_mark:
+            self.before_mark(job_id)
+        self._maybe_fail("mark")
+        self.mark_calls.append({"job_id": job_id, "kind": kind, "observed": observed,
+                                "threshold": threshold_seconds, "interval": remark_interval_seconds})
+        record = self.records.get(job_id)
+        if record is None:
+            return RecoveryMarkResult(RecoveryMarkOutcome.MISSING)
+        count = int(record.get("recovery_count", "0"))
+
+        def result(outcome: RecoveryMarkOutcome) -> RecoveryMarkResult:
+            """Build a result carrying the current count."""
+            return RecoveryMarkResult(outcome, count)
+
+        status = record["status"]
+        if status in ("COMPLETED", "FAILED"):
+            return result(RecoveryMarkOutcome.FINISHED)
+        if status != kind.value:
+            return result(RecoveryMarkOutcome.STATE_CHANGED)
+        if kind is RecoveryKind.QUEUED:
+            if record.get("updated_at") != observed:
+                return result(RecoveryMarkOutcome.STATE_CHANGED)
+            try:
+                updated = datetime.fromisoformat(observed)
+            except ValueError:
+                return result(RecoveryMarkOutcome.INVALID_RECORD)
+            if updated.tzinfo is None:
+                return result(RecoveryMarkOutcome.INVALID_RECORD)
+            if self.now - updated.timestamp() < threshold_seconds:
+                return result(RecoveryMarkOutcome.NOT_STALE)
+        else:
+            if record.get("lease_token") != observed:
+                return result(RecoveryMarkOutcome.STATE_CHANGED)
+            if self.now - float(record["lease_expires_at"]) < threshold_seconds:
+                return result(RecoveryMarkOutcome.LEASE_ACTIVE)
+        recovered = record.get("recovered_at")
+        if recovered is not None and self.now - float(recovered) < remark_interval_seconds:
+            return result(RecoveryMarkOutcome.RECENTLY_RECOVERED)
+        count += 1
+        record["recovered_at"] = f"{self.now:.6f}"
+        record["recovery_count"] = str(count)
+        return result(RecoveryMarkOutcome.MARKED)

@@ -1,15 +1,17 @@
-"""Unit tests for `JobStore.renew_lease` (M3.3 lease renewal) without Redis.
+"""Unit tests for `JobStore.renew_lease` (M3.3) and `mark_for_recovery` (M3.4) without Redis.
 
 The real Lua behaviour is tested against Redis in
 `test_job_infrastructure_integration.py`. Here a fake Redis client checks how
 `renew_lease` calls its script and maps replies and errors, and the fake
 worker store (used by worker tests) is checked to follow the same rules.
-Fingerprints also pin the existing claim/transition scripts so lease work
-cannot change them by accident.
+Fingerprints also pin the existing claim/transition/renewal scripts so lease
+and recovery work cannot change them by accident. The recovery script's Lua
+behaviour is tested against the real Redis in the integration tests.
 """
 
 import asyncio
 import hashlib
+import math
 from uuid import UUID
 
 import pytest
@@ -19,6 +21,9 @@ import app.services.job_store as job_store_module
 from app.services.job_store import (
     JobStore,
     JobStoreError,
+    RecoveryKind,
+    RecoveryMarkOutcome,
+    RecoveryMarkResult,
     RenewResult,
     TransitionOutcome,
     job_key,
@@ -89,10 +94,11 @@ def renew_script(redis: FakeRedis) -> FakeScript:
         ("_COMPLETE_SCRIPT", "47c7a2929b2b89823eb1864908ee2fcccb96b555"),
         ("_FAIL_SCRIPT", "e5deef400cd4a2fef96b4e1b839c04ee40bc837d"),
         ("_RELEASE_SCRIPT", "cf2251bd13939df37e02202512b125d4d8cc0ffa"),
+        ("_RENEW_SCRIPT", "04853b1ddf2395e94386c8e98388c12bf3cd4b50"),
     ],
 )
 def test_existing_lua_scripts_are_unchanged(name: str, sha1: str) -> None:
-    """Pin the claim, guard, complete, fail and release scripts as of M3.2.
+    """Pin the claim, guard, complete, fail, release and renew scripts as of commit 49bd21b.
 
     Called by pytest per script; a failure means an existing atomic state
     transition was edited and must be reviewed deliberately.
@@ -268,3 +274,154 @@ def test_fake_renewal_failure_can_be_injected() -> None:
     with pytest.raises(JobStoreError):
         renew(store, "mine")
     assert renew(store, "mine").outcome is TransitionOutcome.OK
+
+
+# --- JobStore.mark_for_recovery (M3.4a) --------------------------------------
+
+
+def mark_script(redis: FakeRedis) -> FakeScript:
+    """Return the fake script registered for `_MARK_RECOVERY_SCRIPT`.
+
+    Called by recovery-mark tests after building a `JobStore`.
+    """
+    return redis.scripts[job_store_module._MARK_RECOVERY_SCRIPT]
+
+
+def mark(store: JobStore, **overrides) -> RecoveryMarkResult:
+    """Call `mark_for_recovery` with valid QUEUED defaults, overridden per test.
+
+    Called by recovery-mark unit tests; returns the result.
+    """
+    options = {
+        "kind": RecoveryKind.QUEUED,
+        "observed": "2026-12-22T10:00:00+00:00",
+        "threshold_seconds": 300,
+        "remark_interval_seconds": 300,
+        **overrides,
+    }
+    return asyncio.run(store.mark_for_recovery(JOB_ID, **options))
+
+
+def test_mark_script_writes_only_the_recovery_fields() -> None:
+    """Verify the recovery script never touches status, attempts, lease or updated_at.
+
+    Called by pytest; inspects the Lua source: exactly one HSET (of
+    recovered_at and recovery_count), no HDEL, an EXPIRE that can only
+    lengthen the TTL (GT), and the time taken from Redis TIME.
+    """
+    script = job_store_module._MARK_RECOVERY_SCRIPT
+    hset_lines = [line for line in script.splitlines() if "'HSET'" in line]
+
+    assert len(hset_lines) == 1
+    assert "'recovered_at'" in hset_lines[0] and "'recovery_count'" in hset_lines[0]
+    for field in ("'status'", "'attempts'", "'lease_token'", "'lease_expires_at'", "'updated_at'"):
+        assert field not in hset_lines[0]
+    assert "HDEL" not in script and "'DEL'" not in script
+    assert "redis.call('EXPIRE', KEYS[1], tonumber(ARGV[5]), 'GT')" in script
+    assert "redis.call('TIME')" in script
+    assert not script.startswith(job_store_module._TRANSITION_GUARD)
+
+
+@pytest.mark.parametrize("outcome", list(RecoveryMarkOutcome))
+def test_mark_for_recovery_maps_every_script_reply(outcome: RecoveryMarkOutcome) -> None:
+    """Verify each script outcome and count becomes the matching `RecoveryMarkResult`.
+
+    Called by pytest per outcome.
+    """
+    redis = FakeRedis()
+    store = JobStore(redis, ttl_seconds=3600)
+    mark_script(redis).reply = [outcome.value, "2"]
+
+    assert mark(store) == RecoveryMarkResult(outcome, recovery_count=2)
+
+
+@pytest.mark.parametrize(
+    ("kind", "observed", "threshold"),
+    [(RecoveryKind.QUEUED, "2026-12-22T10:00:00+00:00", 300), (RecoveryKind.PROCESSING, "token-1", 60)],
+)
+def test_mark_for_recovery_sends_kind_observed_value_thresholds_and_ttl(
+    kind: RecoveryKind, observed: str, threshold: int
+) -> None:
+    """Verify the job key and (kind, observed, threshold, interval, ttl) arguments.
+
+    Called by pytest for a QUEUED and a PROCESSING candidate.
+    """
+    redis = FakeRedis()
+    store = JobStore(redis, ttl_seconds=3600)
+    mark_script(redis).reply = ["MARKED", "1"]
+
+    mark(store, kind=kind, observed=observed, threshold_seconds=threshold, remark_interval_seconds=120)
+
+    assert mark_script(redis).calls == [
+        {"keys": [job_key(JOB_ID)], "args": [kind.value, observed, threshold, 120, 3600]}
+    ]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"kind": "COMPLETED"},
+        {"observed": ""},
+        {"threshold_seconds": -1},
+        {"threshold_seconds": math.inf},
+        {"threshold_seconds": math.nan},
+        {"remark_interval_seconds": -0.5},
+        {"remark_interval_seconds": math.inf},
+    ],
+    ids=["unknown-kind", "empty-observed", "negative-threshold", "infinite-threshold",
+         "nan-threshold", "negative-interval", "infinite-interval"],
+)
+def test_mark_for_recovery_rejects_invalid_arguments_without_calling_redis(overrides: dict) -> None:
+    """Verify bad arguments raise `ValueError` before any script runs.
+
+    Called by pytest per invalid argument.
+    """
+    redis = FakeRedis()
+    store = JobStore(redis, ttl_seconds=3600)
+
+    with pytest.raises(ValueError):
+        mark(store, **overrides)
+    assert mark_script(redis).calls == []
+
+
+def test_mark_for_recovery_reports_redis_failure_as_job_store_error() -> None:
+    """Verify a Redis error surfaces as `JobStoreError`, like the other operations.
+
+    Called by pytest with a script that raises a connection error.
+    """
+    redis = FakeRedis()
+    store = JobStore(redis, ttl_seconds=3600)
+    mark_script(redis).reply = RedisConnectionError("down")
+
+    with pytest.raises(JobStoreError):
+        mark(store)
+
+
+# --- JobStore.scan_job_ids / get_recovery_fields (M3.4b) ----------------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [({"match": "*"}, "match"), ({"match": "other:*"}, "match"), ({"count": 0}, "count")],
+    ids=["everything", "foreign-prefix", "zero-count"],
+)
+def test_scan_job_ids_refuses_patterns_outside_job_keys_and_bad_counts(kwargs: dict, message: str) -> None:
+    """Verify SCAN is never run over non-job keys or with a non-positive COUNT.
+
+    Called by pytest per invalid argument; the fake client has no `scan`, so
+    reaching Redis would fail differently.
+    """
+    store = JobStore(FakeRedis(), ttl_seconds=3600)
+
+    with pytest.raises(ValueError, match=message):
+        asyncio.run(store.scan_job_ids(0, **kwargs))
+
+
+def test_recovery_read_fields_never_include_large_or_secret_fields() -> None:
+    """Verify the sweep's HMGET reads what it needs and never the result payload.
+
+    Called by pytest.
+    """
+    assert job_store_module.RECOVERY_READ_FIELDS == (
+        "status", "updated_at", "lease_token", "image_ref", "content_type", "created_at",
+    )

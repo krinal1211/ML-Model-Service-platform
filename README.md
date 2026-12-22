@@ -11,7 +11,8 @@ A local-first M.Tech CSE project that is growing into a miniature distributed ma
 - **M3.1 implemented:** dead-letter exchange `ml.jobs.dlx` and dead-letter queue `ml.jobs.dead`. Malformed messages and FAILED jobs are moved there (after FAILED is stored in Redis) instead of being dropped. See [docs/architecture.md](docs/architecture.md) §4.6, including the one-time queue migration needed after M2.
 - **M3.2 implemented:** delayed retries through RabbitMQ delay queues `ml.jobs.delay.5000ms` and `ml.jobs.delay.15000ms`, so the worker no longer sleeps between attempts. A temporary failure is retried after 5 s, then after 15 s. A job whose lease another worker holds is re-checked after 5 s. See [docs/architecture.md](docs/architecture.md) §4.7.
 - **M3.3 implemented:** lease renewal (heartbeats). A worker's ownership of a job is a 30 s Redis lease that its heartbeat renews every 10 s while inference runs. A long inference therefore keeps its job, and a crashed worker's job is picked up by another worker after about 30–35 s instead of about 2 minutes. See [docs/architecture.md](docs/architecture.md) §4.8.
-- **Not implemented yet:** job scheduler, gRPC, dynamic batching, rate limiting, worker registry, stuck-job recovery, monitoring, autoscaling, containerized API/worker, Kubernetes.
+- **M3.4 implemented (recovery sweep):** a separate, lightweight maintenance process (`python -m app.workers.maintenance`) finds jobs whose Redis record says QUEUED or PROCESSING but whose RabbitMQ message is probably gone, and publishes their message again, so they are not stuck until their TTL. Giving up on a job that can never be recovered (exhaustion, DLQ) is not implemented yet. See [docs/architecture.md](docs/architecture.md) §4.9.
+- **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, job scheduler, gRPC, dynamic batching, rate limiting, worker registry, monitoring, autoscaling, containerized API/worker, Kubernetes.
 
 ## Architecture
 
@@ -58,10 +59,12 @@ app/
     job_store.py             Redis job records and atomic Lua state changes
     job_queue.py             RabbitMQ topology and confirmed publishing
     job_service.py           Job submission and status lookup
+    job_recovery.py          Recovery sweep: republish stuck jobs (M3.4)
   workers/
     job_processor.py         Per-message claim / ACK / retry decisions
     lease_heartbeat.py       Renews a running job's Redis lease (heartbeat)
     inference_worker.py      RabbitMQ consumer and worker entry point
+    maintenance.py           Maintenance process: runs the recovery sweep periodically
   main.py             FastAPI application and lifespan
 tests/                Unit tests (fakes) and Redis/RabbitMQ integration tests
 docs/architecture.md  Architecture and design decisions
@@ -179,7 +182,7 @@ QUEUED ──claim──▶ PROCESSING ──success──▶ COMPLETED
   - A worker owns a job through a Redis lease: a random token plus an expiry, 30 s by default. While the image is read and inference runs, a heartbeat renews the lease every 10 s with one atomic Lua script, so a slow job is never taken over while its worker is alive. The heartbeat is fully stopped before the result, failure or retry is stored.
   - Only the token holder can renew or finish a job. A worker that lost its job (for example after a long Redis outage) stops renewing, and its late result is refused, so it can never overwrite another worker's result.
   - If Redis is briefly unavailable, the renewal is retried at the next heartbeat.
-  - After 300 s of processing the heartbeat stops renewing, so a hung job is released to another worker about 30 s later.
+  - After 300 s of processing the heartbeat stops renewing, and the lease expires about 30 s later. That alone does not give the job to another worker: its only RabbitMQ message is still held, unacknowledged, by the stuck worker. RabbitMQ redelivers it only when that worker returns, its process dies, or RabbitMQ closes the worker's channel after its consumer timeout (30 minutes on this setup). With the maintenance process running, the job is instead republished about 60 s after the lease expired (within one more sweep interval), so another available worker can take it over.
 - When a job becomes FAILED, its queue message is moved to the dead-letter queue `ml.jobs.dead` for inspection.
 - Records expire one hour after their last update (`JOB_TTL_SECONDS`); afterwards `GET` returns 404.
 
@@ -211,7 +214,7 @@ Create your local `.env` from the template and replace the placeholder passwords
 copy .env.example .env
 ```
 
-`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (upload limit, TTL, attempts, lease, heartbeat interval, processing cap, hosts, queue names, retry and busy delays) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized.
+`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (upload limit, TTL, attempts, lease, heartbeat interval, processing cap, hosts, queue names, retry and busy delays, recovery sweep) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized.
 
 ## Run the platform
 
@@ -239,7 +242,20 @@ copy .env.example .env
 
    It logs `Worker consuming from 'ml.jobs.image_classification' (prefetch=1)`. More workers can be started the same way (each loads its own model, about 340 MB RAM). Ctrl+C stops a worker; a job it was processing is returned to the queue by RabbitMQ.
 
-4. **Try it** (Command Prompt):
+4. **Start the maintenance process** (optional but recommended; a third Command Prompt, virtual environment active):
+
+   ```cmd
+   python -m app.workers.maintenance
+   ```
+
+   It loads no model (no torch) and only talks to Redis and RabbitMQ. It runs a recovery sweep at once and then every 60 s, logging one summary line per sweep (`Recovery sweep: scanned …, marked …, published …`). A sweep republishes:
+
+   - a **QUEUED** job whose `updated_at` is at least 300 s old (its message may never have been queued, or was lost), and
+   - a **PROCESSING** job whose lease expired at least 60 s ago (no delivery is reclaiming it, for example a worker stuck after the processing cap),
+
+   at most once per job every 300 s and at most 100 jobs per sweep. Workers then process the republished message normally; a duplicate is harmless, because the atomic claim lets only one delivery run the job. The sweep never changes a job's status, attempts or lease, and it never acknowledges or removes RabbitMQ messages. If Redis or RabbitMQ is down, that sweep ends early and the next one tries again; a failed publish stops the current sweep and the job is retried after 300 s. Ctrl+C stops it cleanly. Several maintenance processes can run at once: an atomic Redis check lets only one of them republish a given job. Settings: `JOB_RECOVERY_INTERVAL_SECONDS` (60), `JOB_RECOVERY_QUEUED_STALE_SECONDS` (300), `JOB_RECOVERY_PROCESSING_GRACE_SECONDS` (60), `JOB_RECOVERY_REMARK_INTERVAL_SECONDS` (300), `JOB_RECOVERY_MAX_MARKS_PER_SWEEP` (100), `JOB_RECOVERY_SCAN_COUNT` (100); all must be positive integers.
+
+5. **Try it** (Command Prompt):
 
    ```cmd
    curl.exe -F "file=@C:/path/to/image.jpg;type=image/jpeg" http://127.0.0.1:8000/v1/jobs
@@ -296,16 +312,33 @@ Run on 2026-12-22 with both containers and the updated API and worker. The effec
   - Writes with the crashed worker's token were refused: a renewal while the new worker owned the job returned LEASE_LOST, and renew, complete, fail and release after completion returned ALREADY_FINISHED, leaving the record unchanged.
 - In every run the main and delay queues ended empty, and the existing DLQ message was untouched.
 
+## Verified end-to-end behaviour (M3.4)
+
+These are **isolated real-stack verification results**, run on 2026-12-22 on one laptop. They are functional checks, not production load tests; no throughput or latency was measured. The real API, two inference workers and `python -m app.workers.maintenance` ran as separate processes against the real Redis and RabbitMQ containers, but isolated from development data: Redis database 15 (development data is in database 0), a temporary RabbitMQ vhost `ml-serving-m34d-test` and a temporary image folder, all removed afterwards. Shortened thresholds were set only in those processes' environment (sweep every 5 s, 5 s processing grace, 5 s lease for the simulated abandoned worker); the project defaults were not changed. A test harness only created the broken states and observed the results; no fault injection was added to application code.
+
+- **Missing message for a QUEUED job (G1):** a job was saved as QUEUED with its image but no RabbitMQ message, and its `updated_at` was set 400 s in the past (on the Redis clock). The maintenance process's first sweep, run at startup, marked it and republished its original message, which the broker confirmed. Exactly one message was then in the queue. Later sweeps reported the job as recently recovered and published nothing more. A worker then completed it on attempt 1. Status, attempts and `updated_at` were not changed by the recovery.
+- **Expired PROCESSING job whose delivery was still held (G4):** the job's message was taken and held unacknowledged by a simulated abandoned worker, which had claimed the job with a 5 s lease. After the lease and the grace period had passed, the maintenance process republished the job without changing its status, attempts or lease token, while the original delivery was still unacknowledged. A second worker completed it on attempt 2.
+- **The old owner cannot overwrite the result:** after that, renew, complete, fail and release with the abandoned worker's token were all refused (ALREADY_FINISHED), and the record stayed unchanged. When the abandoned worker's connection closed, RabbitMQ redelivered the held original; the worker acknowledged it as a duplicate of a finished job, again without changing the record.
+- **Concurrent maintenance instances:** three maintenance loops started at the same time over 20 stuck jobs republished each job exactly once, and every record ended with `recovery_count` 1. No lock is used; the atomic Redis mark alone decides. (Verified by the live integration test `test_live_concurrent_maintenance_instances_republish_each_job_once`, which runs the three loops in one test process against the real Redis with recording publishers, not as three separate processes.)
+- **Normal path unchanged:** a normal `POST /v1/jobs` through the isolated API returned 202 and the job completed on attempt 1.
+- **Recovery fields stay internal:** `GET /v1/jobs/{job_id}` for a recovered job and for the normal job returned only `job_id`, `status`, `created_at`, `updated_at`, `predictions` and `error`; `recovered_at` and `recovery_count` never appeared.
+- Afterwards the isolated queues were empty and their arguments matched M3.1/M3.2. The development Redis database and the development vhost, including its existing DLQ message, were identical before and after.
+
+Not shown by these runs: recovery cannot stop a hung inference thread (Python cannot terminate a running thread). It only lets another worker take over the job. Graceful shutdown on SIGINT/SIGTERM is covered by unit tests, because a Windows test harness cannot send Ctrl+C to a child process.
+
 ## Known limitations
 
 - **Crash recovery waits for the lease:** a job held by a crashed worker is retried once its 30 s lease expires, about 30–35 s including the 5 s re-check delay.
-- **A running inference cannot be stopped:** Python cannot forcibly terminate a thread that is already running. If the worker is stopped, or a job hits the 300 s processing cap, the job itself is released safely, but the inference thread keeps running until it finishes. On shutdown the worker waits for it, so a truly hung inference requires killing the process. The job is then recovered by another worker.
+- **A running inference cannot be stopped:** Python cannot forcibly terminate a thread that is already running. If the worker is stopped, the heartbeat stops and nothing is written, but the inference thread keeps running until it finishes. On shutdown the worker waits for it, so a truly hung inference requires killing the process; RabbitMQ then redelivers the job to another worker. If a job hits the 300 s processing cap, renewal stops, but the hung worker keeps holding the job's message, so no other worker receives it until that worker returns or dies, or RabbitMQ's 30-minute consumer timeout closes its channel, unless the maintenance process republishes the job (about 60–120 s after the lease expired). The stuck worker itself stays busy either way.
 - **At-least-once processing:** after a crash or lease takeover, inference can run more than once; results are identical, so this only costs CPU.
 - **Some waits still block the worker:** retries no longer do, but a Redis outage (5 s), an unexpected error (5 s) and the fallback after an unconfirmed delayed copy (5 or 15 s) are still sleeps, during which the worker takes no other job.
-- **A delayed retry can be lost in a broker crash:** RabbitMQ moves expired copies out of a delay queue at most once. If it crashes at that moment, the job stays QUEUED until its TTL. Stuck-job recovery is planned for M3.4.
+- **A delayed retry can be lost in a broker crash:** RabbitMQ moves expired copies out of a delay queue at most once. If it crashes at that moment, the job stays QUEUED; with the maintenance process running it is republished after 300–360 s, otherwise it waits for its TTL.
 - **A stale retry copy can skip a backoff:** if a worker dies after its retry copy is confirmed but before acknowledging the original, both copies are delivered. Redis' atomic claim prevents duplicate results, but the extra copy can use an attempt early. At most three attempts still run.
 - **Upgrading from M2 needs a one-time queue migration:** the M2 queue has no dead-letter arguments, so `POST /v1/jobs` returns 503 and the worker logs the migration command until the empty queue is deleted and recreated (docs/architecture.md §4.6).
-- **Stuck or orphaned data after rare crashes:** a job can remain QUEUED until its TTL if the API crashes between writing Redis and publishing (or the publish outcome stays unknown); an image file can be left behind after some crash sequences. No cleanup task exists yet.
+- **Stuck jobs need the maintenance process:** if the API crashes between writing Redis and publishing (or the publish outcome stays unknown), the job is QUEUED with no message. The maintenance process republishes it after about 5–6 minutes; without it, the job waits for its TTL.
+- **Recovery never gives up yet:** a job that keeps getting republished but is never processed (for example because RabbitMQ keeps rejecting it) is retried every 300 s until its TTL. Exhaustion and dead-lettering of such jobs are future work; `recovery_count` is recorded but not acted on.
+- **Recovery cost grows with active jobs:** each sweep runs one small Redis script per QUEUED or PROCESSING job (SCAN, no index). Fine at this scale; a large deployment would want an index.
+- **Orphaned images:** an image file can be left behind after some crash sequences. No cleanup task exists yet.
 - **Backlogs longer than the TTL** lose jobs: an expired record makes the worker drop the message, and `GET` returns 404.
 - **Single machine only:** image sharing uses a local folder; multiple hosts would need shared network storage.
 - **`/health` is liveness only;** it does not report Redis or RabbitMQ status.

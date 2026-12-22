@@ -265,6 +265,23 @@ def test_processing_job_hides_internal_fields(jobs_context) -> None:
     assert "secret-token" not in response.text and "image_ref" not in response.text
 
 
+@pytest.mark.parametrize("status_value", ["QUEUED", "PROCESSING"])
+def test_recovery_fields_are_never_exposed(jobs_context, status_value: str) -> None:
+    """Verify the internal M3.4 recovery marker fields stay out of the status response.
+
+    Called by pytest per recoverable status with the jobs fixture; asserts
+    only the public fields are returned and neither marker value appears.
+    """
+    client, store, _publisher, _storage_dir = jobs_context
+    put_hash(store, status_value, recovered_at="1797920604.123456", recovery_count="2")
+
+    response = get_status(client)
+
+    assert response.status_code == 200 and set(response.json()) == STATUS_FIELDS
+    assert "recovered_at" not in response.text and "1797920604.123456" not in response.text
+    assert "recovery_count" not in response.text
+
+
 def test_requeued_job_does_not_expose_last_error(jobs_context) -> None:
     """Verify a job back in QUEUED after a temporary error shows no error.
 
