@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the platform as implemented through M3.4: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, delayed retries through RabbitMQ delay queues from M3.2, lease renewal (heartbeats) for running jobs from M3.3, and recovery of stuck jobs by a separate maintenance process from M3.4.
+This document describes the platform as implemented through M3.4: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, delayed retries through RabbitMQ delay queues from M3.2, lease renewal (heartbeats) for running jobs from M3.3, and recovery of stuck jobs by a separate maintenance process from M3.4. It also covers the gRPC contract added in M4.0 (section 9), which nothing uses yet.
 
 ## 1. Components
 
@@ -307,6 +307,7 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - `app/workers/inference_worker.py`: consumer loop, prefetch, carrying out ACK/DELAY/REQUEUE/REJECT (including the DELAY fallback), reconnects, entry point.
 - `app/services/job_recovery.py`: `JobRecoverySweep` (SCAN, atomic mark, confirmed republish, sweep limits) and `RecoverySettings` (4.10).
 - `app/workers/maintenance.py`: maintenance entry point: builds store, publisher and sweep from settings, sweeps periodically, graceful shutdown (4.10).
+- `proto/inference.proto`, `app/generated/`: the M4 gRPC contract and the code generated from it (section 9); not used by any process yet.
 - `app/models/`, `app/services/image_preprocessing.py`, `app/services/inference_service.py`: M1 inference code, reused unchanged by the worker.
 
 ## 6. Infrastructure (`docker-compose.yml`)
@@ -325,7 +326,8 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - Retries with increasing delays use RabbitMQ delay queues (M3.2: 5 s, then 15 s), without plugins.
 - Job-level heartbeats are implemented as Redis lease renewal (M3.3).
 - Stuck-job recovery is implemented as a periodic recovery sweep in a separate maintenance process (M3.4, 4.10); recovery exhaustion is not.
-- Not yet implemented: rate limiter, job scheduler, gRPC, dynamic batching, worker registry, recovery exhaustion, orphaned-image cleanup, Prometheus metrics, autoscaling.
+- The gRPC contract for scheduler-to-worker communication is defined (M4.0, section 9).
+- Not yet implemented: rate limiter, job scheduler, gRPC server and client, dynamic batching, worker registry, recovery exhaustion, orphaned-image cleanup, Prometheus metrics, autoscaling.
 
 ## 8. Known limitations
 
@@ -344,3 +346,21 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 8. A queue backlog longer than the TTL drops jobs (expired record → message discarded → 404).
 9. Shared storage is a local folder, so API and workers must run on the same machine (a shared Docker volume is planned when they are containerized).
 10. `/health` reports process liveness only, not Redis/RabbitMQ readiness.
+
+## 9. gRPC contract (M4.0)
+
+`proto/inference.proto` (package `mlserving.inference.v1`, proto3) defines the interface M4 will use between the job scheduler and the inference workers. M4.0 adds the contract and its generated code only: no process starts a gRPC server or client, and the job pipeline above is unchanged.
+
+| Service | Method | Request → response | Purpose |
+|---|---|---|---|
+| `Inference` (worker) | `Predict` | `PredictRequest{job_id, image}` → `PredictResponse{job_id, predictions[label, score]}` | Classify one image; the worker's batching (later M4 step) groups concurrent calls |
+| `Inference` (worker) | `Health` | `HealthRequest{}` → `HealthResponse{status}` | `SERVING` / `NOT_SERVING`; the default value 0 (`SERVING_STATUS_UNSPECIFIED`) means not serving |
+| `WorkerManager` (scheduler side) | `Heartbeat` | `HeartbeatRequest{worker_id, active_jobs, capacity}` → `HeartbeatResponse{accepted}` | Worker liveness and load reports for least-loaded selection |
+
+All methods are unary. Types: `job_id` and `worker_id` are strings (the job UUID in canonical form), `image` holds the raw uploaded bytes, `score` is a `double`, and the load counts are `uint32`, so negative values cannot be sent.
+
+This worker heartbeat (worker liveness, `WorkerManager.Heartbeat`) is separate from the M3.3 job-lease heartbeat (`LeaseHeartbeat`, section 4.8), which renews one job's Redis lease.
+
+`app/generated/inference_pb2.py` (messages) and `inference_pb2_grpc.py` (stubs, servicer bases, `add_*Servicer_to_server`) are produced by `grpc_tools.protoc` with the virtual path `app/generated=proto`, so they use package imports. They are never edited by hand; `tests/test_grpc_contract.py` checks the contract and fails if they differ from a fresh generation. Dependencies: `grpcio` and `protobuf` at run time, `grpcio-tools` for generation.
+
+Open points for later M4 steps: the 10 MB upload limit is above gRPC's default 4 MB message limit, so the server and client must raise their message size limits; a worker's gRPC address will be needed for registration (adding a field with a new number keeps the contract compatible).

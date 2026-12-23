@@ -12,7 +12,8 @@ A local-first M.Tech CSE project that is growing into a miniature distributed ma
 - **M3.2 implemented:** delayed retries through RabbitMQ delay queues `ml.jobs.delay.5000ms` and `ml.jobs.delay.15000ms`, so the worker no longer sleeps between attempts. A temporary failure is retried after 5 s, then after 15 s. A job whose lease another worker holds is re-checked after 5 s. See [docs/architecture.md](docs/architecture.md) §4.7.
 - **M3.3 implemented:** lease renewal (heartbeats). A worker's ownership of a job is a 30 s Redis lease that its heartbeat renews every 10 s while inference runs. A long inference therefore keeps its job, and a crashed worker's job is picked up by another worker after about 30–35 s instead of about 2 minutes. See [docs/architecture.md](docs/architecture.md) §4.8.
 - **M3.4 implemented (recovery sweep):** a separate, lightweight maintenance process (`python -m app.workers.maintenance`) finds jobs whose Redis record says QUEUED or PROCESSING but whose RabbitMQ message is probably gone, and publishes their message again, so they are not stuck until their TTL. Giving up on a job that can never be recovered (exhaustion, DLQ) is not implemented yet. See [docs/architecture.md](docs/architecture.md) §4.9.
-- **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, job scheduler, gRPC, dynamic batching, rate limiting, worker registry, monitoring, autoscaling, containerized API/worker, Kubernetes.
+- **M4.0 implemented (gRPC contract only):** `proto/inference.proto` defines the messages and services the M4 job scheduler and inference workers will exchange, and `app/generated/` holds the Python code generated from it. No gRPC server, client, scheduler, worker registry or batching exists yet; see [M4.0: gRPC contract](#m40-grpc-contract).
+- **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, job scheduler, gRPC server and client, dynamic batching, rate limiting, worker registry, monitoring, autoscaling, containerized API/worker, Kubernetes.
 
 ## Architecture
 
@@ -65,7 +66,12 @@ app/
     lease_heartbeat.py       Renews a running job's Redis lease (heartbeat)
     inference_worker.py      RabbitMQ consumer and worker entry point
     maintenance.py           Maintenance process: runs the recovery sweep periodically
+  generated/
+    inference_pb2.py         Generated protobuf message classes (do not edit)
+    inference_pb2_grpc.py    Generated gRPC stubs and servicer bases (do not edit)
   main.py             FastAPI application and lifespan
+proto/
+  inference.proto     gRPC contract between scheduler and workers (M4)
 tests/                Unit tests (fakes) and Redis/RabbitMQ integration tests
 docs/architecture.md  Architecture and design decisions
 docker-compose.yml    Redis and RabbitMQ for local development
@@ -185,6 +191,35 @@ QUEUED ──claim──▶ PROCESSING ──success──▶ COMPLETED
   - After 300 s of processing the heartbeat stops renewing, and the lease expires about 30 s later. That alone does not give the job to another worker: its only RabbitMQ message is still held, unacknowledged, by the stuck worker. RabbitMQ redelivers it only when that worker returns, its process dies, or RabbitMQ closes the worker's channel after its consumer timeout (30 minutes on this setup). With the maintenance process running, the job is instead republished about 60 s after the lease expired (within one more sweep interval), so another available worker can take it over.
 - When a job becomes FAILED, its queue message is moved to the dead-letter queue `ml.jobs.dead` for inspection.
 - Records expire one hour after their last update (`JOB_TTL_SECONDS`); afterwards `GET` returns 404.
+
+## M4.0: gRPC contract
+
+In M4 a job scheduler will hand jobs to inference workers over gRPC, a fast binary protocol with a strict, shared contract. M4.0 adds only that contract and its generated code; nothing uses it yet, and the API, worker and maintenance process are unchanged.
+
+**The `.proto` file.** [proto/inference.proto](proto/inference.proto) is the single source of truth for what the scheduler and workers send each other: the message types, their numbered fields, and the services with their methods (package `mlserving.inference.v1`). Field numbers identify fields on the wire, so they are never reused or renumbered; new fields get new numbers.
+
+**Services.**
+
+- `Inference` (served by each inference worker):
+  - `Predict(PredictRequest) → PredictResponse`: classify one image. The request carries the `job_id` and the raw image bytes; the response echoes the `job_id` and lists the predictions (`label`, `score`), best first.
+  - `Health(HealthRequest) → HealthResponse`: whether the worker accepts inference traffic (`SERVING`, `NOT_SERVING`; an unset value means not serving).
+- `WorkerManager` (served by the scheduler side):
+  - `Heartbeat(HeartbeatRequest) → HeartbeatResponse`: a worker's periodic liveness and load report (`worker_id`, `active_jobs`, `capacity`); the response says whether it was `accepted`.
+
+**Generated files.** `grpc_tools.protoc` turns the contract into Python in `app/generated/`:
+
+- `inference_pb2.py`: the message classes (`PredictRequest`, `HeartbeatRequest`, ...) and the `ServingStatus` enum, with serialization to and from bytes.
+- `inference_pb2_grpc.py`: the client stubs (`InferenceStub`, `WorkerManagerStub`), the servicer base classes a server overrides (`InferenceServicer`, `WorkerManagerServicer`) and the `add_*Servicer_to_server` helpers. Its docstrings come from the comments in the `.proto` file.
+
+They import only `grpc` and `protobuf` (never torch) and must not be edited by hand. They are generated code, so they are exempt from the project's docstring rule.
+
+**Regenerating.** After changing `proto/inference.proto`, run from the project root (virtual environment active):
+
+```cmd
+python -m grpc_tools.protoc --proto_path=app/generated=proto --python_out=. --grpc_python_out=. app/generated/inference.proto
+```
+
+The `app/generated=proto` mapping makes the generated code import itself as `from app.generated import inference_pb2`, so it works from the project root without editing. `tests/test_grpc_contract.py` regenerates the code into a temporary folder and fails if the committed files differ, so a forgotten regeneration is caught.
 
 ## Requirements
 

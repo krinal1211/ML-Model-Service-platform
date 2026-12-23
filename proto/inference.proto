@@ -1,0 +1,86 @@
+// gRPC contract between the job scheduler and the inference workers (M4).
+//
+// This file is the single source of truth for the messages and services the
+// scheduler and workers exchange. The Python modules in app/generated/ are
+// generated from it and must never be edited by hand. Regenerate them from
+// the project root after any change:
+//
+//   python -m grpc_tools.protoc --proto_path=app/generated=proto \
+//       --python_out=. --grpc_python_out=. app/generated/inference.proto
+//
+// The virtual import path app/generated=proto makes the generated code use
+// package imports (from app.generated import inference_pb2), so it works
+// from the project root without editing the output.
+//
+// Compatibility rules: never reuse or renumber a field; add new fields with
+// new numbers; remove a field only by marking its number `reserved`.
+
+syntax = "proto3";
+
+package mlserving.inference.v1;
+
+// Runs image classification on an inference worker.
+service Inference {
+  // Classify one image and return its top predictions.
+  rpc Predict(PredictRequest) returns (PredictResponse);
+
+  // Report whether this worker can accept Predict calls.
+  rpc Health(HealthRequest) returns (HealthResponse);
+}
+
+// Tracks which inference workers are alive and how busy they are.
+service WorkerManager {
+  // Record a worker's periodic liveness and load report.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+}
+
+// One image to classify for one job.
+message PredictRequest {
+  // Job UUID in its canonical text form, echoed back in the response.
+  string job_id = 1;
+  // Raw uploaded image file bytes (JPEG, PNG, ...); decoded by the worker.
+  bytes image = 2;
+}
+
+// One class label and its probability.
+message Prediction {
+  string label = 1;
+  // Softmax probability between 0 and 1.
+  double score = 2;
+}
+
+// Result of one Predict call, best prediction first (at most five).
+message PredictResponse {
+  string job_id = 1;
+  repeated Prediction predictions = 2;
+}
+
+// Health has no parameters; a dedicated message keeps the API extensible.
+message HealthRequest {}
+
+// Whether the worker is ready for inference traffic.
+enum ServingStatus {
+  // Default for an unset field; treat as not serving.
+  SERVING_STATUS_UNSPECIFIED = 0;
+  SERVING = 1;
+  NOT_SERVING = 2;
+}
+
+message HealthResponse {
+  ServingStatus status = 1;
+}
+
+// A worker's periodic liveness and load report.
+message HeartbeatRequest {
+  // Unique per worker process start.
+  string worker_id = 1;
+  // Jobs the worker is currently processing.
+  uint32 active_jobs = 2;
+  // Maximum jobs the worker accepts at the same time.
+  uint32 capacity = 3;
+}
+
+message HeartbeatResponse {
+  // True when the manager recorded the heartbeat.
+  bool accepted = 1;
+}
