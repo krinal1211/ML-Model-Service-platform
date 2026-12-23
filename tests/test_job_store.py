@@ -12,11 +12,15 @@ behaviour is tested against the real Redis in the integration tests.
 import asyncio
 import hashlib
 import math
+import socket
+import time
 from uuid import UUID
 
 import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import RedisError
 
+from app.core.config import Settings
 import app.services.job_store as job_store_module
 from app.services.job_store import (
     JobStore,
@@ -26,6 +30,7 @@ from app.services.job_store import (
     RecoveryMarkResult,
     RenewResult,
     TransitionOutcome,
+    create_redis_client,
     job_key,
 )
 from job_fakes import FakeWorkerJobStore
@@ -425,3 +430,59 @@ def test_recovery_read_fields_never_include_large_or_secret_fields() -> None:
     assert job_store_module.RECOVERY_READ_FIELDS == (
         "status", "updated_at", "lease_token", "image_ref", "content_type", "created_at",
     )
+
+
+# --- create_redis_client: bounded connection failures ----------------------
+
+
+def test_create_redis_client_disables_client_side_retries_and_keeps_options() -> None:
+    """Verify the shared client makes one attempt per call and keeps its options.
+
+    Called by pytest without connecting. Asserts that the pool's retry policy
+    allows 0 retries (redis-py 8's default is 10 with backoff, about 27 s to
+    fail on Windows), while host, port, db, both timeouts and `str` decoding
+    still come from `Settings` exactly as before.
+    """
+    settings = Settings(redis_host="127.0.0.1", redis_port=6390, redis_db=3, redis_timeout_seconds=2)
+    client = create_redis_client(settings)
+    try:
+        options = client.connection_pool.connection_kwargs
+        assert options["retry"].get_retries() == 0
+        assert (options["host"], options["port"], options["db"]) == ("127.0.0.1", 6390, 3)
+        assert options["socket_connect_timeout"] == 2
+        assert options["socket_timeout"] == 2
+        assert options["decode_responses"] is True
+    finally:
+        asyncio.run(client.aclose())
+
+
+def test_create_redis_client_fails_fast_when_redis_is_unreachable() -> None:
+    """Verify an unreachable Redis fails within about the configured timeout.
+
+    Called by pytest; needs no Redis. Points the real factory at a free local
+    port with a 1 s timeout and pings once. Expects a `RedisError` in under
+    3 s (one attempt; Windows may take about 2 s to refuse), which would fail
+    if the default 11-attempt retry policy came back (about 15 s here).
+    """
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    client = create_redis_client(Settings(redis_host="127.0.0.1", redis_port=port, redis_timeout_seconds=1))
+
+    async def scenario() -> float:
+        """Ping the unreachable server once and return the elapsed seconds.
+
+        Called by `asyncio.run`; asserts that the failure is a `RedisError`
+        and always closes the client.
+        """
+        started = time.perf_counter()
+        try:
+            with pytest.raises(RedisError):
+                await client.ping()
+            return time.perf_counter() - started
+        finally:
+            await client.aclose()
+
+    elapsed = asyncio.run(scenario())
+    print(f"unreachable Redis failed after {elapsed:.2f} s")
+    assert elapsed < 3.0

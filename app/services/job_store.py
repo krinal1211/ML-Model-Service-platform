@@ -28,6 +28,8 @@ import math
 from uuid import UUID
 
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from redis.exceptions import RedisError, ResponseError
 
 from app.core.config import Settings
@@ -317,10 +319,14 @@ def job_key(job_id: UUID) -> str:
 def create_redis_client(settings: Settings) -> Redis:
     """Build the async Redis client used by the API and the worker.
 
-    Called by the app's job-service factory and the worker with settings;
-    returns a client that connects lazily on first use, decodes replies to
-    `str`, and fails within the configured timeout instead of hanging when
-    Redis is down.
+    Called by the app's job-service factory, the worker and the maintenance
+    process with settings; returns a client that connects lazily on first
+    use and decodes replies to `str`. It makes one connection attempt per
+    call (no client-side retries), so an unreachable Redis fails within about
+    `REDIS_TIMEOUT_SECONDS` instead of after redis-py's default 11 attempts
+    with backoff (about 27 s on Windows). Callers already retry at a higher
+    level (worker requeue delay, heartbeat and sweep intervals, API 503), and
+    re-sending a Lua write whose reply timed out could apply it twice.
     """
     return Redis(
         host=settings.redis_host,
@@ -330,6 +336,7 @@ def create_redis_client(settings: Settings) -> Redis:
         decode_responses=True,
         socket_connect_timeout=settings.redis_timeout_seconds,
         socket_timeout=settings.redis_timeout_seconds,
+        retry=Retry(NoBackoff(), 0),
     )
 
 
