@@ -1,13 +1,51 @@
-# M2.1 infrastructure: Redis (job state + results) and RabbitMQ (job queue).
+# Local stack: Redis (job state + results), RabbitMQ (job queue) and, from M4
+# containerization, the application services.
 #
-# Only these two backing services run in containers for now; FastAPI and the
-# ML worker still run from the local .venv. Credentials come from a local,
-# Git-ignored `.env` file (copy `.env.example` to `.env` and change the values).
-# Compose refuses to start if a required variable is missing (`:?` syntax).
+#   docker compose up -d                 Redis + RabbitMQ only (unchanged); run
+#                                        the API and workers from the local .venv
+#   docker compose --profile app up -d   also the containerized services:
+#                                        api, scheduler, worker-manager,
+#                                        inference-worker, maintenance
+#
+# Use one or the other against the same queue, not both: the containerized
+# scheduler and a local `inference_worker` or scheduler would consume the same
+# jobs, and both APIs want 127.0.0.1:8000.
+#
+# The application services use images built from the root Dockerfile; they are
+# never pulled. Build them first:
+#   docker build --target core -t ml-serving-core:c3 .
+#   docker build --target ml   -t ml-serving-ml:c3   .
+#
+# Credentials come from a local, Git-ignored `.env` file (copy `.env.example`
+# to `.env` and change the values). Compose refuses to start if a required
+# variable is missing (`:?` syntax). `docker compose config` prints the
+# interpolated values, passwords included; use `docker compose config --quiet`
+# to validate without printing them.
 
 # Fixed project name so container, network and volume names stay predictable
 # (e.g. volume `ml-serving_redis-data`) regardless of the folder name.
 name: ml-serving
+
+# Shared settings for the application services (YAML anchors, merged below).
+x-app-service: &app-service
+  # Only started with `--profile app`; see the header.
+  profiles: ["app"]
+  # Local images from the Dockerfile: fail clearly if missing instead of
+  # trying Docker Hub.
+  pull_policy: never
+  restart: unless-stopped
+
+# Containers reach Redis and RabbitMQ by Compose service name, not 127.0.0.1.
+x-redis-env: &redis-env
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+
+x-rabbitmq-env: &rabbitmq-env
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: "5672"
+  RABBITMQ_USER: ${RABBITMQ_USER:?Set RABBITMQ_USER in .env}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
 
 services:
   redis:
@@ -62,7 +100,7 @@ services:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Set RABBITMQ_USER in .env}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
     ports:
-      - "127.0.0.1:5672:5672"     # AMQP: FastAPI publishes, worker consumes
+      - "127.0.0.1:5672:5672"     # AMQP: the API publishes, the scheduler/worker consumes
       - "127.0.0.1:15672:15672"   # Management UI: http://127.0.0.1:15672
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
@@ -86,8 +124,170 @@ services:
           cpus: "1.0"
     restart: unless-stopped
 
+  # --- Application services (profile "app") --------------------------------
+
+  # API gateway: accepts uploads, stores the image, creates the Redis job and
+  # publishes it to RabbitMQ. Also serves the synchronous /v1/predict, so it
+  # loads MobileNetV2 at startup (ml image).
+  api:
+    <<: *app-service
+    image: ml-serving-ml:c3
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: [*redis-env, *rabbitmq-env]
+      IMAGE_STORAGE_DIR: /data/images
+      # Matches the 1-CPU limit below; /v1/predict is the API's only inference.
+      TORCH_NUM_THREADS: "1"
+    ports:
+      # The only published application port, reachable only from this laptop.
+      - "127.0.0.1:8000:8000"
+    volumes:
+      # Shared with the scheduler, which reads and then deletes each image.
+      - image-data:/data/images
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      # The slim image has no curl; /health answers once the model is loaded.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 60s   # torch import + model load
+    stop_grace_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 768m
+          cpus: "1.0"
+
+  # WorkerManager: receives worker heartbeats over gRPC and writes them to the
+  # Redis worker registry. Torch-free (core image); needs only Redis.
+  worker-manager:
+    <<: *app-service
+    image: ml-serving-core:c3
+    command: ["python", "-m", "app.workers.worker_manager"]
+    environment:
+      <<: *redis-env
+      # Bind every interface so workers on the Compose network can reach it.
+      # Plaintext gRPC: the port is not published to the host.
+      WORKER_MANAGER_HOST: 0.0.0.0
+      WORKER_MANAGER_PORT: "50052"
+    expose:
+      - "50052"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # The manager has no Health RPC: healthy once its gRPC port completes a
+      # connection handshake.
+      test: ["CMD", "python", "-c", "import grpc; grpc.channel_ready_future(grpc.insecure_channel('127.0.0.1:50052')).result(timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    stop_grace_period: 10s   # WORKER_MANAGER_SHUTDOWN_GRACE_SECONDS=5 + margin
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: "0.25"
+
+  # gRPC inference worker: loads MobileNetV2, serves Predict with dynamic
+  # batching and sends heartbeats to the WorkerManager. Receives image bytes
+  # over gRPC, so it needs no image volume and no Redis/RabbitMQ credentials.
+  # One worker by default; a second one needs its own service with its own
+  # WORKER_ADVERTISE_HOST (not `--scale`, which would advertise one address).
+  inference-worker:
+    <<: *app-service
+    image: ml-serving-ml:c3
+    command: ["python", "-m", "app.workers.inference_server"]
+    environment:
+      WORKER_GRPC_HOST: 0.0.0.0
+      WORKER_GRPC_PORT: "50051"
+      # The address registered for the scheduler to dial (0.0.0.0 is refused).
+      WORKER_ADVERTISE_HOST: inference-worker
+      WORKER_MANAGER_HOST: worker-manager
+      WORKER_MANAGER_PORT: "50052"
+      # Matches the 2-CPU limit below, so PyTorch does not oversubscribe.
+      TORCH_NUM_THREADS: "2"
+    expose:
+      - "50051"
+    depends_on:
+      worker-manager:
+        condition: service_healthy
+    healthcheck:
+      # Inference.Health: SERVING only after the model is loaded and the
+      # server is bound; NOT_SERVING once shutdown starts.
+      test: ["CMD", "python", "-c", "import grpc, sys; from app.generated import inference_pb2 as pb, inference_pb2_grpc as rpc; r = rpc.InferenceStub(grpc.insecure_channel('127.0.0.1:50051')).Health(pb.HealthRequest(), timeout=3); sys.exit(0 if r.status == pb.SERVING else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 90s   # torch import + model load on 2 CPUs
+    stop_grace_period: 20s   # WORKER_SHUTDOWN_GRACE_SECONDS=10 + draining heartbeat
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "2.0"
+
+  # Scheduler: consumes jobs from RabbitMQ, reserves a registered worker,
+  # calls it over gRPC, stores the result in Redis, then ACKs. Torch-free
+  # (core image). Reads and deletes images from the shared volume.
+  scheduler:
+    <<: *app-service
+    image: ml-serving-core:c3
+    command: ["python", "-m", "app.workers.scheduler"]
+    environment:
+      <<: [*redis-env, *rabbitmq-env]
+      IMAGE_STORAGE_DIR: /data/images
+    volumes:
+      - image-data:/data/images
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    # No health check: the scheduler serves no port. With no healthy worker
+    # registered it delays jobs (5 s) without claiming them, so it does not
+    # need to wait for the worker.
+    # SCHEDULER_SHUTDOWN_GRACE_SECONDS=35 + 5 s cleanup window + connection
+    # close; Docker's default 10 s would SIGKILL a job that is still finishing.
+    stop_grace_period: 45s
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          cpus: "0.50"
+
+  # Maintenance: periodic recovery sweep that republishes stuck jobs. Torch-free
+  # (core image); passes image references only, so no image volume.
+  maintenance:
+    <<: *app-service
+    image: ml-serving-core:c3
+    command: ["python", "-m", "app.workers.maintenance"]
+    environment:
+      <<: [*redis-env, *rabbitmq-env]
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    stop_grace_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: "0.25"
+
 # Named volumes are managed by Docker and survive `docker compose down`.
 # They are deleted only by `docker compose down -v` or `docker volume rm`.
 volumes:
   redis-data:
   rabbitmq-data:
+  # Job images shared by api (writes) and scheduler (reads, deletes). On first
+  # use Docker copies /data/images from the image, owned by the non-root user
+  # app (10001), so both containers can write.
+  image-data:

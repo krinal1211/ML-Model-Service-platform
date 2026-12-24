@@ -1,23 +1,13 @@
-fastapi>=0.115,<1.0
-uvicorn[standard]>=0.30,<1.0
+# Local development install: every runtime dependency plus test and
+# code-generation tools. Runtime groups:
+#   requirements-core.txt  torch-free services (scheduler, WorkerManager, maintenance)
+#   requirements-ml.txt    API and inference workers (includes the core group)
+-r requirements-ml.txt
 
 # Test client and runner
 httpx>=0.27,<1.0
 pytest>=8.0,<9.0
-python-multipart>=0.0.9,<1.0
 
-# M1 Part 1: keep these CPU inference packages on an officially matched pair.
-torch==2.14.1
-torchvision==0.29.1
-Pillow>=10,<14
-
-# M2: asynchronous jobs (Redis job records, RabbitMQ queue, .env loading).
-redis>=8.2,<9
-aio-pika>=10.2,<11
-python-dotenv>=1.2,<2
-
-# M4.0: gRPC contract between scheduler and workers. grpcio-tools generates
-# app/generated/ from proto/inference.proto; protobuf is the runtime it needs.
-grpcio==1.86.1
+# M4.0: grpcio-tools generates app/generated/ from proto/inference.proto.
+# Not needed at runtime.
 grpcio-tools==1.86.1
-protobuf==7.37.1

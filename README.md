@@ -18,7 +18,8 @@ A local-first M.Tech CSE project that is growing into a miniature distributed ma
 - **M4.3 complete (gRPC worker server):** a standalone gRPC inference worker (`python -m app.workers.inference_server`) serves `Predict` and `Health` on `127.0.0.1:50051`, feeding requests through the `DynamicBatcher`, and shuts down gracefully. It does not use Redis or RabbitMQ. Since M4.5e the scheduler process sends it queued jobs; the smoke-test client `scripts/grpc_predict_smoke.py` can also call it directly. Its unit and in-process gRPC tests pass, and the manual smoke test against the real MobileNetV2 model passed 5/5 checks; see [M4.3: gRPC worker server](#m43-grpc-worker-server) and [Verified end-to-end behaviour (M4.3)](#verified-end-to-end-behaviour-m43).
 - **M4.4 implemented (worker registry and heartbeats):** a separate, lightweight WorkerManager process (`python -m app.workers.worker_manager`, `127.0.0.1:50052`) receives a heartbeat from every gRPC inference worker every 3 s and stores it in a Redis worker registry, which classifies each worker as HEALTHY, DRAINING or UNRESPONSIVE. Since M4.5 the `WorkerSelector` reads it to pick workers. Verified on the real stack; see [M4.4: worker registry and heartbeats](#m44-worker-registry-and-heartbeats) and [Verified end-to-end behaviour (M4.4)](#verified-end-to-end-behaviour-m44).
 - **M4.5 complete (remote inference through a separate scheduler):** a torch-free scheduler process (`python -m app.workers.scheduler`, M4.5e) consumes jobs from RabbitMQ and runs each one on a registered gRPC inference worker. `JobProcessor` depends only on a torch-free `Classifier` protocol (M4.5a); `RemoteClassifier` reserves the least-loaded HEALTHY worker (`WorkerSelector`, M4.5c) *before* the job is claimed, calls it with the async gRPC `InferenceClient` (M4.5b), and fails over once to another worker if the first is unreachable or overloaded (M4.5d). The RabbitMQ consumer now lives in its own torch-free module, `app/workers/job_consumer.py`, shared by the scheduler and the local worker, and the scheduler shuts down gracefully (`SCHEDULER_SHUTDOWN_GRACE_SECONDS`, 35 s). Verified by unit tests, by live in-process integration tests with real Redis, RabbitMQ and gRPC and fake predictors, and by a separate-process run with the real MobileNetV2 worker. The local worker (`python -m app.workers.inference_worker`) still works as before; run **either** it **or** the scheduler against a job queue, not both. See [M4.5: remote inference path](#m45-remote-inference-path) and [Verified end-to-end behaviour (M4.5e)](#verified-end-to-end-behaviour-m45e).
-- **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, rate limiting, monitoring (for example Prometheus metrics), automatic scaling of schedulers or workers, containerized API/worker/scheduler, Kubernetes, production deployment.
+- **M4 containerization implemented (C1–C5):** one multi-stage `Dockerfile` builds two images: a torch-free `core` image for the scheduler, WorkerManager and maintenance, and a CPU-only `ml` image with the MobileNetV2 weights for the API and the gRPC inference worker. `docker-compose.yml` runs all five application services next to Redis and RabbitMQ under the Compose profile `app`. The full stack was verified with the real model against an isolated Redis DB and RabbitMQ vhost. See [Run in Docker](#run-in-docker-m4-containerization) and [docs/DOCKER.md](docs/DOCKER.md).
+- **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, rate limiting, monitoring (for example Prometheus metrics), automatic scaling of schedulers or workers, Kubernetes, production deployment.
 
 ## Architecture
 
@@ -66,7 +67,7 @@ Run **either** the local worker **or** the scheduler against a job queue, not bo
 | Maintenance (optional) | `python -m app.workers.maintenance` | no | Republishes stuck jobs (recovery sweep) |
 | Redis, RabbitMQ | Docker Compose | – | Redis: job state, leases, results, worker registry. RabbitMQ: delivery, delayed retries, dead-lettering |
 
-All processes run from the same `.venv`. The API and the process that consumes jobs (local worker or scheduler) share the `data/images` folder; the gRPC inference workers receive the image bytes in the call and never read that folder. Design details, failure handling and the Redis/RabbitMQ contracts are in [docs/architecture.md](docs/architecture.md).
+All processes run from the same `.venv`, or each in its own container (see [Run in Docker](#run-in-docker-m4-containerization)). The API and the process that consumes jobs (local worker or scheduler) share the `data/images` folder; the gRPC inference workers receive the image bytes in the call and never read that folder. Design details, failure handling and the Redis/RabbitMQ contracts are in [docs/architecture.md](docs/architecture.md).
 
 ## Folder structure
 
@@ -122,10 +123,15 @@ scripts/
   grpc_predict_smoke.py          Smoke-test client for a running gRPC worker (M4.3)
 tests/                Unit tests (fakes) and Redis/RabbitMQ integration tests
 docs/architecture.md  Architecture and design decisions
-docker-compose.yml    Redis and RabbitMQ for local development
+docs/DOCKER.md        Building and running the containerized stack (M4)
+Dockerfile            Multi-stage build: core (torch-free) and ml (CPU PyTorch + weights) images
+.dockerignore         Keeps .env, data/, caches and the venv out of the build context
+docker-compose.yml    Redis and RabbitMQ; the application services under the "app" profile
 rabbitmq.conf         RabbitMQ memory alarm (256 MiB)
 .env.example          Template for local credentials and optional settings
-requirements.txt      Python dependencies
+requirements.txt      Local development install (includes the two groups below, test and codegen tools)
+requirements-core.txt Runtime dependencies of the torch-free services
+requirements-ml.txt   Runtime dependencies of the API and inference workers (includes core)
 ```
 
 ## M1 Part 1: standalone image inference
@@ -572,7 +578,7 @@ The scheduler otherwise uses the existing job settings (`JOB_MAX_ATTEMPTS`, `JOB
 
 ## Requirements
 
-- Windows 11 with WSL2 (Ubuntu) and Docker Desktop (for Redis and RabbitMQ)
+- Windows 11 with WSL2 (Ubuntu) and Docker Desktop (for Redis and RabbitMQ, or for the whole containerized stack)
 - Python 3.11 or newer
 - Git
 
@@ -598,7 +604,7 @@ Create your local `.env` from the template and replace the placeholder passwords
 copy .env.example .env
 ```
 
-`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (PyTorch threads, dynamic batching limits, gRPC worker server address, concurrency and shutdown grace, WorkerManager address and shutdown grace, worker heartbeat interval, timeout, on/off switch and advertised host, scheduler shutdown grace, upload limit, TTL, attempts, lease, heartbeat interval, processing cap, hosts, queue names, retry and busy delays, recovery sweep) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized.
+`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (PyTorch threads, dynamic batching limits, gRPC worker server address, concurrency and shutdown grace, WorkerManager address and shutdown grace, worker heartbeat interval, timeout, on/off switch and advertised host, scheduler shutdown grace, upload limit, TTL, attempts, lease, heartbeat interval, processing cap, hosts, queue names, retry and busy delays, recovery sweep) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized. Containers do not read these optional settings from `.env`: Compose passes only the three credentials plus the values set under each service's `environment:` (see [docs/DOCKER.md](docs/DOCKER.md#3-configuration)).
 
 ## Run the platform
 
@@ -661,6 +667,41 @@ copy .env.example .env
    Swagger UI at <http://127.0.0.1:8000/docs> also exposes all endpoints.
 
 The API starts even when Redis or RabbitMQ are down: `/health` and `/v1/predict` keep working and `/v1/jobs` returns 503 until the services are back (no restart needed).
+
+## Run in Docker (M4 containerization)
+
+Instead of the `.venv` processes above, the whole platform can run in containers. Two images are built from the `Dockerfile`:
+- `ml-serving-core:c3`, torch-free, for the scheduler, WorkerManager and maintenance;
+- `ml-serving-ml:c3`, with CPU-only PyTorch and the MobileNetV2 weights, for the API and the gRPC inference worker.
+
+Compose runs five application services (`api`, `scheduler`, `worker-manager`, `inference-worker`, `maintenance`) next to Redis and RabbitMQ:
+- They sit under the profile `app`, so a plain `docker compose up -d` still starts only Redis and RabbitMQ.
+- Only the API is published, on `127.0.0.1:8000`.
+- The API and the scheduler share the named volume `image-data`.
+
+From the project folder (PowerShell):
+
+```powershell
+docker build --target core -t ml-serving-core:c3 .
+docker build --target ml   -t ml-serving-ml:c3   .
+docker compose --profile app up -d --wait
+docker compose --profile app ps
+curl.exe http://127.0.0.1:8000/health
+```
+
+To stop only the application services:
+
+```powershell
+docker compose --profile app down api scheduler worker-manager inference-worker maintenance
+```
+
+Before the first containerized start, run `docker compose --profile app --dry-run up -d --wait`. If it shows `Recreate` for `redis` or `rabbitmq` (for example because they were created from WSL, so the `rabbitmq.conf` mount path differs), add `--no-recreate` to keep them as they are.
+
+`docker compose --profile app down` also removes the Redis and RabbitMQ containers. Their volumes are kept. Plain `docker compose down` removes only Redis and RabbitMQ and leaves the application containers running.
+
+Run **either** the containerized stack **or** the `.venv` processes, not both: they would consume the same queue and both APIs want port 8000. Rebuild the images after code changes, because the code is copied into them.
+
+Configuration, storage, resource limits, the C5 verification results and troubleshooting are in [docs/DOCKER.md](docs/DOCKER.md).
 
 ## Run tests
 
@@ -816,3 +857,4 @@ Both tests passed 5 consecutive runs on their own and the seven-test file passed
 - **No worker means repeated delays** (M4.5): while no inference worker is available, every message on the remote path, including duplicates of finished jobs, cycles through the 5 s delay queue unclaimed until a worker returns.
 - **Worker reservations are per process** (M4.5): several scheduler processes would see each other's load only through the workers' heartbeats (up to about 4 s old), so together they could briefly exceed a worker's per-scheduler limit; the worker's own concurrency limit and failover still apply.
 - **`/health` is liveness only;** it does not report Redis or RabbitMQ status.
+- **Containerized stack** (M4): one Docker host only, one inference worker by default (more need separately named services, not `--scale`), local images that must be rebuilt after code changes, and plaintext internal gRPC. A real RabbitMQ container restart and maintenance's publish-after-reconnect were not verified. See [docs/DOCKER.md](docs/DOCKER.md#9-limitations-of-the-containerized-stack).

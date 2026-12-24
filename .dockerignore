@@ -1,0 +1,50 @@
+# Build context exclusions for Docker images (M4 containerization).
+# Patterns are relative to the project root; `**/` also matches nested folders.
+
+# Version control
+.git/
+
+# Virtual environments (dependencies are installed inside the image)
+.venv/
+venv/
+env/
+
+# Python bytecode and tool caches
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+
+# Test coverage output
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Editor and operating system files
+.idea/
+.vscode/
+**/.DS_Store
+**/Thumbs.db
+
+# Real environment files hold credentials: never copy them into an image.
+# The template stays available.
+.env
+.env.*
+!.env.example
+
+# Runtime data: uploaded job images and other local storage
+data/
+
+# Generated logs and temporary files
+**/*.log
+**/*.tmp
+**/*.swp
+**/*~
+
+# Local reference document (large, not needed by any service)
+Miniature Distributed ML Model Serving Platform - Technical Reference.pdf
+
+# JavaScript dependencies (none today; kept out if ever added)
+**/node_modules/

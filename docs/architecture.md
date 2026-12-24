@@ -1,20 +1,22 @@
 # Architecture
 
-This document describes the platform as implemented through M3.4: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, delayed retries through RabbitMQ delay queues from M3.2, lease renewal (heartbeats) for running jobs from M3.3, and recovery of stuck jobs by a separate maintenance process from M3.4. It also covers the gRPC contract added in M4.0 (section 9) and batch inference added in M4.1 (section 10), the dynamic batcher added in M4.2 (section 11), the gRPC inference worker server added in M4.3 (section 12), which uses the batcher, and the worker registry, WorkerManager process and worker heartbeats added in M4.4 (section 13). M4.5 (section 14) adds the remote inference path: `JobProcessor` can run a job on a registered gRPC inference worker through `RemoteClassifier`, which reserves the least-loaded worker before the job is claimed, and the separate, torch-free scheduler process (`python -m app.workers.scheduler`, M4.5e, section 14.9) runs that path for queued jobs. The local RabbitMQ worker (`python -m app.workers.inference_worker`) still runs inference itself; a deployment runs either it or the scheduler against a job queue.
+This document describes the platform as implemented through M3.4: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, delayed retries through RabbitMQ delay queues from M3.2, lease renewal (heartbeats) for running jobs from M3.3, and recovery of stuck jobs by a separate maintenance process from M3.4. It also covers the gRPC contract added in M4.0 (section 9) and batch inference added in M4.1 (section 10), the dynamic batcher added in M4.2 (section 11), the gRPC inference worker server added in M4.3 (section 12), which uses the batcher, and the worker registry, WorkerManager process and worker heartbeats added in M4.4 (section 13). M4.5 (section 14) adds the remote inference path: `JobProcessor` can run a job on a registered gRPC inference worker through `RemoteClassifier`, which reserves the least-loaded worker before the job is claimed, and the separate, torch-free scheduler process (`python -m app.workers.scheduler`, M4.5e, section 14.9) runs that path for queued jobs. The local RabbitMQ worker (`python -m app.workers.inference_worker`) still runs inference itself; a deployment runs either it or the scheduler against a job queue. Each process can run from the local `.venv` or, from M4 containerization, as a Docker Compose service built from the root `Dockerfile` (the local RabbitMQ worker is not containerized; section 6).
 
 ## 1. Components
 
 | Component | Runs as | Responsibility |
 |---|---|---|
-| FastAPI app (`app/main.py`) | `python -m uvicorn app.main:app` | HTTP API: health, synchronous prediction, job submission and status. Loads its own MobileNetV2 for `POST /v1/predict` |
-| Local inference worker (`app/workers/inference_worker.py`) | `python -m app.workers.inference_worker` | Option 1: consumes job messages, runs MobileNetV2 itself, stores results |
-| Scheduler (M4.5e, `app/workers/scheduler.py`) | `python -m app.workers.scheduler` | Option 2: consumes job messages, reserves a registered worker, calls it over gRPC, stores results. Loads no torch (section 14.9) |
-| gRPC inference worker (M4.3) | `python -m app.workers.inference_server` | Loads MobileNetV2 and serves `Predict`/`Health` over gRPC with dynamic batching; sends heartbeats to the WorkerManager (section 12) |
-| WorkerManager (M4.4) | `python -m app.workers.worker_manager` | Receives worker heartbeats over gRPC and stores them in the Redis worker registry (section 13) |
-| Maintenance (M3.4) | `python -m app.workers.maintenance` | Optional recovery sweep that republishes stuck jobs (4.10) |
-| Redis 7 | Docker Compose | Job records (status, attempts, lease, result) with TTL; worker registry (M4.4) |
-| RabbitMQ 4 | Docker Compose | Durable job queue with publisher confirms and manual ACK; dead-letter queue for failed messages; delay queues for retries |
-| `data/images/` | Local folder | Uploaded job images, shared by the API and the process that consumes jobs (local worker or scheduler); gRPC inference workers receive the bytes and never read it |
+| FastAPI app (`app/main.py`) | `python -m uvicorn app.main:app`, or Compose service `api` (`ml` image) | HTTP API: health, synchronous prediction, job submission and status. Loads its own MobileNetV2 for `POST /v1/predict` |
+| Local inference worker (`app/workers/inference_worker.py`) | `python -m app.workers.inference_worker` (not containerized) | Option 1: consumes job messages, runs MobileNetV2 itself, stores results |
+| Scheduler (M4.5e, `app/workers/scheduler.py`) | `python -m app.workers.scheduler`, or Compose service `scheduler` (`core` image) | Option 2: consumes job messages, reserves a registered worker, calls it over gRPC, stores results. Loads no torch (section 14.9) |
+| gRPC inference worker (M4.3) | `python -m app.workers.inference_server`, or Compose service `inference-worker` (`ml` image) | Loads MobileNetV2 and serves `Predict`/`Health` over gRPC with dynamic batching; sends heartbeats to the WorkerManager (section 12) |
+| WorkerManager (M4.4) | `python -m app.workers.worker_manager`, or Compose service `worker-manager` (`core` image) | Receives worker heartbeats over gRPC and stores them in the Redis worker registry (section 13) |
+| Maintenance (M3.4) | `python -m app.workers.maintenance`, or Compose service `maintenance` (`core` image) | Optional recovery sweep that republishes stuck jobs (4.10) |
+| Redis 7 | Compose service `redis` (`redis:7-alpine`) | Job records (status, attempts, lease, result) with TTL; worker registry (M4.4) |
+| RabbitMQ 4 | Compose service `rabbitmq` (`rabbitmq:4-management`) | Durable job queue with publisher confirms and manual ACK; dead-letter queue for failed messages; delay queues for retries |
+| Job images | Local folder `data/images/`, or named volume `image-data` at `/data/images` in containers | Uploaded job images, shared by the API and the process that consumes jobs (local worker or scheduler); gRPC inference workers receive the bytes and never read it |
+
+`docker-compose.yml` defines all seven services. Redis and RabbitMQ start with a plain `docker compose up -d`. The five application services sit under the Compose profile `app` (`docker compose --profile app up -d`) and use the two images built from the root `Dockerfile` (section 6). The application processes can therefore run either from the local `.venv` or in containers, but not both against the same queue. Operating instructions are in [DOCKER.md](DOCKER.md).
 
 The API and the job-consuming process are separate OS processes, so CPU-bound inference never blocks the API's event loop and several processes can run in parallel (bypassing Python's GIL).
 
@@ -333,11 +335,49 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - `app/workers/worker_manager.py`: the WorkerManager process (section 13): `WorkerManagerServicer` (`Heartbeat`), `ManagerServerSettings`, server construction, startup and graceful shutdown, entry point.
 - `app/workers/worker_heartbeat.py`: `WorkerHeartbeatSender` and `HeartbeatSenderSettings`, worker ID generation and the advertised address; runs inside the gRPC inference worker (section 13).
 
-## 6. Infrastructure (`docker-compose.yml`)
+## 6. Infrastructure (`Dockerfile`, `docker-compose.yml`)
+
+**Backing services** (started by a plain `docker compose up -d`):
 
 - `redis:7-alpine`: password from `.env`, append-only persistence, `maxmemory 128mb`, `noeviction`, container limit 256 MiB, health check `redis-cli ping` (authenticated via `REDISCLI_AUTH`).
 - `rabbitmq:4-management`: credentials from `.env`, fixed hostname so the data directory survives container recreation, container limit 512 MiB, absolute memory alarm 256 MiB (`rabbitmq.conf`, because RabbitMQ cannot reliably detect container limits), health check `rabbitmq-diagnostics check_port_connectivity`.
-- All ports bound to `127.0.0.1`; data in named volumes.
+
+**Images** (one multi-stage `Dockerfile`, both based on `python:3.11-slim-bookworm`):
+
+- `ml-serving-core:c3` (target `core`): `requirements-core.txt` only, with no torch, torchvision, Pillow, numpy or FastAPI. It runs the scheduler, WorkerManager and maintenance, whose entry modules import no torch (sections 14.8–14.9); the image build was checked to contain none of these packages.
+- `ml-serving-ml:c3` (target `ml`): adds `requirements-ml.txt` and the CPU-only `torch==2.14.1+cpu` / `torchvision==0.29.1+cpu` pair, installed from the PyTorch CPU index. A constraints file pins the `+cpu` builds, and a build-time check fails the build if any CUDA package is present. The MobileNetV2 weights are downloaded during the build into `TORCH_HOME=/opt/torch-cache`, and their SHA-256 is checked, so the API and the inference worker load them without network access.
+- Both images:
+  - run as the non-root user `app` (UID/GID 10001) in `/app`;
+  - contain only `app/` from the project (no `.env`, `data/` or tests; see `.dockerignore`);
+  - set `IMAGE_STORAGE_DIR=/data/images`;
+  - use exec-form commands, so each process receives SIGTERM directly.
+- Compose uses these local tags with `pull_policy: never`. The images must be rebuilt after code changes.
+
+**Application services** (profile `app`):
+
+| Service | Image | Depends on (healthy) | Health check | `stop_grace_period` | Limits |
+|---|---|---|---|---|---|
+| `api` | `ml` | redis, rabbitmq | HTTP `GET /health` | 15 s | 768 MiB, 1 CPU |
+| `worker-manager` | `core` | redis | gRPC connection handshake on 50052 | 10 s | 128 MiB, 0.25 CPU |
+| `inference-worker` | `ml` | worker-manager | `Inference.Health` = `SERVING` | 20 s | 1 GiB, 2 CPUs |
+| `scheduler` | `core` | redis, rabbitmq | none (no port) | 45 s (35 s drain + 5 s cleanup window + close) | 256 MiB, 0.5 CPU |
+| `maintenance` | `core` | redis, rabbitmq | none (no port) | 10 s | 128 MiB, 0.25 CPU |
+
+- **Networking:** the services use the default Compose network and reach each other by service name. Redis and RabbitMQ are `redis` and `rabbitmq`.
+  - The worker binds `0.0.0.0:50051` and registers the address `inference-worker:50051` (`WORKER_ADVERTISE_HOST`).
+  - It sends heartbeats to `worker-manager:50052`, where the manager binds `0.0.0.0`.
+  - The scheduler dials the registered address.
+  - The gRPC ports are only `expose`d, never published.
+- **Configuration:** each container receives only the variables set under its `environment:`. These are the hosts, the bind and advertised addresses, `IMAGE_STORAGE_DIR`, `TORCH_NUM_THREADS` (1 for the API, 2 for the worker, matching their CPU limits), and only the credentials each one needs from `.env`: `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` for the API, scheduler and maintenance; `REDIS_PASSWORD` only for the WorkerManager; none for the inference worker. All other settings use the code defaults.
+- **Shared image storage:** `api` and `scheduler` mount the named volume `image-data` at `/data/images`. The API writes each upload there; the scheduler reads it and deletes it after storing the result (section 14). The inference worker receives the bytes over gRPC and has no image volume and no Redis or RabbitMQ credentials.
+- **Restart:** every application service has `restart: unless-stopped`.
+- All published ports are bound to `127.0.0.1`: the API on 8000, Redis on 6379, RabbitMQ on 5672 and 15672. Data is in the named volumes `redis-data`, `rabbitmq-data` and `image-data`.
+- **Verification (C5, isolated Redis DB 15 and a dedicated RabbitMQ vhost):**
+  - the full stack started healthy;
+  - a real job completed on attempt 1 with MobileNetV2 predictions identical to `POST /v1/predict`;
+  - each service shut down gracefully with exit code 0;
+  - the scheduler and API recovered from a broker-side connection loss.
+  - A real RabbitMQ container restart and maintenance's publish-after-reconnect were not verified. Measured figures and operating details are in [DOCKER.md](DOCKER.md).
 
 ## 7. Relation to the reference PDF
 
@@ -353,7 +393,14 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - Batch inference on a stacked tensor, the model half of the PDF's dynamic batching, is implemented (M4.1, section 10), and so is the time-windowed collector (M4.2, section 11). Both run inside the gRPC inference worker (M4.3, section 12), which the scheduler calls for queued jobs (M4.5e).
 - The PDF's worker registry and worker heartbeats are implemented as a Redis registry fed by a separate WorkerManager process (M4.4, section 13); least-loaded worker selection is implemented by `WorkerSelector` (M4.5c, section 14.3).
 - The PDF's job scheduler is implemented as a separate, torch-free process (M4.5e) that consumes RabbitMQ jobs, reserves the least-loaded worker, calls it over gRPC, fails over and stores the result (section 14). It is verified by live in-process integration tests and by a separate-process run with the real model (section 14.10).
-- Not yet implemented: rate limiter, recovery exhaustion, orphaned-image cleanup, Prometheus metrics, autoscaling, Kubernetes, production deployment.
+- The PDF's M4 "Multi-Worker Scaling & Observability" is **partly** implemented.
+  - **Done:** containerization of the gateway, scheduler and worker with slim multi-stage Dockerfiles. One `Dockerfile` builds the torch-free `core` image and the CPU-only `ml` image, and the WorkerManager and maintenance are containerized as well (section 6). It was verified as a containerized stack with the real model (C5).
+  - **Outstanding:**
+    - instrumentation with `prometheus_client`: queue-depth metrics, batch-size metrics and inference-latency histograms;
+    - a Prometheus container;
+    - the expected result of live time-series graphs of queue depth and inference latency across 2–3 concurrent worker containers.
+  - The Compose file currently runs one inference worker. More need separately named services, each with its own advertised host.
+- Not yet implemented: rate limiter, recovery exhaustion, orphaned-image cleanup, Prometheus metrics and monitoring (above), autoscaling, Kubernetes, production deployment.
 
 ## 8. Known limitations
 
@@ -370,9 +417,9 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 7a. Recovery never gives up: a job that is republished but never processed is republished again every 300 s until its TTL. `recovery_count` is recorded but deliberately not used yet (it is incremented before publishing, so a RabbitMQ outage would use it up); exhaustion and dead-lettering are future work.
 7b. Each sweep runs one Lua script per QUEUED/PROCESSING job found by SCAN (no index), and SCAN may miss keys created during a sweep (the next sweep finds them). Fine at this scale; a large deployment would need an index.
 8. A queue backlog longer than the TTL drops jobs (expired record → message discarded → 404).
-9. Shared storage is a local folder, so the API and the job-consuming process (local worker or scheduler) must run on the same machine (a shared Docker volume is planned when they are containerized). gRPC inference workers receive the image bytes and do not need the folder.
+9. Shared image storage is local to one machine, so the API and the job-consuming process (local worker or scheduler) must run on the same host. From the `.venv` this is the `data/images` folder. In containers it is the named Docker volume `image-data`, mounted by `api` and `scheduler` (section 6), so both containers must run on the same Docker host. gRPC inference workers receive the image bytes and do not need it.
 10. `/health` reports process liveness only, not Redis/RabbitMQ readiness.
-11. The gRPC inference worker (section 12) and the WorkerManager (section 13) use plaintext gRPC without authentication; both listen on `127.0.0.1` by default.
+11. The gRPC inference worker (section 12) and the WorkerManager (section 13) use plaintext gRPC without authentication. Run locally, both bind `127.0.0.1` by default. Docker Compose overrides their bind addresses (`WORKER_GRPC_HOST`, `WORKER_MANAGER_HOST`) to `0.0.0.0`, so other containers can reach them on the Compose network. Their ports (50051, 50052) are only `expose`d inside that network and are not published to the host (section 6).
 12. Worker discovery depends on the WorkerManager: while it is down, registry records expire although workers keep serving. The other worker-registry limitations are in section 13.7.
 13. One job at a time per scheduler (prefetch 1, sequential handling), as for the local worker. Several scheduler processes can run in parallel, but nothing scales them automatically. The selector and client have no environment settings (code defaults, section 14.9).
 14. While no inference worker is available, every message on the remote path (including duplicates of finished jobs) cycles unclaimed through the 5 s delay queue until a worker returns (section 14.6).
