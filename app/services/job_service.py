@@ -11,7 +11,7 @@ handles duplicates, and Redis' TTL eventually removes abandoned records).
 
 import asyncio
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime
 from io import BytesIO
 import json
 import logging
@@ -20,6 +20,9 @@ from uuid import UUID, uuid4
 
 from PIL import Image, UnidentifiedImageError
 
+# `utc_now` lives in a torch-free module (M4.5a); imported here so
+# `app.services.job_service.utc_now` keeps working for existing callers.
+from app.core.clock import utc_now
 from app.core.media_types import normalize_media_type
 from app.schemas.job import JobMessage, JobStatus, JobStatusResponse, JobSubmissionResponse
 from app.services.image_preprocessing import InvalidImageError
@@ -108,14 +111,6 @@ class JobMessagePublisher(Protocol):
 
     async def close(self) -> None:
         """Release the broker connection at application shutdown."""
-
-
-def utc_now() -> datetime:
-    """Return the current time as a timezone-aware UTC datetime.
-
-    Called by `JobService` (default clock) with no input.
-    """
-    return datetime.now(timezone.utc)
 
 
 def verify_image_bytes(data: bytes) -> None:

@@ -6,9 +6,11 @@ from PIL import Image, UnidentifiedImageError
 import torch
 from torchvision.models import MobileNet_V2_Weights
 
+# Defined in a torch-free module (M4.5a); re-exported here so existing
+# `from app.services.image_preprocessing import InvalidImageError` keeps working.
+from app.services.image_errors import InvalidImageError
 
-class InvalidImageError(ValueError):
-    """Raised when input is not a decodable image."""
+__all__ = ["ImagePreprocessor", "InvalidImageError"]
 
 
 class ImagePreprocessor:

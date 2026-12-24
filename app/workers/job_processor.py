@@ -18,6 +18,11 @@ untouched) are DELAYed: retried through a RabbitMQ delay queue (5 s, then
 While a claimed job's image is read and inference runs, a `LeaseHeartbeat`
 renews the job's Redis lease (M3.3), so a slow inference keeps its job; the
 heartbeat is fully stopped before the job is completed, failed or released.
+
+Inference goes through the async `Classifier` protocol (M4.5a): the RabbitMQ
+worker passes its in-process `InferenceService`, which is wrapped in a
+`LocalClassifier`; a scheduler can pass a remote classifier instead. This
+module imports no PyTorch, torchvision, PIL or FastAPI.
 """
 
 import asyncio
@@ -33,15 +38,15 @@ from pydantic import ValidationError
 
 from app.schemas.job import JobMessage
 from app.schemas.prediction import PredictionItem
-from app.services.image_preprocessing import InvalidImageError
+from app.core.clock import utc_now
+from app.services.classifier import Classifier, LocalClassifier, SyncPredictor
+from app.services.image_errors import InvalidImageError
 from app.services.image_storage import (
     ImageNotFoundError,
     ImageStorageError,
     InvalidImageRefError,
     LocalImageStorage,
 )
-from app.services.inference_service import InferenceService
-from app.services.job_service import utc_now
 from app.services.job_store import (
     ClaimOutcome,
     ClaimResult,
@@ -124,7 +129,8 @@ class JobProcessor:
         *,
         store: WorkerJobStore,
         storage: LocalImageStorage,
-        inference_service: InferenceService,
+        classifier: Classifier | None = None,
+        inference_service: SyncPredictor | None = None,
         max_attempts: int,
         lease_seconds: int,
         retry_delays_ms: tuple[int, ...] = (5000, 15000),
@@ -137,7 +143,11 @@ class JobProcessor:
     ) -> None:
         """Wire the worker's collaborators and retry timing.
 
-        Called by the worker entry point (or tests with fakes).
+        Called by the worker entry point (or tests with fakes). Exactly one
+        of `classifier` (an async `Classifier`, e.g. a remote one) or the
+        legacy `inference_service` (a blocking predictor such as
+        `InferenceService`, wrapped in a `LocalClassifier`) must be given;
+        `self.inference_service` keeps the legacy object (None otherwise).
         `retry_delays_ms` lists the delay after each failed attempt (attempt 1
         uses the first entry, attempt 2 the second, later attempts the last);
         each must have a declared delay queue. `busy_delay_ms` is used when
@@ -146,8 +156,11 @@ class JobProcessor:
         heartbeat's `HeartbeatTiming`, which is validated here so invalid
         settings fail at worker startup. `clock` and `token_factory` are
         injectable for predictable tests. Raises `ValueError` for an empty
-        delay list or unsafe heartbeat timing.
+        delay list, unsafe heartbeat timing, or not exactly one of
+        `classifier`/`inference_service`.
         """
+        if (classifier is None) == (inference_service is None):
+            raise ValueError("Pass exactly one of classifier= or inference_service=.")
         if not retry_delays_ms:
             raise ValueError("retry_delays_ms must contain at least one delay.")
         self.heartbeat_timing = HeartbeatTiming(
@@ -158,6 +171,9 @@ class JobProcessor:
         self.store = store
         self.storage = storage
         self.inference_service = inference_service
+        self.classifier: Classifier = (
+            classifier if classifier is not None else LocalClassifier(inference_service)
+        )
         self.max_attempts = max_attempts
         self.lease_seconds = lease_seconds
         self.retry_delays_ms = tuple(retry_delays_ms)
@@ -206,7 +222,7 @@ class JobProcessor:
         try:
             async with LeaseHeartbeat(self.store, message.job_id, token, self.heartbeat_timing):
                 image_bytes = await asyncio.to_thread(self.storage.read, message.image_ref)
-                predictions = await asyncio.to_thread(self.inference_service.predict, image_bytes)
+                predictions = await self.classifier.classify(image_bytes, job_id=message.job_id)
         except (ImageNotFoundError, InvalidImageRefError):
             logger.error("Job %s: image missing; failing permanently.", message.job_id)
             return await self._fail(message, token, ERROR_IMAGE_MISSING)

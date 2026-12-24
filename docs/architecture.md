@@ -301,12 +301,15 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - `app/api/routes/jobs.py`: job submission and status routes; HTTP error mapping.
 - `app/core/config.py`: settings from environment and `.env`; passwords excluded from `repr`.
 - `app/core/media_types.py`: supported media types and `<job_id>.<ext>` reference rule (standard library only).
+- `app/core/clock.py`: `utc_now`, the default clock of `JobService` and `JobProcessor` (standard library only; still importable from `job_service`, M4.5a).
 - `app/schemas/job.py`: `JobStatus`, `JobSubmissionResponse`, `JobStatusResponse`, `JobMessage`.
 - `app/services/image_storage.py`: atomic save, read, idempotent delete, safe references.
+- `app/services/image_errors.py`: `InvalidImageError` (standard library only; re-exported unchanged by `image_preprocessing`, M4.5a).
+- `app/services/classifier.py`: the torch-free `Classifier` protocol (`classify(image_bytes, *, job_id)`), `LabeledScore`, `SyncPredictor` and `LocalClassifier`, which runs a blocking predictor in a worker thread (M4.5a).
 - `app/services/job_store.py`: Redis records, TTL and Lua transitions, including lease renewal (`renew_lease`) and recovery marking (`mark_for_recovery`).
 - `app/services/job_queue.py`: `JobTopology` (main, dead-letter and delay queue names), topology declaration with clear `JobTopologyMismatchError` reporting, confirmed publishing with definite/uncertain failure classification (`publish_confirmed`), the API's `JobPublisher` and the worker's `DelayedCopyPublisher`.
 - `app/services/job_service.py`: submission orchestration with safe cleanup; status lookup.
-- `app/workers/job_processor.py`: per-message decisions (no RabbitMQ code, fully unit-tested); runs the lease heartbeat around inference.
+- `app/workers/job_processor.py`: per-message decisions (no RabbitMQ code, fully unit-tested); runs the lease heartbeat around inference. Inference goes through a `Classifier`: the RabbitMQ worker still passes its `InferenceService` (wrapped in `LocalClassifier`), and the module imports no torch, torchvision, PIL or FastAPI (M4.5a).
 - `app/workers/lease_heartbeat.py`: `HeartbeatTiming` (validated lease, interval and cap) and `LeaseHeartbeat` (periodic lease renewal, 4.8).
 - `app/workers/inference_worker.py`: consumer loop, prefetch, carrying out ACK/DELAY/REQUEUE/REJECT (including the DELAY fallback), reconnects, entry point.
 - `app/services/job_recovery.py`: `JobRecoverySweep` (SCAN, atomic mark, confirmed republish, sweep limits) and `RecoverySettings` (4.10).
