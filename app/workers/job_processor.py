@@ -21,8 +21,12 @@ heartbeat is fully stopped before the job is completed, failed or released.
 
 Inference goes through the async `Classifier` protocol (M4.5a): the RabbitMQ
 worker passes its in-process `InferenceService`, which is wrapped in a
-`LocalClassifier`; a scheduler can pass a remote classifier instead. This
-module imports no PyTorch, torchvision, PIL or FastAPI.
+`LocalClassifier`; a scheduler can pass a remote classifier instead. A
+classifier that implements `PreClaimClassifier` (the remote one, M4.5d2)
+reserves worker capacity *before* the job is claimed: with no free worker the
+message is DELAYed without touching Redis (no attempt counted), and the
+reservation is released on every outcome. This module imports no PyTorch,
+torchvision, PIL or FastAPI.
 """
 
 import asyncio
@@ -39,7 +43,7 @@ from pydantic import ValidationError
 from app.schemas.job import JobMessage
 from app.schemas.prediction import PredictionItem
 from app.core.clock import utc_now
-from app.services.classifier import Classifier, LocalClassifier, SyncPredictor
+from app.services.classifier import Classifier, LocalClassifier, PreClaimClassifier, SyncPredictor
 from app.services.image_errors import InvalidImageError
 from app.services.image_storage import (
     ImageNotFoundError,
@@ -54,6 +58,7 @@ from app.services.job_store import (
     RenewResult,
     TransitionOutcome,
 )
+from app.services.worker_registry import WorkerRegistryUnavailableError
 from app.workers.lease_heartbeat import HeartbeatTiming, LeaseHeartbeat
 
 logger = logging.getLogger(__name__)
@@ -194,6 +199,14 @@ class JobProcessor:
         cannot be interrupted and finishes in the background, nothing is
         written to Redis, the lease then expires and the unacknowledged message
         is redelivered.
+
+        With a `PreClaimClassifier` (checked on every call), capacity is
+        reserved first: None means DELAY `busy_delay_ms` and
+        `WorkerRegistryUnavailableError` means REQUEUE, both without calling
+        `claim`. Otherwise the job is claimed and classified on the reserved
+        slot, and the slot is released in a `finally` (every claim outcome,
+        error and cancellation). Other classifiers go straight to
+        `_claim_and_run`, exactly as before M4.5d2.
         """
         try:
             message = JobMessage.model_validate_json(body)
@@ -201,6 +214,30 @@ class JobProcessor:
             logger.error("Rejecting malformed job message (%d bytes).", len(body))
             return Decision(Action.REJECT, "malformed message")
 
+        classifier = self.classifier
+        if not isinstance(classifier, PreClaimClassifier):
+            return await self._claim_and_run(message, classifier)
+        try:
+            slot = await classifier.acquire()
+        except WorkerRegistryUnavailableError:
+            logger.warning("Job %s: worker registry unavailable before claim; requeueing.", message.job_id)
+            return Decision(Action.REQUEUE, "worker registry unavailable", self.store_unavailable_delay_seconds)
+        if slot is None:
+            logger.info("Job %s: no inference worker available; delaying without claiming.", message.job_id)
+            return Decision(Action.DELAY, "no inference worker available", delay_ms=self.busy_delay_ms)
+        try:  # no await between acquire() returning and this try: the slot cannot leak
+            return await self._claim_and_run(message, slot)
+        finally:
+            slot.release()
+
+    async def _claim_and_run(self, message: JobMessage, classifier: Classifier) -> Decision:
+        """Claim the job, run inference under the lease heartbeat, persist, and decide.
+
+        Called by `process` with a validated message and what to classify
+        with: `self.classifier` (legacy path) or a reserved `ClassifierSlot`.
+        This is the pre-M4.5d2 body of `process` unchanged, except that it
+        calls `classifier.classify`.
+        """
         token = self.token_factory()
         try:
             claim = await self.store.claim(
@@ -222,7 +259,7 @@ class JobProcessor:
         try:
             async with LeaseHeartbeat(self.store, message.job_id, token, self.heartbeat_timing):
                 image_bytes = await asyncio.to_thread(self.storage.read, message.image_ref)
-                predictions = await self.classifier.classify(image_bytes, job_id=message.job_id)
+                predictions = await classifier.classify(image_bytes, job_id=message.job_id)
         except (ImageNotFoundError, InvalidImageRefError):
             logger.error("Job %s: image missing; failing permanently.", message.job_id)
             return await self._fail(message, token, ERROR_IMAGE_MISSING)

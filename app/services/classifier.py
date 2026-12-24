@@ -12,6 +12,11 @@ This module is deliberately torch-free: it must not import
 `InferenceService`, the model, PyTorch, torchvision, PIL or FastAPI, so a
 scheduler process can use `JobProcessor` without loading the model stack.
 
+A classifier may also reserve capacity *before* `JobProcessor` claims a job
+(`PreClaimClassifier.acquire`, M4.5d2): the remote classifier uses this so
+that "no inference worker available" never claims the job or counts an
+attempt. `LocalClassifier` does not, and keeps the original path.
+
 Error contract for every classifier: raise `InvalidImageError` (from
 `app.services.image_errors`) when the image cannot be decoded, which
 `JobProcessor` treats as a permanent failure; any other exception is treated
@@ -20,7 +25,7 @@ as temporary and retried.
 
 import asyncio
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from uuid import UUID
 
 
@@ -50,6 +55,38 @@ class Classifier(Protocol):
         `job_id` identifies the job (a remote backend sends it to the worker;
         a local one may ignore it). Raises `InvalidImageError` for an
         undecodable image; any other exception means a temporary failure.
+        """
+
+
+class ClassifierSlot(Protocol):
+    """Capacity reserved for one job by `PreClaimClassifier.acquire`, used for one `classify` call."""
+
+    async def classify(self, image_bytes: bytes, *, job_id: UUID) -> Sequence[LabeledScore]:
+        """Classify the job's image on the reserved capacity; same contract as `Classifier.classify`.
+
+        Called once by `JobProcessor.process` after the job was claimed.
+        """
+
+    def release(self) -> None:
+        """Give the reserved capacity back; idempotent and safe in a `finally`.
+
+        Called by `JobProcessor.process` on every outcome once the job is handled.
+        """
+
+
+@runtime_checkable
+class PreClaimClassifier(Classifier, Protocol):
+    """A `Classifier` that can reserve capacity before the job is claimed.
+
+    `JobProcessor.process` checks `isinstance(classifier, PreClaimClassifier)`
+    on each message; this only checks that `acquire` and `classify` exist.
+    """
+
+    async def acquire(self) -> ClassifierSlot | None:
+        """Reserve capacity for one job, or return None when there is none.
+
+        Called by `JobProcessor.process` before claiming. May raise
+        `WorkerRegistryUnavailableError` when capacity cannot be determined.
         """
 
 
