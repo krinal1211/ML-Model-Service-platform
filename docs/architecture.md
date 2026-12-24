@@ -1,22 +1,24 @@
 # Architecture
 
-This document describes the platform as implemented through M3.4: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, delayed retries through RabbitMQ delay queues from M3.2, lease renewal (heartbeats) for running jobs from M3.3, and recovery of stuck jobs by a separate maintenance process from M3.4. It also covers the gRPC contract added in M4.0 (section 9) and batch inference added in M4.1 (section 10), the dynamic batcher added in M4.2 (section 11), the gRPC inference worker server added in M4.3 (section 12), which uses the batcher, and the worker registry, WorkerManager process and worker heartbeats added in M4.4 (section 13). M4.5 (section 14) adds the remote inference path: `JobProcessor` can run a job on a registered gRPC inference worker through `RemoteClassifier`, which reserves the least-loaded worker before the job is claimed. That path is implemented and tested as library code, including live in-process integration tests, but no runnable process uses it yet: the RabbitMQ worker (`python -m app.workers.inference_worker`) still runs inference locally, and the separate scheduler process is a later step (M4.5e).
+This document describes the platform as implemented through M3.4: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, delayed retries through RabbitMQ delay queues from M3.2, lease renewal (heartbeats) for running jobs from M3.3, and recovery of stuck jobs by a separate maintenance process from M3.4. It also covers the gRPC contract added in M4.0 (section 9) and batch inference added in M4.1 (section 10), the dynamic batcher added in M4.2 (section 11), the gRPC inference worker server added in M4.3 (section 12), which uses the batcher, and the worker registry, WorkerManager process and worker heartbeats added in M4.4 (section 13). M4.5 (section 14) adds the remote inference path: `JobProcessor` can run a job on a registered gRPC inference worker through `RemoteClassifier`, which reserves the least-loaded worker before the job is claimed, and the separate, torch-free scheduler process (`python -m app.workers.scheduler`, M4.5e, section 14.9) runs that path for queued jobs. The local RabbitMQ worker (`python -m app.workers.inference_worker`) still runs inference itself; a deployment runs either it or the scheduler against a job queue.
 
 ## 1. Components
 
 | Component | Runs as | Responsibility |
 |---|---|---|
-| FastAPI app (`app/main.py`) | `python -m uvicorn app.main:app` | HTTP API: health, synchronous prediction, job submission and status |
-| Inference worker (`app/workers/`) | `python -m app.workers.inference_worker` | Consumes job messages, runs MobileNetV2, stores results |
-| gRPC inference worker (M4.3) | `python -m app.workers.inference_server` | Serves `Predict`/`Health` over gRPC with dynamic batching; sends heartbeats to the WorkerManager (section 12) |
+| FastAPI app (`app/main.py`) | `python -m uvicorn app.main:app` | HTTP API: health, synchronous prediction, job submission and status. Loads its own MobileNetV2 for `POST /v1/predict` |
+| Local inference worker (`app/workers/inference_worker.py`) | `python -m app.workers.inference_worker` | Option 1: consumes job messages, runs MobileNetV2 itself, stores results |
+| Scheduler (M4.5e, `app/workers/scheduler.py`) | `python -m app.workers.scheduler` | Option 2: consumes job messages, reserves a registered worker, calls it over gRPC, stores results. Loads no torch (section 14.9) |
+| gRPC inference worker (M4.3) | `python -m app.workers.inference_server` | Loads MobileNetV2 and serves `Predict`/`Health` over gRPC with dynamic batching; sends heartbeats to the WorkerManager (section 12) |
 | WorkerManager (M4.4) | `python -m app.workers.worker_manager` | Receives worker heartbeats over gRPC and stores them in the Redis worker registry (section 13) |
+| Maintenance (M3.4) | `python -m app.workers.maintenance` | Optional recovery sweep that republishes stuck jobs (4.10) |
 | Redis 7 | Docker Compose | Job records (status, attempts, lease, result) with TTL; worker registry (M4.4) |
 | RabbitMQ 4 | Docker Compose | Durable job queue with publisher confirms and manual ACK; dead-letter queue for failed messages; delay queues for retries |
-| `data/images/` | Local folder | Uploaded job images shared by API and worker |
+| `data/images/` | Local folder | Uploaded job images, shared by the API and the process that consumes jobs (local worker or scheduler); gRPC inference workers receive the bytes and never read it |
 
-The API and worker are separate OS processes, so CPU-bound inference in the worker never blocks the API's event loop and several workers can run in parallel (bypassing Python's GIL).
+The API and the job-consuming process are separate OS processes, so CPU-bound inference never blocks the API's event loop and several processes can run in parallel (bypassing Python's GIL).
 
-The table has no scheduler row: the M4.5 remote inference path (section 14) has no entry point yet. Today it runs only inside the `consume()` loop of the live integration tests; a separate scheduler process is planned for M4.5e.
+**Option 1 or option 2, not both.** The local worker and the scheduler consume the same job queue with the same `JobProcessor` rules; they differ only in where inference runs (`LocalClassifier` in the consuming process, or `RemoteClassifier` on a gRPC worker). Running both against one queue would split its jobs between the two paths, so a deployment runs one of them.
 
 ## 2. Startup and model lifetime
 
@@ -102,7 +104,7 @@ Every write sets the TTL (`JOB_TTL_SECONDS`, default 3600) in the same atomic st
 
 ### 4.4 Worker and ACK rules
 
-The worker loads `InferenceService(MobileNetV2Classifier())` once (the same classes as the API), connects with `prefetch=1`, and passes each message body to `JobProcessor`, which returns one of four decisions:
+The worker loads `InferenceService(MobileNetV2Classifier())` once (the same classes as the API), connects with `prefetch=1`, and passes each message body to `JobProcessor`, which returns one of four decisions. (Since M4.5e the consumer loop lives in `app/workers/job_consumer.py`, and the scheduler runs the same loop and rules with a remote classifier instead of the local model; section 14.)
 
 - **ACK**: done, remove the message.
 - **DELAY** (M3.2): publish a confirmed copy into a delay queue, then ACK the original (4.7).
@@ -310,13 +312,15 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - `app/services/classifier.py`: the torch-free `Classifier` protocol (`classify(image_bytes, *, job_id)`), `LabeledScore`, `SyncPredictor` and `LocalClassifier`, which runs a blocking predictor in a worker thread (M4.5a).
 - `app/services/inference_client.py`: `InferenceClient`, the torch-free async gRPC client for one worker's `Predict` RPC: lazy channel with the worker's message limits, 30 s default deadline, empty/oversize images rejected before sending, response checks, and status mapping (INVALID_ARGUMENT → `InvalidImageError`; UNAVAILABLE/CANCELLED/closed → `WorkerUnavailableError` and RESOURCE_EXHAUSTED → `WorkerOverloadedError`, both `retry_elsewhere`; DEADLINE_EXCEEDED → `InferenceTimeoutError`; others → `RemoteInferenceError`). Used by `RemoteClassifier` through `InferenceClientPool` (M4.5b; section 14.4).
 - `app/services/worker_selector.py`: `WorkerSelector`, the torch-free choice of the next inference worker from the M4.4 registry: only HEALTHY workers, minus excluded and full ones (load `max(reported active_jobs, this scheduler's in-flight)` against `min(capacity, per_worker_limit=8)`), least loaded first with deterministic ties; registry read at most once per second; `Reservation`s count in-flight calls and release idempotently; no eligible worker gives None, a registry outage raises `WorkerRegistryUnavailableError`. Used by `RemoteClassifier` (M4.5c; section 14.3).
-- `app/services/remote_classifier.py`: `RemoteClassifier`, the torch-free `Classifier` that runs inference on registry workers over gRPC: `acquire()` reserves the least-loaded worker through `WorkerSelector` and returns a `RemoteSlot` (or None when no worker is eligible); `RemoteSlot.classify` calls it through `InferenceClientPool` (one reused `InferenceClient` per address, all closed together at shutdown) and fails over once on `WorkerUnavailableError`/`WorkerOverloadedError` to another worker, excluding those already tried (at most 2 worker calls per job attempt, no Redis writes); timeouts, INTERNAL errors and invalid images are raised without failover; each reservation is released as its call ends and `release()` is idempotent, including on cancellation (M4.5d1). Used by `JobProcessor` through the `PreClaimClassifier` protocol (M4.5d2); no entry point constructs it yet (M4.5e; section 14).
+- `app/services/remote_classifier.py`: `RemoteClassifier`, the torch-free `Classifier` that runs inference on registry workers over gRPC: `acquire()` reserves the least-loaded worker through `WorkerSelector` and returns a `RemoteSlot` (or None when no worker is eligible); `RemoteSlot.classify` calls it through `InferenceClientPool` (one reused `InferenceClient` per address, all closed together at shutdown) and fails over once on `WorkerUnavailableError`/`WorkerOverloadedError` to another worker, excluding those already tried (at most 2 worker calls per job attempt, no Redis writes); timeouts, INTERNAL errors and invalid images are raised without failover; each reservation is released as its call ends and `release()` is idempotent, including on cancellation (M4.5d1). Used by `JobProcessor` through the `PreClaimClassifier` protocol (M4.5d2); built by `create_scheduler` in the scheduler process (M4.5e; section 14).
 - `app/services/job_store.py`: Redis records, TTL and Lua transitions, including lease renewal (`renew_lease`) and recovery marking (`mark_for_recovery`).
 - `app/services/job_queue.py`: `JobTopology` (main, dead-letter and delay queue names), topology declaration with clear `JobTopologyMismatchError` reporting, confirmed publishing with definite/uncertain failure classification (`publish_confirmed`), the API's `JobPublisher` and the worker's `DelayedCopyPublisher`.
 - `app/services/job_service.py`: submission orchestration with safe cleanup; status lookup.
-- `app/workers/job_processor.py`: per-message decisions (no RabbitMQ code, fully unit-tested); runs the lease heartbeat around inference. Inference goes through a `Classifier`: the RabbitMQ worker still passes its `InferenceService` (wrapped in `LocalClassifier`), and the module imports no torch, torchvision, PIL or FastAPI (M4.5a). A `PreClaimClassifier` (the `RemoteClassifier`, detected on each message) reserves a worker *before* the claim: no free worker gives DELAY `busy_delay_ms` (5000 ms) and a worker-registry outage gives REQUEUE, both without claiming or counting an attempt; otherwise the job is claimed and classified on the reserved slot, which is released on every outcome, including cancellation (M4.5d2). The RabbitMQ worker process still uses the local path; the remote path runs only in tests so far (section 14). Known effect: while no worker is available, every message (including duplicates of finished jobs) cycles through the 5 s delay queue unclaimed until a worker returns.
+- `app/workers/job_processor.py`: per-message decisions (no RabbitMQ code, fully unit-tested); runs the lease heartbeat around inference. Inference goes through a `Classifier`: the RabbitMQ worker still passes its `InferenceService` (wrapped in `LocalClassifier`), and the module imports no torch, torchvision, PIL or FastAPI (M4.5a). A `PreClaimClassifier` (the `RemoteClassifier`, detected on each message) reserves a worker *before* the claim: no free worker gives DELAY `busy_delay_ms` (5000 ms) and a worker-registry outage gives REQUEUE, both without claiming or counting an attempt; otherwise the job is claimed and classified on the reserved slot, which is released on every outcome, including cancellation (M4.5d2). The local worker uses the local path and the scheduler process the remote path (section 14). Known effect: while no worker is available, every message (including duplicates of finished jobs) cycles through the 5 s delay queue unclaimed until a worker returns.
 - `app/workers/lease_heartbeat.py`: `HeartbeatTiming` (validated lease, interval and cap) and `LeaseHeartbeat` (periodic lease renewal, 4.8).
-- `app/workers/inference_worker.py`: consumer loop, prefetch, carrying out ACK/DELAY/REQUEUE/REJECT (including the DELAY fallback), reconnects, entry point.
+- `app/workers/job_consumer.py`: the torch-free consumer loop shared by the local worker and the scheduler (M4.5e): prefetch 1, carrying out ACK/DELAY/REQUEUE/REJECT (including the DELAY fallback and the confirmed delayed copy), and, when given a stop event, stopping between messages (`consume_until_stopped`: a message that arrives as shutdown begins is NACKed with requeue, unprocessed).
+- `app/workers/inference_worker.py`: the local worker: builds `JobProcessor` with its own `InferenceService`, reconnects, entry point; re-exports the consumer names moved to `job_consumer` (M4.5e), so existing imports still work.
+- `app/workers/scheduler.py`: the scheduler process (M4.5e, section 14.9): `create_scheduler` (builds `JobStore`, the Redis `WorkerRegistry`, `WorkerSelector`, `InferenceClientPool`, `RemoteClassifier` and `JobProcessor` from settings), `run_scheduler` (consume, reconnect, graceful drain, ordered cleanup), `validate_shutdown_grace`, entry point. Imports no torch, torchvision, PIL or FastAPI.
 - `app/services/job_recovery.py`: `JobRecoverySweep` (SCAN, atomic mark, confirmed republish, sweep limits) and `RecoverySettings` (4.10).
 - `app/workers/maintenance.py`: maintenance entry point: builds store, publisher and sweep from settings, sweeps periodically, graceful shutdown (4.10).
 - `proto/inference.proto`, `app/generated/`: the M4 gRPC contract and the code generated from it (section 9); the `Inference` service is served by the M4.3 worker, `WorkerManager` by the M4.4 WorkerManager process.
@@ -346,10 +350,10 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - Job-level heartbeats are implemented as Redis lease renewal (M3.3).
 - Stuck-job recovery is implemented as a periodic recovery sweep in a separate maintenance process (M3.4, 4.10); recovery exhaustion is not.
 - The gRPC contract for scheduler-to-worker communication is defined (M4.0, section 9).
-- Batch inference on a stacked tensor, the model half of the PDF's dynamic batching, is implemented (M4.1, section 10), and so is the time-windowed collector (M4.2, section 11). Both run inside the gRPC inference worker (M4.3, section 12), which is not yet connected to the job pipeline.
+- Batch inference on a stacked tensor, the model half of the PDF's dynamic batching, is implemented (M4.1, section 10), and so is the time-windowed collector (M4.2, section 11). Both run inside the gRPC inference worker (M4.3, section 12), which the scheduler calls for queued jobs (M4.5e).
 - The PDF's worker registry and worker heartbeats are implemented as a Redis registry fed by a separate WorkerManager process (M4.4, section 13); least-loaded worker selection is implemented by `WorkerSelector` (M4.5c, section 14.3).
-- The scheduler's job-to-worker logic (reserve the least-loaded worker, call it over gRPC, fail over, store the result) is implemented as library code used by `JobProcessor` and verified by live in-process integration tests (M4.5, section 14). The separate scheduler process that would run it is not implemented yet (M4.5e).
-- Not yet implemented: rate limiter, the separate job-scheduler process, recovery exhaustion, orphaned-image cleanup, Prometheus metrics, autoscaling.
+- The PDF's job scheduler is implemented as a separate, torch-free process (M4.5e) that consumes RabbitMQ jobs, reserves the least-loaded worker, calls it over gRPC, fails over and stores the result (section 14). It is verified by live in-process integration tests and by a separate-process run with the real model (section 14.10).
+- Not yet implemented: rate limiter, recovery exhaustion, orphaned-image cleanup, Prometheus metrics, autoscaling, Kubernetes, production deployment.
 
 ## 8. Known limitations
 
@@ -366,13 +370,15 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 7a. Recovery never gives up: a job that is republished but never processed is republished again every 300 s until its TTL. `recovery_count` is recorded but deliberately not used yet (it is incremented before publishing, so a RabbitMQ outage would use it up); exhaustion and dead-lettering are future work.
 7b. Each sweep runs one Lua script per QUEUED/PROCESSING job found by SCAN (no index), and SCAN may miss keys created during a sweep (the next sweep finds them). Fine at this scale; a large deployment would need an index.
 8. A queue backlog longer than the TTL drops jobs (expired record → message discarded → 404).
-9. Shared storage is a local folder, so API and workers must run on the same machine (a shared Docker volume is planned when they are containerized).
+9. Shared storage is a local folder, so the API and the job-consuming process (local worker or scheduler) must run on the same machine (a shared Docker volume is planned when they are containerized). gRPC inference workers receive the image bytes and do not need the folder.
 10. `/health` reports process liveness only, not Redis/RabbitMQ readiness.
 11. The gRPC inference worker (section 12) and the WorkerManager (section 13) use plaintext gRPC without authentication; both listen on `127.0.0.1` by default.
 12. Worker discovery depends on the WorkerManager: while it is down, registry records expire although workers keep serving. The other worker-registry limitations are in section 13.7.
-13. The remote inference path (section 14) is not runnable outside the tests: no entry point builds a `RemoteClassifier` yet, and there are no settings for it (M4.5e).
+13. One job at a time per scheduler (prefetch 1, sequential handling), as for the local worker. Several scheduler processes can run in parallel, but nothing scales them automatically. The selector and client have no environment settings (code defaults, section 14.9).
 14. While no inference worker is available, every message on the remote path (including duplicates of finished jobs) cycles unclaimed through the 5 s delay queue until a worker returns (section 14.6).
-15. Worker reservations are counted per process: several scheduler processes would not see each other's in-flight calls except through the workers' reported `active_jobs` (section 14.8).
+15. Worker reservations are counted per process: several scheduler processes would not see each other's in-flight calls except through the workers' reported `active_jobs` (section 14.11).
+16. The scheduler's shutdown (section 14.9): a second Ctrl+C does not force an immediate stop, and with an unresponsive broker shutdown can take up to about 7 s longer than `SCHEDULER_SHUTDOWN_GRACE_SECONDS`.
+17. The API still loads MobileNetV2 for `POST /v1/predict`, even when jobs are processed remotely.
 
 ## 9. gRPC contract (M4.0)
 
@@ -434,7 +440,7 @@ Design points:
 
 **Status: complete.** Unit tests and in-process gRPC tests (fake model) pass. A manual run with the real MobileNetV2 model on `127.0.0.1:50051` passed all 5 smoke checks (section 12.5), the worker log showed dynamic batches of 2 and 4 images as well as single-image batches, and graceful shutdown was verified separately. No performance figures were recorded.
 
-`app/workers/inference_server.py` turns the batcher into a separate worker process, `python -m app.workers.inference_server`, serving the `Inference` service of section 9. The worker owns the model and its `DynamicBatcher`. It never reads or writes Redis or RabbitMQ: it classifies the image it is sent and echoes the `job_id`. Job state, leases and results stay with the caller: on the M4.5 remote path that is `JobProcessor`, which calls this worker through `RemoteClassifier` (section 14). No runnable process does that yet (the scheduler process is M4.5e), so outside the live in-process integration tests only the smoke-test client calls this worker; since M4.4 the worker reports itself to the WorkerManager with heartbeats (section 13).
+`app/workers/inference_server.py` turns the batcher into a separate worker process, `python -m app.workers.inference_server`, serving the `Inference` service of section 9. The worker owns the model and its `DynamicBatcher`. It never reads or writes Redis or RabbitMQ: it classifies the image it is sent and echoes the `job_id`. Job state, leases and results stay with the caller: on the M4.5 remote path that is `JobProcessor` in the scheduler process, which calls this worker through `RemoteClassifier` (section 14); the smoke-test client can also call it directly. Since M4.4 the worker reports itself to the WorkerManager with heartbeats (section 13).
 
 ```text
 client ──Predict(job_id, image)──▶ InferenceGrpcServicer.Predict
@@ -494,7 +500,7 @@ Shutdown therefore takes at most about 2 × grace + 1 s (about 21 s by default) 
 - Python cannot forcibly terminate an inference thread that is already running. After a forced shutdown its result is discarded, but the process exits only when the thread ends; a hung inference requires killing the process.
 - One batch runs at a time per worker. Several worker processes can run side by side on different ports (`WORKER_GRPC_PORT`), each with its own model. M4.4 registered several worker processes at once (one real, the others fakes), and M4.5 selects among them, but two real-model workers have not been run together yet.
 - The worker imports `app.workers.maintenance` to reuse its signal handling, which also imports the Redis and RabbitMQ client libraries; it never connects to them.
-- Connected to the job pipeline only as library code: `RemoteClassifier` calls this worker (section 14), so far only in the live in-process integration tests and through the smoke client; the scheduler process that would use it in normal operation is M4.5e. The worker registry and `WorkerManager.Heartbeat` were added in M4.4 (section 13).
+- Connected to the job pipeline through the scheduler process: its `RemoteClassifier` calls this worker (section 14; verified with the real model in M4.5e, section 14.10). The worker registry and `WorkerManager.Heartbeat` were added in M4.4 (section 13).
 
 ## 13. Worker registry and heartbeats (M4.4)
 
@@ -609,19 +615,21 @@ On Windows, a connection to a closed local port takes about 2 s to be refused, a
 
 ### 14.1 Status
 
-**Implemented and tested as library code; not yet wired into a runnable scheduler process.**
+**Implemented and running in the separate scheduler process (M4.5e).**
 
-- Implemented (commits `d052f19`, `a15c3a8`, `1e4691d`, `3a460d9`, `f158d29`): the torch-free `Classifier` protocol and `JobProcessor` (M4.5a), the async gRPC `InferenceClient` (M4.5b), `WorkerSelector` (M4.5c), `InferenceClientPool`, `RemoteClassifier` and `RemoteSlot` with failover (M4.5d1), and reserving a worker before claiming a job (M4.5d2). Each has unit tests with fakes.
-- Verified with live in-process integration tests (M4.5d3, `tests/test_remote_pipeline_integration.py`, section 14.7): real Redis, real RabbitMQ, real gRPC servers and clients, the real `consume()` loop and the real WorkerManager, with fake predictors instead of MobileNetV2, all inside one test process.
-- Not implemented yet: the separate scheduler process (M4.5e), a consumer module that does not import torch (`consume()` lives in `inference_worker.py`, which imports torch and MobileNetV2), and settings or environment variables for the selector and the client. `python -m app.workers.inference_worker` still builds the local path (`LocalClassifier` around its own model).
-- Not verified yet: the remote path with the real MobileNetV2 model and with the API, scheduler and workers as separate processes. Multi-process orchestration, production deployment, Kubernetes and autoscaling are not implemented.
+- Implemented (M4.5a–d: commits `d052f19`, `a15c3a8`, `1e4691d`, `3a460d9`, `f158d29`): the torch-free `Classifier` protocol and `JobProcessor` (M4.5a), the async gRPC `InferenceClient` (M4.5b), `WorkerSelector` (M4.5c), `InferenceClientPool`, `RemoteClassifier` and `RemoteSlot` with failover (M4.5d1), and reserving a worker before claiming a job (M4.5d2). Each has unit tests with fakes.
+- Implemented (M4.5e): the torch-free consumer module `app/workers/job_consumer.py`, and the scheduler process `python -m app.workers.scheduler` with `create_scheduler`, reconnects, graceful shutdown (`SCHEDULER_SHUTDOWN_GRACE_SECONDS`) and ordered cleanup (section 14.9), with unit tests in `tests/test_job_consumer.py` and `tests/test_scheduler.py`.
+- Verified with live in-process integration tests (M4.5d3 and M4.5e, `tests/test_remote_pipeline_integration.py`, sections 14.7 and 14.10): real Redis, real RabbitMQ, real gRPC servers and clients, the real consumer loop and the real WorkerManager, with fake predictors instead of MobileNetV2, all inside one test process; two of the tests go through `run_scheduler` and the real `create_scheduler()` factory.
+- Verified as separate processes with the real model (M4.5e, section 14.10): API, scheduler, WorkerManager and a real MobileNetV2 gRPC worker as four OS processes, in an isolated RabbitMQ vhost and Redis DB 15.
+- `python -m app.workers.inference_worker` still builds the local path (`LocalClassifier` around its own model); run either it or the scheduler against a job queue.
+- Not implemented: environment settings for the selector and the client (code defaults), automatic scaling of schedulers or workers, Kubernetes, monitoring, production deployment.
 
 ### 14.2 Request-to-result flow
 
 ```text
 POST /v1/jobs ─▶ save image ─▶ Redis QUEUED ─▶ publish + confirm ─▶ RabbitMQ main queue
                                                                           │
-consume() (prefetch 1) ◀──────────────────────────────────────────────────┘
+scheduler: job_consumer.consume (prefetch 1) ◀────────────────────────────┘
   └─▶ JobProcessor.process
         1. validate the message
         2. RemoteClassifier.acquire() ── WorkerSelector ── registry (list_healthy)
@@ -698,9 +706,74 @@ Isolation and safety (test-only settings, not production defaults):
 
 Recorded results: each of the four scenario tests passed 5 consecutive runs on its own, the five-test file passed its last 5 consecutive runs, and the full suite passed with 849 tests. Earlier runs, before the test-only reliability fixes above, failed when a Redis call took longer than the 2 s client timeout (the local Redis container showed stalls of about 2 s); one earlier solo run also hung without output, and its cause was not found. These runs check correctness against real Redis, RabbitMQ and gRPC; they make no performance claims.
 
-### 14.8 Limitations
+### 14.8 Torch-free consumer (M4.5e)
 
-- No runnable process uses the remote path yet (M4.5e); see 14.1.
+The consumer loop (`consume`, `handle_delivery`, `publish_delayed_copy`, the `Delivery`/`MessageProcessor`/`DelayedPublisher` protocols, `PREFETCH_COUNT`, `RECONNECT_DELAY_SECONDS`) moved without changes from `inference_worker.py` to `app/workers/job_consumer.py`. That module imports aio-pika, the settings, the queue helpers and `JobProcessor`'s `Action`/`Decision`, but no torch, torchvision, PIL, numpy or FastAPI (a subprocess test checks this). `inference_worker` re-exports the moved names (`inference_worker.consume is job_consumer.consume`), and its `run_worker` still calls `consume(config, processor)` without a stop event, so the local worker behaves exactly as before.
+
+The only addition is an optional keyword-only `stop` event. Without it the loop is the plain `async for` of M2–M4.4. With it, `consume_until_stopped` waits for either the next message or the stop event, never cancels a message that is being handled, and checks the stop event only between messages: a message that arrives as the stop event is set is NACKed with requeue, unprocessed, and messages buffered by the prefetch are returned by aio-pika when the iterator closes.
+
+### 14.9 Scheduler process (M4.5e)
+
+**Responsibilities.** `python -m app.workers.scheduler` consumes the job queue, reserves a registered worker for each job, claims and classifies it on that worker over gRPC, stores the result and acknowledges the message, with all the rules of section 4 (claim, lease and heartbeat, three attempts, delays, DLQ, ACK after persistence). It never loads the model: its process imports no torch, torchvision, PIL or FastAPI, which a subprocess test checks and which the separate-process run confirmed by Windows process-module inspection (section 14.10).
+
+**Construction.** `create_scheduler(config)` first validates the lease timing (`HeartbeatTiming`) and the registry timing (`RegistrySettings.from_settings`), then builds `JobStore` (Redis), `WorkerRegistry` (the same Redis keys the WorkerManager writes, no prefix), `WorkerSelector` (code defaults: at most 8 calls per worker, registry read at most once per second), `InferenceClientPool` (30 s call deadline), `RemoteClassifier` (at most 2 worker calls per attempt) and `JobProcessor` with the job settings. Nothing connects until first use. Tests pass a `registry_factory` to use a key prefix.
+
+**Run loop.** `run_scheduler` runs the shared consumer with the scheduler's stop event. If the RabbitMQ connection fails or ends, it logs the reason and reconnects after 5 s; a queue whose arguments do not match (`JobTopologyMismatchError`) is logged as an error and retried the same way. Invalid lease, registry or shutdown settings stop startup with `Scheduler failed to start: …` and exit code 1.
+
+**Graceful shutdown.** SIGINT (Ctrl+C) or SIGTERM sets the stop event (`install_stop_handlers` from the maintenance process; on Windows a plain `signal.signal` handler). Then:
+
+1. The consumer takes no new message (14.8).
+2. A job already being handled may finish for up to `SCHEDULER_SHUTDOWN_GRACE_SECONDS` (default 35 s: the 30 s gRPC call deadline plus a margin). A job that finishes in time is stored and then ACKed as usual.
+3. If the grace period expires, the consumer is cancelled. The unfinished job is **never ACKed** (the ACK is sent only after the result is stored), so RabbitMQ redelivers it when the connection closes; the next delivery sees the job's lease as BUSY until it expires (30 s) and then claims it as a new attempt.
+4. Closing the RabbitMQ consumer sends `basic.cancel` and waits for the broker's reply. If the broker keeps the connection open but stops answering, that wait would otherwise last until aiormq's heartbeat detection (about 3 minutes). The scheduler therefore gives a cancelled consumer a fixed 5 s cleanup window (`CANCEL_CLEANUP_SECONDS`, a code constant) and then cancels it a second time; the connection close then waits at most about 2 s for its reader. Shutdown thus ends at most about 7 s after the grace period.
+5. Only after the consumer has fully stopped, the gRPC client pool, the registry's Redis client and the job store's Redis client are closed, in that order; a failing close is logged and the others still run. Then the scheduler logs `Scheduler stopped.` and the signal handlers are restored.
+
+An idle scheduler stops at once (no grace wait). A second Ctrl+C has no effect; there is no forced stop. Cancelling the scheduler task from outside still stops the consumer and closes everything.
+
+**Startup** (after Redis, RabbitMQ and the API; each in its own terminal; not together with `app.workers.inference_worker`):
+
+```cmd
+python -m app.workers.worker_manager
+python -m app.workers.inference_server
+python -m app.workers.scheduler
+```
+
+The scheduler must use the same `REDIS_HOST`/`REDIS_DB` as the WorkerManager (it reads the registry from Redis) and the API's `IMAGE_STORAGE_DIR` (it reads the job images). Further gRPC workers can be started on other ports (`WORKER_GRPC_PORT`).
+
+### 14.10 Verification of the scheduler (M4.5e)
+
+Two kinds of evidence, kept separate:
+
+**Live in-process integration (e4, fake predictors).** Two tests in `tests/test_remote_pipeline_integration.py` run `run_scheduler` with the components from the real `create_scheduler()` factory; only the registry factory differs (same client and settings, plus the test's key prefix). Real Redis DB 15, a unique RabbitMQ test topology, real gRPC workers with the real `DynamicBatcher`, and fake predictors, so **no real-model inference**. A spy on `aio_pika.IncomingMessage.ack` records the job's Redis status at the moment of each ACK.
+
+| Test | What it proves |
+|---|---|
+| `test_api_job_completes_through_the_real_scheduler_factory` | With a worker registered through the real WorkerManager: COMPLETED on attempt 1 with the worker's predictions; the scheduler runs on the factory's `WorkerSelector`, `RemoteClassifier` and `InferenceClientPool` with production defaults (selector settings, 30 s deadline, 2 tries, 2 s Redis timeouts); the only ACK happened while Redis said COMPLETED; image deleted; no reservation or call left; on shutdown the consumer ended before the pool, registry and store closed, in that order; no queue, consumer, registry key or job key left. |
+| `test_scheduler_stop_during_a_remote_call_lets_the_job_finish_and_ack_before_closing` | Stop while the worker holds the call: the drain is logged, the job is still PROCESSING and un-ACKed; once the call is released it completes on attempt 1, is ACKed after it is stored, and only then are the resources closed. |
+
+Both passed 5 consecutive runs on their own and the seven-test file 5 consecutive runs; the full suite passed with 922 tests. Failover, no worker and `INTERNAL` retries are covered by the M4.5d3 tests (14.7), which use the same classes the factory builds (with `registry_cache_seconds=0`).
+
+**Separate-process verification (e5, real model).** On 2026-12-24 the API, the scheduler, the WorkerManager and one real MobileNetV2 gRPC inference worker ran as four separate OS processes (`app.workers.inference_worker` not running), against a temporary RabbitMQ vhost with its own user, Redis DB 15, an isolated image folder and separate ports, with production retry, lease and timeout settings.
+
+- The worker registered HEALTHY through the WorkerManager; the scheduler was the only consumer of the isolated queue.
+- A job submitted through `POST /v1/jobs` was COMPLETED on attempt 1 and its image deleted; its five predictions were identical (labels and scores) to `POST /v1/predict` on the same bytes, which runs the API's own model.
+- RabbitMQ counted one publish, one delivery, no redelivery and one ACK, with nothing ready or unacknowledged; the stored-then-ACK moment itself was checked by the e4 ACK spy, not across processes.
+- Windows process-module inspection: no torch DLL among the scheduler's 50 loaded modules (and none in the WorkerManager); the inference worker, as positive control, had `torch_cpu.dll`, `c10.dll`, `torch_python.dll` and other torch modules loaded. A one-off working-set snapshot of the scheduler was about 50 MB; no comparison was made.
+- Ctrl+C on the idle scheduler: `Scheduler stopped.` within about 1.2 s, exit code 0, no consumer left. Ctrl+C while a second job was PROCESSING: drain logged, the job completed on attempt 1, then the scheduler stopped (exit code 0); no redelivery.
+- The test launcher had to clear Windows' inherited "ignore Ctrl+C" setting for its child processes; the first scheduler, started before that, ignored Ctrl+C. A process started from a normal terminal is not affected.
+- Afterwards the temporary vhost and user were deleted, the test job keys deleted by name and the registry keys expired (DB 15 empty, nothing flushed); the development vhost and its existing DLQ message were untouched.
+
+These are functional checks; no latency, throughput or memory comparison was measured.
+
+### 14.11 Limitations
+
+- One job at a time per scheduler (prefetch 1, sequential handling). Several scheduler processes can run in parallel against one queue, but nothing starts or stops them automatically.
+- Run either the local worker or the scheduler against a job queue, not both.
+- The scheduler and the API must share `IMAGE_STORAGE_DIR` (same machine); gRPC workers do not need it.
+- The selector, client deadline and failover bound have no environment settings (code defaults, 14.9).
+- No forced stop on a second Ctrl+C; with an unresponsive broker, shutdown can take up to about 7 s longer than the grace period (14.9).
+- Automated Windows launchers must clear the inherited "ignore Ctrl+C" setting for child processes, or Ctrl+C is ignored.
+- The live Redis test `test_live_heartbeat_keeps_lease_through_inference_longer_than_the_lease` has failed intermittently in some runs (for example its `redis_now < renewed_expiry` check) and passed in others; the cause is not known and is under observation.
 - While no worker is available, every message (including duplicates of already finished jobs) cycles unclaimed through the 5 s delay queue until a worker returns. This was accepted for M4.5; no extra Redis script was added to avoid it.
 - Reservations are counted per process. Several scheduler processes would see each other's load only through the workers' reported `active_jobs` (up to one heartbeat interval plus the 1 s cache old), so together they could briefly exceed a worker's `per_worker_limit`; the worker's own `max_concurrent_rpcs` limit (`RESOURCE_EXHAUSTED`, then failover) still applies.
 - A worker that died still looks HEALTHY until its heartbeat times out (10 s); calls to it fail over (14.5).

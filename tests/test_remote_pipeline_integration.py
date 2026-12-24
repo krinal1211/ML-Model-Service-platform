@@ -5,7 +5,10 @@ A job travels the real path: RabbitMQ delivery -> the real `consume()` loop
 real Redis `WorkerRegistry` -> `InferenceClient` -> a real in-process gRPC
 inference worker (`InferenceGrpcServicer` + `DynamicBatcher`) -> result in
 Redis -> ACK. Only the model is fake: the batcher's predictor returns fixed
-predictions, so no weights are loaded.
+predictions, so no weights are loaded. The M4.5e tests at the end run the
+same path through the real scheduler: `run_scheduler` with the components
+built by the production `create_scheduler` factory (only the registry key
+prefix is a test value).
 
 Isolation (nothing real is touched):
 
@@ -29,6 +32,7 @@ import faulthandler
 import logging
 from pathlib import Path
 import sys
+import threading
 import time
 from uuid import UUID, uuid4
 
@@ -44,8 +48,9 @@ from app.models.image_classification_model import BatchItemResult, ClassPredicti
 from app.services.image_storage import LocalImageStorage
 from app.services.job_queue import JobPublisher, JobTopology
 from app.services.job_service import JobService
+from app.services.inference_client import DEFAULT_TIMEOUT_SECONDS
 from app.services.job_store import JobStore, create_redis_client, job_key
-from app.services.remote_classifier import InferenceClientPool, RemoteClassifier
+from app.services.remote_classifier import DEFAULT_MAX_WORKER_TRIES, InferenceClientPool, RemoteClassifier
 from app.services.worker_registry import RegistrySettings, WorkerHealth, WorkerRegistry
 from app.services.worker_selector import SelectorSettings, WorkerSelector
 from app.workers.batcher import BatcherSettings
@@ -55,9 +60,11 @@ from app.workers.inference_server import (
     start_worker_server,
     stop_worker_server,
 )
+from app.workers import job_consumer
 from app.workers.inference_worker import consume
 from app.workers.worker_heartbeat import HeartbeatSenderSettings, create_heartbeat_sender
 from app.workers.job_processor import JobProcessor
+from app.workers.scheduler import SchedulerComponents, create_scheduler, run_scheduler
 from app.workers.worker_manager import ManagerServerSettings, start_worker_manager, stop_worker_manager
 from job_fakes import make_png_bytes
 
@@ -964,7 +971,7 @@ def test_job_waits_unclaimed_without_workers_then_completes_on_attempt_one(
     predictor = FakeBatchPredictor("late-worker")
     expected = [{"label": "late-worker", "score": 0.75}, {"label": "runner-up", "score": 0.25}]
     caplog.set_level(logging.INFO, logger="app.workers.job_processor")
-    caplog.set_level(logging.INFO, logger="app.workers.inference_worker")
+    caplog.set_level(logging.INFO, logger="app.workers.job_consumer")
     no_worker_line = f"Job {job_id}: no inference worker available; delaying without claiming."
     delayed_line = f"Message {job_id}: delayed copy confirmed in {NO_WORKER_DELAY_MS} ms queue."
 
@@ -1087,7 +1094,7 @@ def test_remote_internal_error_is_retried_as_a_new_attempt_not_failed_over(
     predictor_one = FakeBatchPredictor("worker-one", fail_batches=1)
     predictor_two = FakeBatchPredictor("worker-two")
     expected = [{"label": "worker-one", "score": 0.75}, {"label": "runner-up", "score": 0.25}]
-    for name in ("app.workers.job_processor", "app.workers.inference_worker", "app.services.remote_classifier"):
+    for name in ("app.workers.job_processor", "app.workers.job_consumer", "app.services.remote_classifier"):
         caplog.set_level(logging.INFO, logger=name)
     retry_delay_ms = SHORT_DELAYS_MS[0]
     delayed_line = f"Message {job_id}: delayed copy confirmed in {retry_delay_ms} ms queue."
@@ -1221,3 +1228,375 @@ def test_remote_internal_error_is_retried_as_a_new_attempt_not_failed_over(
 
     registry_keys, job_keys, queues = run_in_loop(leftover_state(env.config, env.registry_prefix, env.job_ids, queue_names))
     assert registry_keys == [] and job_keys == [] and queues == []
+
+
+# --- M4.5e: the same flow through the real scheduler factory ------------------------
+
+SCHEDULER_TEST_GRACE_SECONDS = 10.0  # shutdown grace for these tests (production default: 35 s)
+SCHEDULER_STOP_TIMEOUT_SECONDS = 20.0  # longest wait for the scheduler to stop before the test fails
+
+
+class SchedulerRun:
+    """The real scheduler (`run_scheduler` with `create_scheduler`'s components) on one test topology.
+
+    Used by the M4.5e tests. The components come from the production
+    factory; only the registry factory differs (same client and settings,
+    plus the test's key prefix). The test records, in `events`: when the
+    real `job_consumer.consume` starts and ends, every ACK (via
+    `spy_acks`) and each `close` of the pool, registry and store (the real
+    close still runs). Stopping is bounded and registered as a cleanup step.
+    """
+
+    def __init__(self, env: PipelineEnv) -> None:
+        """Remember the environment; nothing runs until `start`.
+
+        Called by the M4.5e tests after their workers are started.
+        """
+        self.env = env
+        self.events: list[str] = []
+        self.components: SchedulerComponents | None = None
+        self.stop = asyncio.Event()
+        self.task: asyncio.Task | None = None
+
+    def registry_factory(self, config: Settings, registry_settings: RegistrySettings) -> WorkerRegistry:
+        """Build the scheduler's registry like `worker_manager.create_registry`, under the test's key prefix.
+
+        Called once by `create_scheduler` with the scheduler's config and
+        `RegistrySettings.from_settings(config)`; returns the registry.
+        """
+        return WorkerRegistry(create_redis_client(config), registry_settings, key_prefix=self.env.registry_prefix)
+
+    def components_factory(self, config: Settings) -> SchedulerComponents:
+        """Call the real `create_scheduler`, keep its result and record each resource's close.
+
+        Called once by `run_scheduler` at startup; returns the factory's
+        components unchanged (only their `close` is wrapped to log the order).
+        """
+        components = create_scheduler(config, registry_factory=self.registry_factory)
+        for name in ("pool", "registry", "store"):
+            self._record_close(name, getattr(components, name))
+        self.components = components
+        return components
+
+    def _record_close(self, name: str, resource) -> None:
+        """Wrap `resource.close` so it appends `close <name>` and then runs the real close."""
+        original = resource.close
+
+        async def close() -> None:
+            """Record the close, then close the real resource."""
+            self.events.append(f"close {name}")
+            await original()
+
+        resource.close = close
+
+    async def consume(self, config: Settings, processor, *, stop: asyncio.Event) -> None:
+        """Run the real `job_consumer.consume` and record when it starts and ends.
+
+        Passed to `run_scheduler` as `consume_fn`; arguments go through unchanged.
+        """
+        self.events.append("consumer started")
+        try:
+            await job_consumer.consume(config, processor, stop=stop)
+        finally:
+            self.events.append("consumer ended")
+
+    def start(self) -> asyncio.Task:
+        """Start `run_scheduler` on the test config as a background task; stopping it is a cleanup step.
+
+        Called by the tests once their workers are registered.
+        """
+        self.task = asyncio.create_task(
+            run_scheduler(
+                self.env.config,
+                stop=self.stop,
+                components_factory=self.components_factory,
+                consume_fn=self.consume,
+                shutdown_grace_seconds=SCHEDULER_TEST_GRACE_SECONDS,
+            ),
+            name=f"scheduler-{self.env.suffix}",
+        )
+        self.env.add_cleanup("stop scheduler", self.shutdown)
+        return self.task
+
+    async def shutdown(self) -> None:
+        """Set `stop` and wait up to 20 s for the scheduler to end; raise its crash; safe to call again.
+
+        Called by the tests and by cleanup. A scheduler that does not stop is
+        cancelled (with its own 10 s bound) and the test fails, so a hang
+        never blocks the run.
+        """
+        if self.task is None:
+            return
+        self.stop.set()
+        done, _ = await asyncio.wait({self.task}, timeout=SCHEDULER_STOP_TIMEOUT_SECONDS)
+        if not done:
+            self.task.cancel()
+            await asyncio.wait({self.task}, timeout=10)
+            raise AssertionError(f"The scheduler did not stop within {SCHEDULER_STOP_TIMEOUT_SECONDS:.0f} s of stop.")
+        self.task.result()
+
+
+def spy_acks(monkeypatch, env: PipelineEnv, job_id: UUID, events: list[str]) -> None:
+    """Record, for every RabbitMQ ACK in this test, the job's Redis status at that moment.
+
+    Called by the M4.5e tests before the scheduler starts. Wraps
+    `aio_pika.IncomingMessage.ack` (restored by `monkeypatch`): it reads the
+    job through the inspection client, appends `ack while <status>` to
+    `events` and then sends the real ACK. Only the scheduler's consumer ACKs
+    in these tests.
+    """
+    original = aio_pika.IncomingMessage.ack
+
+    async def ack(self, multiple: bool = False) -> None:
+        """Note the job's status, then ACK for real."""
+        record = await env.read_job(job_id)
+        events.append(f"ack while {None if record is None else record['status']}")
+        await original(self, multiple)
+
+    monkeypatch.setattr(aio_pika.IncomingMessage, "ack", ack)
+
+
+async def main_queue_consumers(env: PipelineEnv) -> int:
+    """Return how many consumers the test's main queue has (passive declare, changes nothing)."""
+    channel = await env.admin.channel()
+    try:
+        queue = await channel.declare_queue(env.topology.queue, passive=True)
+        return queue.declaration_result.consumer_count
+    finally:
+        await channel.close()
+
+
+def assert_factory_wiring(env: PipelineEnv, components: SchedulerComponents) -> None:
+    """Check the scheduler runs on exactly the factory's objects, with production defaults.
+
+    Called by the M4.5e tests while the scheduler runs: the processor uses
+    the factory's classifier and store, the classifier the factory's selector
+    and pool, the selector the factory's registry (test prefix); the
+    selector, pool, failover and Redis timeouts keep their production
+    defaults; storage, DB and retry delays come from the test config.
+    """
+    assert isinstance(components.classifier, RemoteClassifier)
+    assert components.processor.classifier is components.classifier
+    assert components.processor.store is components.store
+    assert components.classifier.selector is components.selector
+    assert components.classifier.pool is components.pool
+    assert components.selector.source is components.registry
+    assert components.registry.key_prefix == env.registry_prefix
+    assert components.registry.settings == RegistrySettings.from_settings(env.config)
+    assert components.selector.settings == SelectorSettings()  # 1 s cache, limit 8: production defaults
+    assert components.classifier.max_worker_tries == DEFAULT_MAX_WORKER_TRIES
+    assert components.processor.storage.root == env.image_dir.resolve()
+    assert components.processor.retry_delays_ms == SHORT_DELAYS_MS
+    for client in (components.store.redis, components.registry.redis):
+        assert client.connection_pool.connection_kwargs["db"] == TEST_REDIS_DB
+        assert_production_redis_timeout(client)
+
+
+def install_api(monkeypatch, env: PipelineEnv, job_id: UUID) -> None:
+    """Point the FastAPI app at the isolated job service (DB 15, test topology, pre-chosen ID), without a model.
+
+    Called by the M4.5e tests before the TestClient starts, as the M4.5d3 tests do.
+    """
+    api_service = build_api_job_service(env, job_id=job_id)
+    assert api_service.publisher.topology == env.topology and env.topology.exchange != settings.job_exchange
+    assert api_service.store.redis.connection_pool.connection_kwargs["db"] == TEST_REDIS_DB
+    assert_production_redis_timeout(api_service.store.redis)
+    monkeypatch.setattr(main_module, "create_inference_service", lambda: object())
+    monkeypatch.setattr(main_module, "create_job_service", lambda: api_service)
+
+
+async def submit_job(env: PipelineEnv, client: TestClient, job_id: UUID) -> Path:
+    """POST one PNG through the API, check it is queued with the pre-chosen ID, and return the stored image path.
+
+    Called by the M4.5e tests; the HTTP call runs in a thread (the TestClient has its own loop).
+    """
+    response = await asyncio.to_thread(client.post, "/v1/jobs", files={"file": ("cat.png", make_png_bytes(), "image/png")})
+    assert response.status_code == 202, response.text
+    assert response.json()["job_id"] == str(job_id) and response.json()["status"] == "QUEUED"
+    image_path = env.image_dir / f"{job_id}.png"
+    assert image_path.exists()
+    assert (await env.queue_counts()).main == 1
+    return image_path
+
+
+async def job_status_is(env: PipelineEnv, job_id: UUID, status: str) -> bool:
+    """Return True if the job's Redis record exists and has `status`."""
+    record = await env.read_job(job_id)
+    return record is not None and record["status"] == status
+
+
+def test_api_job_completes_through_the_real_scheduler_factory(require_services, tmp_path: Path, monkeypatch) -> None:
+    """M4.5e: POST /v1/jobs -> RabbitMQ -> `run_scheduler` with `create_scheduler`'s components -> remote worker -> Redis -> GET.
+
+    The worker registers through the real WorkerManager and heartbeat
+    sender. Asserts: the scheduler runs on the factory's selector, classifier
+    and pool (production defaults); the job completes on attempt 1 with the
+    worker's predictions; the ACK is sent only once Redis says COMPLETED; the
+    image is deleted; no reservation or call is left; after shutdown the
+    consumer has ended before the pool, registry and store close (in that
+    order), the queues are empty with no consumer, and cleanup leaves no
+    registry keys, job keys or test queues.
+    """
+    env = PipelineEnv(tmp_path)
+    job_id = uuid4()
+    env.job_ids.append(job_id)
+    install_api(monkeypatch, env, job_id)
+    predictor = FakeBatchPredictor("scheduled-tabby")
+    expected = [{"label": "scheduled-tabby", "score": 0.75}, {"label": "runner-up", "score": 0.25}]
+    run = SchedulerRun(env)
+    spy_acks(monkeypatch, env, job_id, run.events)
+
+    async def scenario(client: TestClient):
+        """Run the flow on the shared loop; HTTP calls go through the TestClient's own loop in a thread."""
+        async with env:
+            manager = await start_manager(env)
+            worker = await env.start_worker(predictor)
+            sender = attach_heartbeats(worker, manager.port)
+
+            async def worker_healthy() -> bool:
+                """True once the manager has stored a fresh heartbeat for the worker."""
+                snapshot = await env.registry.get(sender.worker_id)
+                return snapshot is not None and snapshot.health is WorkerHealth.HEALTHY
+
+            await wait_until(worker_healthy, "the worker to be HEALTHY through real heartbeats")
+            image_path = await submit_job(env, client, job_id)
+
+            run.start()
+            await wait_until(lambda: job_status_is(env, job_id, "COMPLETED"), "the scheduler to complete the job in Redis")
+
+            async def nothing_in_flight() -> bool:
+                """True once the worker call is over, the ACK was sent and the image is gone."""
+                return worker.servicer.in_flight == 0 and "ack while COMPLETED" in run.events and not image_path.exists()
+
+            await wait_until(nothing_in_flight, "the call to finish, the ACK and the image deletion")
+            components = run.components
+            assert_factory_wiring(env, components)
+            address = env.address_of(worker)
+            assert components.pool.addresses == [address]  # the factory's pool made the call
+            assert components.pool.get(address).timeout_seconds == DEFAULT_TIMEOUT_SECONDS
+            assert components.selector.total_in_flight == 0 and components.selector.in_flight(sender.worker_id) == 0
+            record = await env.read_job(job_id)
+            assert record["attempts"] == "1"
+            assert predictor.batches == [1]
+
+            api = await asyncio.to_thread(client.get, f"/v1/jobs/{job_id}")
+            assert api.status_code == 200, api.text
+            body = api.json()
+            assert body["status"] == "COMPLETED" and body["predictions"] == expected and body["error"] is None
+
+            await run.shutdown()
+            assert run.events == [
+                "consumer started", "ack while COMPLETED", "consumer ended", "close pool", "close registry", "close store",
+            ]
+            assert components.pool.closed
+            assert await env.queue_counts() == QueueCounts(main=0, dead=0, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+            assert await main_queue_consumers(env) == 0
+            names = [env.topology.queue, env.topology.dead_letter_queue, *map(env.topology.delay_queue_name, env.topology.delays_ms)]
+        return names
+
+    with TestClient(main_module.app) as client:
+        queue_names = run_in_loop(scenario(client))
+
+    registry_keys, job_keys, queues = run_in_loop(leftover_state(env.config, env.registry_prefix, env.job_ids, queue_names))
+    assert registry_keys == [] and job_keys == [] and queues == []
+
+
+class GatedPredictor(FakeBatchPredictor):
+    """`FakeBatchPredictor` that holds its batch until the test releases it (at most 15 s).
+
+    `started` is set when a batch arrives; `release` lets it finish. Used by
+    the shutdown-during-a-call test; the gate is always released in `finally`.
+    """
+
+    def __init__(self, label: str) -> None:
+        """Create the two thread-safe events (the batcher calls from a worker thread)."""
+        super().__init__(label)
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def predict_batch(self, images: list[bytes]) -> list[BatchItemResult]:
+        """Signal the start, wait for the release, then answer like the plain fake; fail if never released.
+
+        Called by `DynamicBatcher` in a worker thread.
+        """
+        self.started.set()
+        if not self.release.wait(WAIT_TIMEOUT_SECONDS):
+            raise RuntimeError("gate was never released")
+        return super().predict_batch(images)
+
+
+def test_scheduler_stop_during_a_remote_call_lets_the_job_finish_and_ack_before_closing(
+    require_services, tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """M4.5e: stop arrives while the factory-built scheduler waits on a remote call; the job still completes.
+
+    The worker is registered by a direct heartbeat. The scheduler is told to
+    stop while the worker holds the call; then the call is released.
+    Asserts: the drain path was taken; the job completes on attempt 1 and is
+    ACKed only after Redis says COMPLETED; the consumer ends before the pool,
+    registry and store close; no reservation, call or image is left; the
+    queues are empty with no consumer; and cleanup leaves nothing behind.
+    """
+    caplog.set_level(logging.INFO, logger="app.workers.scheduler")
+    env = PipelineEnv(tmp_path)
+    job_id = uuid4()
+    env.job_ids.append(job_id)
+    install_api(monkeypatch, env, job_id)
+    predictor = GatedPredictor("drained-tabby")
+    run = SchedulerRun(env)
+    spy_acks(monkeypatch, env, job_id, run.events)
+
+    async def scenario(client: TestClient):
+        """Run the flow on the shared loop; the gate is released in `finally` so nothing can hang."""
+        try:
+            async with env:
+                worker = await env.start_worker(predictor)
+                await env.register("worker-drain", worker)
+                image_path = await submit_job(env, client, job_id)
+
+                run.start()
+
+                async def call_held() -> bool:
+                    """True once the worker is holding the job's call."""
+                    return predictor.started.is_set() and worker.servicer.in_flight == 1
+
+                await wait_until(call_held, "the worker to receive the job's call")
+                assert await job_status_is(env, job_id, "PROCESSING")
+                run.stop.set()
+                await wait_until(
+                    lambda: _logged(caplog, "Shutdown requested: finishing the current delivery (up to 10 s)."),
+                    "the scheduler to start draining",
+                )
+                assert not run.task.done() and await job_status_is(env, job_id, "PROCESSING")
+                assert "ack while COMPLETED" not in run.events
+
+                predictor.release.set()
+                await run.shutdown()
+                components = run.components
+                assert_factory_wiring(env, components)
+                assert run.events == [
+                    "consumer started", "ack while COMPLETED", "consumer ended", "close pool", "close registry", "close store",
+                ]
+                record = await env.read_job(job_id)
+                assert record["status"] == "COMPLETED" and record["attempts"] == "1"
+                assert components.selector.total_in_flight == 0 and worker.servicer.in_flight == 0
+                assert not image_path.exists()
+                assert components.pool.closed
+                assert "grace period" not in caplog.text  # finished within the grace: never cancelled
+                assert await env.queue_counts() == QueueCounts(main=0, dead=0, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+                assert await main_queue_consumers(env) == 0
+                names = [env.topology.queue, env.topology.dead_letter_queue, *map(env.topology.delay_queue_name, env.topology.delays_ms)]
+            return names
+        finally:
+            predictor.release.set()
+
+    with TestClient(main_module.app) as client:
+        queue_names = run_in_loop(scenario(client))
+
+    registry_keys, job_keys, queues = run_in_loop(leftover_state(env.config, env.registry_prefix, env.job_ids, queue_names))
+    assert registry_keys == [] and job_keys == [] and queues == []
+
+
+async def _logged(caplog, text: str) -> bool:
+    """Return True once `text` appears in the captured log (async so `wait_until` can poll it)."""
+    return text in caplog.text

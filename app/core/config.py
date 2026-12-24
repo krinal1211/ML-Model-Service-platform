@@ -151,6 +151,12 @@ class Settings:
     worker_heartbeat_enabled: bool = env_bool("WORKER_HEARTBEAT_ENABLED", True)
     worker_advertise_host: str = os.getenv("WORKER_ADVERTISE_HOST", "")
 
+    # M4.5e: the scheduler process (`python -m app.workers.scheduler`). On
+    # SIGINT/SIGTERM it stops taking messages and lets the current job finish
+    # for up to SCHEDULER_SHUTDOWN_GRACE_SECONDS (default 35 = the 30 s remote
+    # call deadline plus a margin) before cancelling it unACKed.
+    scheduler_shutdown_grace_seconds: int = env_int("SCHEDULER_SHUTDOWN_GRACE_SECONDS", 35)
+
     # M2: job submission limits and lifetimes.
     max_upload_bytes: int = env_int("MAX_UPLOAD_BYTES", 10 * 1024 * 1024)
     job_ttl_seconds: int = env_int("JOB_TTL_SECONDS", 3600)
