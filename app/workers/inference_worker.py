@@ -19,7 +19,7 @@ from typing import Protocol
 import aio_pika
 
 from app.core.config import Settings, settings
-from app.models.image_classification_model import MobileNetV2Classifier
+from app.models.image_classification_model import MobileNetV2Classifier, configure_torch_threads
 from app.services.image_storage import LocalImageStorage
 from app.services.inference_service import InferenceService
 from app.services.job_queue import (
@@ -190,13 +190,15 @@ def create_job_processor(config: Settings) -> tuple[JobProcessor, JobStore]:
     (reusing `InferenceService` and `MobileNetV2Classifier` unchanged) and
     returns the processor plus the store so it can be closed on exit. The
     lease heartbeat timing is validated before the model is loaded, so bad
-    lease settings fail at once with a `ValueError` naming the problem.
+    lease settings fail at once with a `ValueError` naming the problem, and
+    `TORCH_NUM_THREADS` is applied once before the model loads.
     """
     HeartbeatTiming(
         lease_seconds=config.job_lease_seconds,
         interval_seconds=config.job_lease_renew_interval_seconds,
         max_processing_seconds=config.job_max_processing_seconds,
     )
+    configure_torch_threads(config.torch_num_threads)
     store = JobStore(create_redis_client(config), config.job_ttl_seconds)
     processor = JobProcessor(
         store=store,

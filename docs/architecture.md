@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the platform as implemented through M3.4: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, delayed retries through RabbitMQ delay queues from M3.2, lease renewal (heartbeats) for running jobs from M3.3, and recovery of stuck jobs by a separate maintenance process from M3.4. It also covers the gRPC contract added in M4.0 (section 9), which nothing uses yet.
+This document describes the platform as implemented through M3.4: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, delayed retries through RabbitMQ delay queues from M3.2, lease renewal (heartbeats) for running jobs from M3.3, and recovery of stuck jobs by a separate maintenance process from M3.4. It also covers the gRPC contract added in M4.0 (section 9) and batch inference added in M4.1 (section 10), the dynamic batcher added in M4.2 (section 11), and the gRPC inference worker server added in M4.3 (section 12), which uses the batcher. The job pipeline (API, RabbitMQ worker, maintenance) does not use any M4 component yet.
 
 ## 1. Components
 
@@ -307,8 +307,12 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - `app/workers/inference_worker.py`: consumer loop, prefetch, carrying out ACK/DELAY/REQUEUE/REJECT (including the DELAY fallback), reconnects, entry point.
 - `app/services/job_recovery.py`: `JobRecoverySweep` (SCAN, atomic mark, confirmed republish, sweep limits) and `RecoverySettings` (4.10).
 - `app/workers/maintenance.py`: maintenance entry point: builds store, publisher and sweep from settings, sweeps periodically, graceful shutdown (4.10).
-- `proto/inference.proto`, `app/generated/`: the M4 gRPC contract and the code generated from it (section 9); not used by any process yet.
-- `app/models/`, `app/services/image_preprocessing.py`, `app/services/inference_service.py`: M1 inference code, reused unchanged by the worker.
+- `proto/inference.proto`, `app/generated/`: the M4 gRPC contract and the code generated from it (section 9); the `Inference` service is served by the M4.3 worker, `WorkerManager` is not implemented yet.
+- `app/models/`, `app/services/image_preprocessing.py`, `app/services/inference_service.py`: M1 inference code, reused unchanged by the worker; M4.1 adds `predict_batch`, `BatchItemResult` and `configure_torch_threads` (section 10).
+- `app/workers/batcher.py`: `DynamicBatcher` and `BatcherSettings`, the time-windowed request collector for batch inference (section 11); used by the gRPC worker server.
+- `app/workers/inference_server.py`: the gRPC inference worker (section 12): `InferenceGrpcServicer` (`Predict`, `Health`), `GrpcServerSettings`, server construction, startup and graceful shutdown, entry point.
+- `app/core/grpc_options.py`: `grpc_message_options`, the matching send/receive message limits for the worker and its clients, without importing torch (section 12).
+- `scripts/grpc_predict_smoke.py`: manual smoke-test client for a running worker (section 12).
 
 ## 6. Infrastructure (`docker-compose.yml`)
 
@@ -327,7 +331,8 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - Job-level heartbeats are implemented as Redis lease renewal (M3.3).
 - Stuck-job recovery is implemented as a periodic recovery sweep in a separate maintenance process (M3.4, 4.10); recovery exhaustion is not.
 - The gRPC contract for scheduler-to-worker communication is defined (M4.0, section 9).
-- Not yet implemented: rate limiter, job scheduler, gRPC server and client, dynamic batching, worker registry, recovery exhaustion, orphaned-image cleanup, Prometheus metrics, autoscaling.
+- Batch inference on a stacked tensor, the model half of the PDF's dynamic batching, is implemented (M4.1, section 10), and so is the time-windowed collector (M4.2, section 11). Both run inside the gRPC inference worker (M4.3, section 12), which is not yet connected to the job pipeline.
+- Not yet implemented: rate limiter, job scheduler (and its gRPC client to the workers), worker registry, recovery exhaustion, orphaned-image cleanup, Prometheus metrics, autoscaling.
 
 ## 8. Known limitations
 
@@ -346,6 +351,7 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 8. A queue backlog longer than the TTL drops jobs (expired record → message discarded → 404).
 9. Shared storage is a local folder, so API and workers must run on the same machine (a shared Docker volume is planned when they are containerized).
 10. `/health` reports process liveness only, not Redis/RabbitMQ readiness.
+11. The gRPC inference worker (section 12) uses plaintext gRPC without authentication; it listens on `127.0.0.1` by default.
 
 ## 9. gRPC contract (M4.0)
 
@@ -353,7 +359,7 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 
 | Service | Method | Request → response | Purpose |
 |---|---|---|---|
-| `Inference` (worker) | `Predict` | `PredictRequest{job_id, image}` → `PredictResponse{job_id, predictions[label, score]}` | Classify one image; the worker's batching (later M4 step) groups concurrent calls |
+| `Inference` (worker) | `Predict` | `PredictRequest{job_id, image}` → `PredictResponse{job_id, predictions[label, score]}` | Classify one image; the worker's dynamic batcher (M4.2, section 11) groups concurrent calls |
 | `Inference` (worker) | `Health` | `HealthRequest{}` → `HealthResponse{status}` | `SERVING` / `NOT_SERVING`; the default value 0 (`SERVING_STATUS_UNSPECIFIED`) means not serving |
 | `WorkerManager` (scheduler side) | `Heartbeat` | `HeartbeatRequest{worker_id, active_jobs, capacity}` → `HeartbeatResponse{accepted}` | Worker liveness and load reports for least-loaded selection |
 
@@ -364,3 +370,107 @@ This worker heartbeat (worker liveness, `WorkerManager.Heartbeat`) is separate f
 `app/generated/inference_pb2.py` (messages) and `inference_pb2_grpc.py` (stubs, servicer bases, `add_*Servicer_to_server`) are produced by `grpc_tools.protoc` with the virtual path `app/generated=proto`, so they use package imports. They are never edited by hand; `tests/test_grpc_contract.py` checks the contract and fails if they differ from a fresh generation. Dependencies: `grpcio` and `protobuf` at run time, `grpcio-tools` for generation.
 
 Open points for later M4 steps: the 10 MB upload limit is above gRPC's default 4 MB message limit, so the server and client must raise their message size limits; a worker's gRPC address will be needed for registration (adding a field with a new number keeps the contract compatible).
+
+## 10. Batch inference (M4.1)
+
+Batch inference and dynamic batching are different layers. **Batch inference** (implemented) means `MobileNetV2Classifier.predict_batch` takes a list of images and runs them through the model in one forward pass. **Dynamic batching** (M4.2, section 11) is the worker component that waits a short time window for separate requests and hands them to `predict_batch` together. Both are used by the gRPC inference worker (M4.3, section 12); `/v1/predict` and the RabbitMQ worker still classify one image at a time.
+
+```text
+images[0..n-1] ──preprocess each (ImagePreprocessor)──▶ [3,224,224] each, or InvalidImageError for that position
+valid tensors ──torch.stack──▶ [N,3,224,224] ──one forward pass (inference_mode)──▶ logits [N,1000]
+softmax(dim=1), topk(5, dim=1) ──▶ row i ──_rank──▶ list[ClassPrediction] at the input position of row i
+result: list[BatchItemResult] in input order (predictions | error)
+```
+
+- **Error isolation.** Decode and preprocessing errors are per image (`BatchItemResult.error`, permanent for that item). Errors with no single culprit (forward pass, wrong output shape, unexpected exceptions) fail the whole batch; `InferenceService.predict_batch` raises them as `InferenceServiceError`, the temporary-error type the worker already retries.
+- **Shared ranking.** `predict` and `predict_batch` both use the private `_rank` helper (top-k scores and class ids → labelled `ClassPrediction`s), so ranking and label checks exist once. `predict` keeps its signature, its `(1, classes)` output check, and its errors; `/v1/predict` and the current worker are unchanged.
+- **Equivalence.** A batch of one, and each item of a larger batch, gives the same classes as `predict`; scores may differ in the last decimal places because batched kernels sum in a different order (tests allow 1e-5).
+- **Threads.** `configure_torch_threads(settings.torch_num_threads)` runs once at process startup (`app.main.create_inference_service`, `app.workers.inference_worker.create_job_processor`), before the model loads, and only changes the process-wide setting when it differs. Default `TORCH_NUM_THREADS=4` keeps the previous behaviour on the development laptop (torch's default there is 4).
+- **Limits.** `predict_batch` has no maximum batch size of its own; the dynamic batcher bounds it (`DYNAMIC_BATCH_MAX_SIZE`, section 11). All of a batch's decoded images and the stacked tensor (about 0.6 MB per image) are in memory at once.
+
+## 11. Dynamic batching (M4.2)
+
+`app/workers/batcher.py` implements the PDF's time-windowed batch collector as `DynamicBatcher`. The gRPC inference worker (M4.3, section 12) calls it from `Predict`; the RabbitMQ worker and `/v1/predict` do not use it. It logs one INFO line per batch with its size (`Running batch of N image(s).`), never image data.
+
+| Piece | Role |
+|---|---|
+| `BatcherSettings` | `max_batch_size` (1–64, default 4) and `max_wait_ms` (1–1000, default 10); `from_settings` reads `DYNAMIC_BATCH_MAX_SIZE` / `DYNAMIC_BATCH_MAX_WAIT_MS` |
+| `DynamicBatcher.submit(image)` | Appends `(image, future, arrival time)` to the pending list, wakes the loop, awaits its future |
+| `_flush_loop` | The only consumer: waits for work, collects until full or until the oldest request is `max_wait_ms` old, takes up to `max_batch_size` in arrival order, runs the batch, repeats |
+| `_run_batch` | Skips callers that were cancelled, runs `predict_batch` with `asyncio.to_thread`, resolves each future |
+| `close(timeout)` | Stops intake, flushes waiting requests at once, waits for the loop (forced stop after `timeout`) |
+
+Design points:
+
+- **No lost requests.** Requests live in a plain list that only the event loop thread touches; an `asyncio.Event` merely signals that something changed. A wait that times out therefore cannot drop a request (unlike timing out a `Queue.get`). One timer is used per collection window, not per request.
+- **Bounded wait.** The window is measured from the oldest waiting request's arrival, so requests that queued up behind a running batch are sent as soon as it finishes.
+- **No overlapping inference.** One background task runs batches sequentially (one batch inference at a time, as planned for now).
+- **Every future is resolved.** Outcomes: predictions; the image's own `InvalidImageError`; a separate `InferenceServiceError` per caller when the whole batch fails (exception or wrong result count); or `BatcherClosedError` when the batcher is closed, is stopped by a close timeout, or its loop ends for any reason (`finally` fails everything still waiting).
+- **Shutdown.** `close()` rejects new requests, flushes queued ones immediately in batches of at most `max_batch_size`, then ends the loop. After a close timeout the loop is cancelled: callers of the running batch and of queued batches get `BatcherClosedError`, while the already-running inference thread finishes in the background (Python cannot stop it).
+- **Caller cancellation.** A caller cancelled before its batch starts is left out of the batch; one cancelled during inference simply ignores the result.
+
+## 12. gRPC inference worker server (M4.3)
+
+**Status: complete.** Unit tests and in-process gRPC tests (fake model) pass. A manual run with the real MobileNetV2 model on `127.0.0.1:50051` passed all 5 smoke checks (section 12.5), the worker log showed dynamic batches of 2 and 4 images as well as single-image batches, and graceful shutdown was verified separately. No performance figures were recorded.
+
+`app/workers/inference_server.py` turns the batcher into a separate worker process, `python -m app.workers.inference_server`, serving the `Inference` service of section 9. The worker owns the model and its `DynamicBatcher`. It never reads or writes Redis or RabbitMQ: it classifies the image it is sent and echoes the `job_id`. In the M4 design the scheduler keeps ownership of job state, leases and results; the scheduler, worker registry and heartbeats are later steps, so nothing but the smoke-test client calls this worker yet.
+
+```text
+client ──Predict(job_id, image)──▶ InferenceGrpcServicer.Predict
+                                      │ validate (UUID, non-empty, ≤ MAX_UPLOAD_BYTES) ──✗──▶ INVALID_ARGUMENT
+                                      ▼
+                                   DynamicBatcher.submit ──▶ predict_batch([…]) in a thread
+                                      │
+client ◀──PredictResponse(job_id, [Prediction(label, score)] best first) or gRPC status
+```
+
+### 12.1 RPCs and message mapping
+
+- `Predict(PredictRequest{job_id, image}) → PredictResponse{job_id, predictions}`: validation happens before the batcher, so invalid requests never use the model. Each `ClassPrediction(class_id, label, score)` becomes `Prediction(label, score)`, in the model's order (five for MobileNetV2); `class_id` is internal and not sent.
+- `Health(HealthRequest) → HealthResponse{status}`: `SERVING` while the servicer accepts calls; `NOT_SERVING` once shutdown has begun or the batcher is closed. This is process state only; a hung inference thread does not change it.
+
+### 12.2 Status codes
+
+| Outcome | Status | Detail sent to the client |
+|---|---|---|
+| bad `job_id`, empty image, image > `MAX_UPLOAD_BYTES` | `INVALID_ARGUMENT` | fixed message per case |
+| `InvalidImageError` (this image only) | `INVALID_ARGUMENT` | "Image could not be decoded." |
+| `InferenceServiceError` (whole batch) | `INTERNAL` | "Inference failed on this worker." |
+| shutting down / `BatcherClosedError` | `UNAVAILABLE` | "Worker is shutting down." |
+| unexpected exception | `INTERNAL` | "Internal worker error." (full traceback only in the log) |
+| over `WORKER_MAX_CONCURRENT_RPCS`, or message over the size limit | `RESOURCE_EXHAUSTED` | set by gRPC |
+
+`grpc.aio`'s `context.abort()` works by raising an exception that is itself an `Exception`. The handler therefore decides the status inside its `except` blocks and calls `abort` only after the `try`, so a broad `except Exception` can never swallow or re-map an abort.
+
+Planned use by the scheduler (later M4 step, not implemented): `INVALID_ARGUMENT` is a permanent failure of that job, `INTERNAL` a temporary failure that uses an attempt (so a poison batch still reaches the DLQ), and `UNAVAILABLE`/`RESOURCE_EXHAUSTED` mean "try another worker".
+
+### 12.3 Configuration and message size
+
+`GrpcServerSettings.from_settings` validates `WORKER_GRPC_HOST` (`127.0.0.1`), `WORKER_GRPC_PORT` (`50051`; 0 = any free port, used by tests), `WORKER_MAX_CONCURRENT_RPCS` (`16`) and `WORKER_SHUTDOWN_GRACE_SECONDS` (`10`); the batcher uses `DYNAMIC_BATCH_MAX_SIZE`/`DYNAMIC_BATCH_MAX_WAIT_MS` (section 11) and the model `TORCH_NUM_THREADS` (section 10).
+
+gRPC's default 4 MB receive limit is below the 10 MB upload limit, so both send and receive limits are set to `Settings.grpc_max_message_bytes = MAX_UPLOAD_BYTES + 1 MiB` (11,534,336 bytes by default). The margin covers the `job_id` and protobuf framing; the image itself is still checked against `MAX_UPLOAD_BYTES`. `app/core/grpc_options.py` provides the options to the server and to clients without importing torch.
+
+### 12.4 Lifecycle
+
+Startup (`run_inference_server`, `start_worker_server`): validate settings (an invalid value exits with one error line before the model loads) → set torch threads and load MobileNetV2 in a thread → start the batcher → build the server (message limits, `maximum_concurrent_rpcs`), register the servicer, bind (`ServerBindError` on failure) → start → log the actual address. A failure at any step stops what was already started, and `main` exits with code 1. If a stop signal arrives while the model loads, the server is never started.
+
+Graceful shutdown (`stop_worker_server`, on SIGINT/SIGTERM through the maintenance process's `install_stop_handlers`):
+
+1. `begin_shutdown`: `Health` → `NOT_SERVING`, new `Predict` → `UNAVAILABLE`. The gRPC server keeps running so those answers are sent at once.
+2. **Drain**: wait up to `WORKER_SHUTDOWN_GRACE_SECONDS` for in-flight calls to finish, with the batcher still running them. (A probe showed that during gRPC's own `stop(grace)` new calls are neither accepted nor rejected and hang until their deadline, which is why the worker drains before stopping gRPC.)
+3. `server.stop(1 s)`: calls still running are cancelled.
+4. `batcher.close(timeout=grace)`: waiting requests are flushed; any left after the timeout get `BatcherClosedError`.
+
+Shutdown therefore takes at most about 2 × grace + 1 s (about 21 s by default) when calls hang.
+
+### 12.5 Smoke-test client
+
+`scripts/grpc_predict_smoke.py` checks a running worker over gRPC: `Health` is `SERVING`; one generated JPEG gets five valid predictions for its own `job_id`; eight concurrent calls each get their own `job_id` and the same top-1 label as a one-at-a-time call for the same image (scores within 0.001); corrupt bytes get `INVALID_ARGUMENT`; `Health` is still `SERVING`. It imports only `grpc`, Pillow, the generated code, the settings and `grpc_options` (a test checks that torch is not imported), always closes its channel, and exits 0 (all passed), 1 (a check failed) or 2 (worker unreachable). Its tests run it against in-process servers, including deliberately broken ones.
+
+### 12.6 Limitations
+
+- Plaintext gRPC without authentication or TLS; the default `127.0.0.1` binding keeps it local. It must not be exposed on a network.
+- Python cannot forcibly terminate an inference thread that is already running. After a forced shutdown its result is discarded, but the process exits only when the thread ends; a hung inference requires killing the process.
+- One batch runs at a time per worker, and only one worker process exists until the multi-worker steps.
+- The worker imports `app.workers.maintenance` to reuse its signal handling, which also imports the Redis and RabbitMQ client libraries; it never connects to them.
+- Not connected to the job pipeline yet: the scheduler, worker registry and `WorkerManager.Heartbeat` are later M4 steps.

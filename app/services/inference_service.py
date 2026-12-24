@@ -1,10 +1,13 @@
 """Application service that adapts uploads to the existing classifier."""
 
+from collections.abc import Sequence
+
 from fastapi import UploadFile
 from PIL import Image
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.models.image_classification_model import (
+    BatchItemResult,
     ClassPrediction,
     MobileNetV2Classifier,
 )
@@ -45,3 +48,21 @@ class InferenceService:
             raise
         except Exception as exc:
             raise InferenceServiceError("Image classification failed.") from exc
+
+    def predict_batch(
+        self,
+        images: Sequence[Image.Image | bytes | bytearray],
+    ) -> list[BatchItemResult]:
+        """Classify several images in one model call, keeping per-image errors.
+
+        Called by batch callers (the worker's dynamic batcher in a later M4
+        step) with PIL images or image bytes; returns the classifier's
+        `BatchItemResult` list in input order, where an undecodable image is
+        that item's `InvalidImageError`. A failure of the batch as a whole
+        (forward pass, unexpected error) is raised as `InferenceServiceError`,
+        the same temporary-error type `predict` uses.
+        """
+        try:
+            return self.classifier.predict_batch(images)
+        except Exception as exc:
+            raise InferenceServiceError("Batch image classification failed.") from exc

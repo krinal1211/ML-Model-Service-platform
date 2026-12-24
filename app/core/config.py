@@ -15,6 +15,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # variables take precedence over values in the file.
 load_dotenv(PROJECT_ROOT / ".env", override=False)
 
+# M4.3: room for the Protobuf envelope around an image of `max_upload_bytes`
+# (a PredictRequest adds only about 50 bytes; 1 MiB is a generous margin).
+GRPC_MESSAGE_MARGIN_BYTES = 1024 * 1024
+
 
 def resolve_project_path(value: str) -> Path:
     """Turn a configured path into an absolute path anchored at the project root.
@@ -85,6 +89,26 @@ class Settings:
         os.getenv("IMAGE_STORAGE_DIR", "data/images")
     )
 
+    # M4.1: PyTorch CPU threads per process (API and each worker), applied once
+    # at startup. 4 matches the torch default on the development laptop; lower
+    # it when several workers share the CPU.
+    torch_num_threads: int = env_int("TORCH_NUM_THREADS", 4)
+
+    # M4.2: dynamic batching in the worker. A batch is flushed when this many
+    # requests are waiting or the oldest has waited this many milliseconds.
+    # Starting values, not tuned: the M4.1 benchmark did not show a clear
+    # best batch size on this laptop. Range checks are in BatcherSettings.
+    dynamic_batch_max_size: int = env_int("DYNAMIC_BATCH_MAX_SIZE", 4)
+    dynamic_batch_max_wait_ms: int = env_int("DYNAMIC_BATCH_MAX_WAIT_MS", 10)
+
+    # M4.3: gRPC inference worker server. Localhost by default because the
+    # port is plaintext (no TLS). The shutdown grace bounds both stopping the
+    # server and draining the dynamic batcher.
+    worker_grpc_host: str = os.getenv("WORKER_GRPC_HOST", "127.0.0.1")
+    worker_grpc_port: int = env_int("WORKER_GRPC_PORT", 50051)
+    worker_max_concurrent_rpcs: int = env_int("WORKER_MAX_CONCURRENT_RPCS", 16)
+    worker_shutdown_grace_seconds: int = env_int("WORKER_SHUTDOWN_GRACE_SECONDS", 10)
+
     # M2: job submission limits and lifetimes.
     max_upload_bytes: int = env_int("MAX_UPLOAD_BYTES", 10 * 1024 * 1024)
     job_ttl_seconds: int = env_int("JOB_TTL_SECONDS", 3600)
@@ -147,6 +171,18 @@ class Settings:
     job_recovery_remark_interval_seconds: int = env_int("JOB_RECOVERY_REMARK_INTERVAL_SECONDS", 300)
     job_recovery_max_marks_per_sweep: int = env_int("JOB_RECOVERY_MAX_MARKS_PER_SWEEP", 100)
     job_recovery_scan_count: int = env_int("JOB_RECOVERY_SCAN_COUNT", 100)
+
+    @property
+    def grpc_max_message_bytes(self) -> int:
+        """Largest gRPC message the worker server and its clients accept.
+
+        Derived from `max_upload_bytes` plus a 1 MiB margin for the Protobuf
+        envelope, so any image the API accepts also fits in a `PredictRequest`
+        and the two limits can never drift apart. Read by
+        `app.workers.inference_server` and `scripts/grpc_predict_smoke.py` when
+        building gRPC options.
+        """
+        return self.max_upload_bytes + GRPC_MESSAGE_MARGIN_BYTES
 
 
 settings = Settings()

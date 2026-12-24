@@ -10,7 +10,7 @@ from app.api.routes.health import router as health_router
 from app.api.routes.jobs import router as jobs_router
 from app.api.routes.prediction import router as prediction_router
 from app.core.config import settings
-from app.models.image_classification_model import MobileNetV2Classifier
+from app.models.image_classification_model import MobileNetV2Classifier, configure_torch_threads
 from app.services.image_storage import LocalImageStorage
 from app.services.inference_service import InferenceService
 from app.services.job_queue import create_job_publisher
@@ -23,8 +23,10 @@ logger = logging.getLogger(__name__)
 def create_inference_service() -> InferenceService:
     """Build the classifier service shared by this application process.
 
-    Called by lifespan with no input; returns the service for app state and prediction routes.
+    Called by lifespan with no input; returns the service for app state and
+    prediction routes. Applies `TORCH_NUM_THREADS` once before the model loads.
     """
+    configure_torch_threads(settings.torch_num_threads)
     return InferenceService(MobileNetV2Classifier())
 
 
