@@ -1,0 +1,1223 @@
+"""Live end-to-end tests of the remote inference pipeline (M4.5d3).
+
+A job travels the real path: RabbitMQ delivery -> the real `consume()` loop
+-> `JobProcessor` with `RemoteClassifier` -> `WorkerSelector` reading the
+real Redis `WorkerRegistry` -> `InferenceClient` -> a real in-process gRPC
+inference worker (`InferenceGrpcServicer` + `DynamicBatcher`) -> result in
+Redis -> ACK. Only the model is fake: the batcher's predictor returns fixed
+predictions, so no weights are loaded.
+
+Isolation (nothing real is touched):
+
+- Redis DB 15 (not the development DB). Job keys are random UUIDs and
+  registry keys share a unique prefix; every test deletes exactly its own
+  keys. Nothing is ever flushed.
+- A unique RabbitMQ topology per test (main, dead-letter and delay queues
+  named `ml.jobs.test.pipeline.<hex>...`), deleted afterwards.
+- Images in pytest's temporary folder.
+
+Every gRPC object lives on ONE shared event loop for the whole module
+(`shared_event_loop`), because with grpcio 1.86.1 on Windows many
+short-lived loops that create and release `grpc.aio` objects eventually
+kill gRPC's poller thread. Tests skip when Redis or RabbitMQ is unreachable.
+"""
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
+import faulthandler
+import logging
+from pathlib import Path
+import sys
+import time
+from uuid import UUID, uuid4
+
+import aio_pika
+import pytest
+from _pytest.faulthandler import fault_handler_stderr_fd_key
+
+from fastapi.testclient import TestClient
+
+import app.main as main_module
+from app.core.config import Settings, settings
+from app.models.image_classification_model import BatchItemResult, ClassPrediction
+from app.services.image_storage import LocalImageStorage
+from app.services.job_queue import JobPublisher, JobTopology
+from app.services.job_service import JobService
+from app.services.job_store import JobStore, create_redis_client, job_key
+from app.services.remote_classifier import InferenceClientPool, RemoteClassifier
+from app.services.worker_registry import RegistrySettings, WorkerHealth, WorkerRegistry
+from app.services.worker_selector import SelectorSettings, WorkerSelector
+from app.workers.batcher import BatcherSettings
+from app.workers.inference_server import (
+    GrpcServerSettings,
+    RunningWorkerServer,
+    start_worker_server,
+    stop_worker_server,
+)
+from app.workers.inference_worker import consume
+from app.workers.worker_heartbeat import HeartbeatSenderSettings, create_heartbeat_sender
+from app.workers.job_processor import JobProcessor
+from app.workers.worker_manager import ManagerServerSettings, start_worker_manager, stop_worker_manager
+from job_fakes import make_png_bytes
+
+logger = logging.getLogger(__name__)
+
+TEST_REDIS_DB = 15
+SHORT_DELAYS_MS = (300, 900)  # retry delays: attempt 1, attempt 2+
+NO_WORKER_DELAY_MS = 300  # "no worker" / BUSY delay; must be one of the declared delay queues
+WAIT_TIMEOUT_SECONDS = 15.0
+POLL_SECONDS = 0.05
+WORKER_CAPACITY = 16
+# The test's own Redis reads and cleanup wait longer than the pipeline's 2 s, so a
+# short Redis stall cannot leak keys or fail an inspection. Pipeline clients keep 2 s.
+INSPECTION_REDIS_TIMEOUT_SECONDS = 10
+HANG_DUMP_SECONDS = 60  # dump every thread's stack if one test (or loop close) runs longer
+
+
+# --- Hang diagnostics ------------------------------------------------------------
+
+
+def _hang_dump_file(config: pytest.Config):
+    """Return where a hang dump should be written: pytest's saved copy of the real stderr.
+
+    Called by the two dump timers below. pytest's faulthandler plugin keeps a
+    duplicate of the terminal's stderr descriptor (fd 2 itself is captured,
+    and captured output is never shown for a run that hangs); fall back to
+    `sys.__stderr__` if the plugin is disabled.
+    """
+    return config.stash.get(fault_handler_stderr_fd_key, None) or sys.__stderr__
+
+
+@pytest.fixture(autouse=True)
+def dump_stacks_if_hung(request):
+    """Print all thread stacks if a test in this module runs over 60 s; cancel the timer afterwards.
+
+    Used automatically for every test here. It only prints (`exit=False`):
+    the test keeps running, so a hang still fails or times out as before and
+    an exception is never hidden. pytest's own `faulthandler_timeout` is not
+    configured in this project, so this is the only timer.
+    """
+    faulthandler.dump_traceback_later(HANG_DUMP_SECONDS, exit=False, file=_hang_dump_file(request.config))
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+# --- One event loop for the module -------------------------------------------
+
+_RUNNER: asyncio.Runner | None = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def shared_event_loop(request):
+    """Give every test in this module the same event loop (see the module docstring).
+
+    Used automatically by pytest for this module; closes the loop at the end,
+    under its own 60 s stack-dump timer because closing it shuts down gRPC.
+    """
+    global _RUNNER
+    _RUNNER = asyncio.Runner()
+    try:
+        yield
+    finally:
+        faulthandler.dump_traceback_later(HANG_DUMP_SECONDS, exit=False, file=_hang_dump_file(request.config))
+        try:
+            _RUNNER.close()
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+            _RUNNER = None
+
+
+def run_in_loop(coro):
+    """Run `coro` to completion on the module's shared event loop and return its result.
+
+    Called by tests in place of `asyncio.run`; exceptions propagate unchanged.
+    """
+    assert _RUNNER is not None, "shared_event_loop fixture is not active"
+    return _RUNNER.run(coro)
+
+
+# --- Service availability ----------------------------------------------------
+
+
+def isolated_settings() -> Settings:
+    """Return the application settings pointed at Redis DB 15 (everything else unchanged).
+
+    Called by the availability check and `pipeline_settings`.
+    """
+    return replace(settings, redis_db=TEST_REDIS_DB)
+
+
+def inspection_redis_client(config: Settings):
+    """Create a Redis client for the test's own reads and cleanup only, with a 10 s socket timeout.
+
+    Called by the availability check, `PipelineEnv` (inspection and key
+    deletion) and the after-cleanup leftover checks. Same factory and DB as
+    the pipeline, only the timeout differs. Never passed to `JobStore`,
+    `WorkerRegistry`, `WorkerSelector`, `JobProcessor` or any app service,
+    which keep the production timeout. The caller must close it.
+    """
+    return create_redis_client(replace(config, redis_timeout_seconds=INSPECTION_REDIS_TIMEOUT_SECONDS))
+
+
+def assert_production_redis_timeout(client) -> None:
+    """Fail unless a pipeline Redis client uses the unchanged production timeout (2 s by default).
+
+    Called by the tests on the clients inside `JobStore` and `WorkerRegistry`,
+    to prove the 10 s inspection timeout never leaked into the pipeline.
+    """
+    kwargs = client.connection_pool.connection_kwargs
+    assert kwargs["socket_timeout"] == settings.redis_timeout_seconds == 2
+    assert kwargs["socket_connect_timeout"] == settings.redis_timeout_seconds
+
+
+def rabbitmq_options(config: Settings) -> dict:
+    """Return `aio_pika.connect` keyword arguments for the configured RabbitMQ."""
+    return {
+        "host": config.rabbitmq_host,
+        "port": config.rabbitmq_port,
+        "virtualhost": config.rabbitmq_vhost,
+        "login": config.rabbitmq_user,
+        "password": config.rabbitmq_password,
+    }
+
+
+async def services_unavailable_reason() -> str | None:
+    """Return why the live tests cannot run (Redis DB 15 or RabbitMQ unreachable), or None.
+
+    Called by the `require_services` fixture. Only PINGs Redis and opens and
+    closes one RabbitMQ connection; writes nothing.
+    """
+    config = isolated_settings()
+    client = inspection_redis_client(config)  # a short stall must not turn into a silent skip
+    try:
+        await client.ping()
+    except Exception as exc:
+        return f"Redis DB {TEST_REDIS_DB} is not reachable ({type(exc).__name__}); start it with `docker compose up -d`."
+    finally:
+        await client.aclose()
+    try:
+        connection = await aio_pika.connect(**rabbitmq_options(config), timeout=3)
+    except Exception as exc:
+        return f"RabbitMQ is not reachable ({type(exc).__name__}); start it with `docker compose up -d`."
+    await connection.close()
+    return None
+
+
+@pytest.fixture
+def require_services() -> None:
+    """Skip the test when Redis DB 15 or RabbitMQ is not reachable.
+
+    Called by pytest before each live test; returns nothing or skips.
+    """
+    reason = run_in_loop(services_unavailable_reason())
+    if reason is not None:
+        pytest.skip(reason)
+
+
+# --- Fake model behind the real batcher --------------------------------------
+
+
+class FakeBatchPredictor:
+    """Stand-in for `InferenceService.predict_batch`: fixed predictions per image, optional failures.
+
+    `label` identifies the worker in its answers; `fail_batches` makes that
+    many whole batches raise (the servicer reports INTERNAL). Counts images.
+    """
+
+    def __init__(self, label: str, *, fail_batches: int = 0) -> None:
+        """Store the label and how many batches must fail.
+
+        Called by tests when starting a worker.
+        """
+        self.label = label
+        self.fail_batches = fail_batches
+        self.batches: list[int] = []
+
+    def predict_batch(self, images: list[bytes]) -> list[BatchItemResult]:
+        """Return two predictions per image, or raise for the next scripted failing batch.
+
+        Called by `DynamicBatcher` in a worker thread with the batch's images.
+        """
+        self.batches.append(len(images))
+        if self.fail_batches > 0:
+            self.fail_batches -= 1
+            raise RuntimeError("scripted batch failure")
+        return [
+            BatchItemResult(
+                predictions=[
+                    ClassPrediction(class_id=1, label=self.label, score=0.75),
+                    ClassPrediction(class_id=2, label="runner-up", score=0.25),
+                ]
+            )
+            for _ in images
+        ]
+
+
+# --- Pipeline environment ------------------------------------------------------
+
+
+def pipeline_settings(suffix: str, image_dir: Path) -> Settings:
+    """Return settings for one isolated pipeline: DB 15, a unique topology and short delays.
+
+    Called by `PipelineEnv`. `consume()` and `JobTopology.from_settings` read
+    the topology from these fields, so the real loop runs against test
+    queues only. Delay queues: 300 ms and 900 ms (the "no worker" delay is 300 ms).
+    """
+    base = f"ml.jobs.test.pipeline.{suffix}"
+    return replace(
+        isolated_settings(),
+        image_storage_dir=image_dir,
+        job_exchange=base,
+        job_queue=base,
+        job_routing_key="test",
+        job_dead_letter_exchange=f"{base}.dlx",
+        job_dead_letter_queue=f"{base}.dead",
+        job_dead_letter_routing_key="test.dead",
+        job_delay_queue_prefix=f"{base}.delay",
+        job_retry_delays_ms=SHORT_DELAYS_MS,
+        job_busy_delay_ms=NO_WORKER_DELAY_MS,
+    )
+
+
+async def wait_until(condition: Callable[[], Awaitable[bool]], what: str, timeout: float = WAIT_TIMEOUT_SECONDS) -> None:
+    """Poll `condition` every 50 ms until it returns True; fail after `timeout` seconds.
+
+    Called by tests to wait for asynchronous effects with an explicit
+    deadline (never a fixed sleep); `what` names the condition in the failure.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if await condition():
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Timed out after {timeout:.0f} s waiting for: {what}")
+        await asyncio.sleep(POLL_SECONDS)
+
+
+@dataclass
+class QueueCounts:
+    """Ready-message counts of a test topology's queues."""
+
+    main: int
+    dead: int
+    delays: dict[int, int]
+
+
+class PipelineEnv:
+    """Everything one live pipeline test needs, with failure-safe cleanup.
+
+    Use as `async with PipelineEnv(tmp_path) as env:`. Builds the isolated
+    settings, the Redis job store, a registry under a unique key prefix, the
+    selector, the client pool, the `RemoteClassifier` and the `JobProcessor`.
+    Workers and the consumer are started by tests through its methods. On
+    exit every cleanup step runs even if another fails; cleanup errors are
+    logged and only raised when the test itself passed, so they never hide
+    the test's own failure.
+    """
+
+    def __init__(self, tmp_path: Path) -> None:
+        """Choose the unique names; nothing connects until `__aenter__`.
+
+        Called by tests with pytest's temporary folder.
+        """
+        self.suffix = uuid4().hex
+        self.image_dir = tmp_path / "images"
+        self.image_dir.mkdir()
+        self.config = pipeline_settings(self.suffix, self.image_dir)
+        self.topology = JobTopology.from_settings(self.config)
+        self.registry_prefix = f"test:pipeline:{self.suffix}:"
+        self.storage = LocalImageStorage(self.image_dir)
+        self.job_ids: list[UUID] = []
+        self.workers: list[RunningWorkerServer] = []
+        self.consumer_task: asyncio.Task | None = None
+        self._cleanups: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+
+    def add_cleanup(self, name: str, step: Callable[[], Awaitable[None]]) -> None:
+        """Register an async cleanup step; steps run in reverse order on exit.
+
+        Called by this class and by tests for resources they create.
+        """
+        self._cleanups.append((name, step))
+
+    async def __aenter__(self) -> "PipelineEnv":
+        """Connect to Redis and RabbitMQ and build the remote processing stack.
+
+        Called by `async with`. Each resource registers its cleanup as soon
+        as it exists, so a failure half-way still cleans up what was built.
+        """
+        try:
+            self.admin = await aio_pika.connect(**rabbitmq_options(self.config), timeout=5)
+            self.add_cleanup("close admin connection", self.admin.close)
+            self.add_cleanup("delete test topology", self._delete_topology)
+            # Registered before the key deletions, so it closes after them.
+            self.inspect_redis = inspection_redis_client(self.config)
+            self.add_cleanup("close inspection Redis client", self.inspect_redis.aclose)
+            self.redis = create_redis_client(self.config)
+            self.add_cleanup("close job Redis client", self.redis.aclose)
+            self.store = JobStore(self.redis, self.config.job_ttl_seconds)
+            self.add_cleanup("delete test job keys", self._delete_job_keys)
+            self.registry = WorkerRegistry(create_redis_client(self.config), RegistrySettings(), key_prefix=self.registry_prefix)
+            self.add_cleanup("close registry Redis client", self.registry.close)
+            self.add_cleanup("delete registry keys", self._delete_registry_keys)
+            self.selector = WorkerSelector(self.registry, SelectorSettings(registry_cache_seconds=0))
+            self.pool = InferenceClientPool.from_settings(self.config, timeout_seconds=10.0)
+            self.add_cleanup("close client pool", self.pool.close)
+            self.classifier = RemoteClassifier(self.selector, self.pool)
+            self.processor = JobProcessor(
+                store=self.store,
+                storage=self.storage,
+                classifier=self.classifier,
+                max_attempts=self.config.job_max_attempts,
+                lease_seconds=self.config.job_lease_seconds,
+                renew_interval_seconds=self.config.job_lease_renew_interval_seconds,
+                max_processing_seconds=self.config.job_max_processing_seconds,
+                retry_delays_ms=self.config.job_retry_delays_ms,
+                busy_delay_ms=self.config.job_busy_delay_ms,
+            )
+        except BaseException as exc:
+            await self._run_cleanups(exc)
+            raise
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback) -> bool:
+        """Run every cleanup step; never replace the test's own exception.
+
+        Called by `async with`; returns False so a test failure propagates.
+        """
+        await self._run_cleanups(exc)
+        return False
+
+    async def _run_cleanups(self, original: BaseException | None) -> None:
+        """Run all registered cleanup steps in reverse order, collecting their errors.
+
+        Called on exit (or after a failed `__aenter__`). If the test failed,
+        cleanup errors are only logged; if it passed, the first cleanup error
+        is raised so a leak is never silent.
+        """
+        errors: list[tuple[str, BaseException]] = []
+        while self._cleanups:
+            name, step = self._cleanups.pop()
+            try:
+                await step()
+            except BaseException as error:  # keep cleaning up whatever happens
+                errors.append((name, error))
+                logger.error("Cleanup step %r failed: %r", name, error)
+        if errors and original is None:
+            name, error = errors[0]
+            raise AssertionError(f"Cleanup step {name!r} failed: {error!r}") from error
+
+    # --- Workers and consumer ---------------------------------------------
+
+    async def start_worker(self, predictor: FakeBatchPredictor) -> RunningWorkerServer:
+        """Start a real gRPC inference worker (servicer + DynamicBatcher) on a free port.
+
+        Called by tests; the worker uses the same message limits as
+        production and is stopped during cleanup (or earlier by `stop_worker`).
+        """
+        server_settings = GrpcServerSettings(
+            port=0,
+            max_concurrent_rpcs=WORKER_CAPACITY,
+            shutdown_grace_seconds=2.0,
+            max_image_bytes=self.config.max_upload_bytes,
+            max_message_bytes=self.config.grpc_max_message_bytes,
+        )
+        running = await start_worker_server(predictor, BatcherSettings(), server_settings)
+        self.workers.append(running)
+        self.add_cleanup(f"stop worker on port {running.port}", lambda: self.stop_worker(running))
+        return running
+
+    async def stop_worker(self, running: RunningWorkerServer) -> None:
+        """Stop a worker gracefully; stopping one that is already stopped does nothing.
+
+        Called by tests (to make a worker unavailable) and by cleanup.
+        """
+        if running in self.workers:
+            self.workers.remove(running)
+            await stop_worker_server(running, grace_seconds=2.0)
+
+    @staticmethod
+    def address_of(running: RunningWorkerServer) -> str:
+        """Return the `host:port` a worker listens on."""
+        return f"{running.host}:{running.port}"
+
+    async def register(self, worker_id: str, running: RunningWorkerServer, *, active_jobs: int = 0) -> None:
+        """Record one heartbeat for a worker directly in the test registry (fresh for 10 s).
+
+        Called by tests that do not need the WorkerManager process path.
+        """
+        await self.registry.record_heartbeat(worker_id, self.address_of(running), active_jobs, WORKER_CAPACITY)
+
+    def start_consumer(self) -> asyncio.Task:
+        """Run the real `consume()` loop on the test topology as a background task.
+
+        Called by tests; the task is cancelled and awaited during cleanup.
+        """
+        assert self.consumer_task is None, "consumer already started"
+        self.consumer_task = asyncio.create_task(consume(self.config, self.processor), name=f"consumer-{self.suffix}")
+        self.add_cleanup("stop consumer", self.stop_consumer)
+        return self.consumer_task
+
+    async def stop_consumer(self) -> None:
+        """Cancel the consumer task and wait for it; safe to call again; a crash is raised.
+
+        Called by tests (stopping the consumer closes its connection, so any
+        message it had not ACKed returns to the queue and shows up in
+        `queue_counts`) and by the cleanup registered in `start_consumer`.
+        """
+        task = self.consumer_task
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    # --- Inspection ---------------------------------------------------------
+
+    async def queue_counts(self) -> QueueCounts:
+        """Return the ready-message counts of the test topology's queues.
+
+        Called by tests; uses passive declarations on a fresh admin channel,
+        so nothing is created or changed.
+        """
+        channel = await self.admin.channel()
+        try:
+            async def count(name: str) -> int:
+                """Return one queue's ready-message count."""
+                queue = await channel.declare_queue(name, passive=True)
+                return queue.declaration_result.message_count
+
+            return QueueCounts(
+                main=await count(self.topology.queue),
+                dead=await count(self.topology.dead_letter_queue),
+                delays={ms: await count(self.topology.delay_queue_name(ms)) for ms in self.topology.delays_ms},
+            )
+        finally:
+            await channel.close()
+
+    async def registry_keys(self) -> list[str]:
+        """Return every Redis key under this test's registry prefix (SCAN, never KEYS).
+
+        Uses the 10 s inspection client, not the registry's own client.
+        """
+        return [key async for key in self.inspect_redis.scan_iter(match=f"{self.registry_prefix}*", count=100)]
+
+    async def read_job(self, job_id: UUID) -> dict[str, str] | None:
+        """Return a job's Redis hash (as `JobStore.get` would), or None; for test checks only.
+
+        Called by tests in place of `env.store.get`, so a short Redis stall
+        does not fail a check: reads through the 10 s inspection client.
+        """
+        return await self.inspect_redis.hgetall(job_key(job_id)) or None
+
+    # --- Cleanup steps --------------------------------------------------------
+
+    async def _delete_job_keys(self) -> None:
+        """Delete exactly the job records this test created (by key, never a flush).
+
+        Uses the 10 s inspection client, so a short stall does not leak a key.
+        """
+        if self.job_ids:
+            await self.inspect_redis.delete(*(job_key(job_id) for job_id in self.job_ids))
+
+    async def _delete_registry_keys(self) -> None:
+        """Delete every key under this test's unique registry prefix (via the inspection client)."""
+        keys = await self.registry_keys()
+        if keys:
+            await self.inspect_redis.delete(*keys)
+
+    async def _delete_topology(self) -> None:
+        """Delete the test topology's queues and exchanges (they exist only for this test).
+
+        Uses a fresh channel because a failed test may have closed one; a
+        queue that was never declared is ignored by RabbitMQ.
+        """
+        channel = await self.admin.channel()
+        try:
+            for name in (self.topology.queue, self.topology.dead_letter_queue, *map(self.topology.delay_queue_name, self.topology.delays_ms)):
+                await channel.queue_delete(name)
+            for name in (self.topology.exchange, self.topology.dead_letter_exchange):
+                await channel.exchange_delete(name)
+        finally:
+            await channel.close()
+
+
+# --- Step 1: the scaffolding itself --------------------------------------------
+
+
+def test_scaffolding_builds_an_isolated_pipeline_and_cleans_up(require_services, tmp_path: Path) -> None:
+    """The environment uses DB 15 and a unique topology, sees a registered worker, and leaves nothing behind.
+
+    Starts one worker, registers it directly, reserves and releases it
+    through the selector, runs the real consumer until the test topology
+    exists, then checks after cleanup that no test queue, registry key or
+    job key remains and the worker port is closed.
+    """
+
+    async def scenario():
+        """Build, exercise and tear down one environment; return what to check afterwards."""
+        async with PipelineEnv(tmp_path) as env:
+            assert env.config.redis_db == TEST_REDIS_DB
+            assert_production_redis_timeout(env.store.redis)
+            assert_production_redis_timeout(env.registry.redis)
+            assert env.topology.queue.startswith("ml.jobs.test.pipeline.") and env.topology.delays_ms == SHORT_DELAYS_MS
+            worker = await env.start_worker(FakeBatchPredictor("w"))
+            await env.register("w1", worker)
+            slot = await env.classifier.acquire()
+            assert slot is not None and slot.worker_id == "w1"
+            slot.release()
+            assert env.selector.total_in_flight == 0
+            env.start_consumer()
+
+            async def topology_declared() -> bool:
+                """True once the consumer has declared the test queues."""
+                try:
+                    counts = await env.queue_counts()
+                except aio_pika.exceptions.ChannelClosed:
+                    return False
+                return counts == QueueCounts(main=0, dead=0, delays={300: 0, 900: 0})
+
+            await wait_until(topology_declared, "consume() to declare the test topology")
+            assert await env.registry_keys()
+            names = (env.topology.queue, env.config, env.registry_prefix, env.address_of(worker))
+        return names
+
+    queue, config, prefix, address = run_in_loop(scenario())
+
+    async def leftovers():
+        """Check from fresh connections that nothing of the test remains."""
+        client = inspection_redis_client(config)
+        connection = await aio_pika.connect(**rabbitmq_options(config), timeout=5)
+        try:
+            keys = [key async for key in client.scan_iter(match=f"{prefix}*", count=100)]
+            channel = await connection.channel()
+            try:
+                await channel.declare_queue(queue, passive=True)
+                queue_exists = True
+            except aio_pika.exceptions.ChannelClosed:
+                queue_exists = False
+            host, port = address.rsplit(":", 1)
+            try:
+                _, writer = await asyncio.wait_for(asyncio.open_connection(host, int(port)), timeout=3)
+                writer.close()
+                port_open = True
+            except (OSError, asyncio.TimeoutError):
+                port_open = False
+            return keys, queue_exists, port_open
+        finally:
+            await connection.close()
+            await client.aclose()
+
+    keys, queue_exists, port_open = run_in_loop(leftovers())
+    assert keys == []
+    assert not queue_exists
+    assert not port_open
+
+
+# --- Step 2: API -> RabbitMQ -> consume() -> remote worker -> Redis -> API ---------
+
+
+async def start_manager(env: PipelineEnv):
+    """Start the real WorkerManager gRPC server on a free port, storing heartbeats under the test prefix.
+
+    Called by test 1; the manager gets its own registry client (as the
+    separate manager process does) and is stopped during cleanup, after the
+    worker has sent its final draining heartbeat.
+    """
+    manager_registry = WorkerRegistry(create_redis_client(env.config), RegistrySettings(), key_prefix=env.registry_prefix)
+    env.add_cleanup("close manager registry client", manager_registry.close)
+    running = await start_worker_manager(manager_registry, ManagerServerSettings(port=0, shutdown_grace_seconds=1.0))
+    env.add_cleanup("stop worker manager", lambda: stop_worker_manager(running, grace_seconds=1.0))
+    return running
+
+
+def attach_heartbeats(worker: RunningWorkerServer, manager_port: int):
+    """Give a started worker the real heartbeat sender, exactly as `run_inference_server` does.
+
+    Called by test 1. Uses the production factory (generated worker ID,
+    advertised host + real port, capacity, the servicer's in-flight count) and
+    starts it; `stop_worker_server` then drains and closes it during cleanup.
+    """
+    sender = create_heartbeat_sender(
+        HeartbeatSenderSettings(manager_address=f"127.0.0.1:{manager_port}"),
+        port=worker.port,
+        capacity=WORKER_CAPACITY,
+        active_jobs=lambda: worker.servicer.in_flight,
+    )
+    worker.heartbeat = sender
+    sender.start()
+    return sender
+
+
+def single_use_id_factory(job_id: UUID) -> Callable[[], UUID]:
+    """Return an `id_factory` that hands out `job_id` once and fails loudly if asked again.
+
+    Called by `build_api_job_service` so a test knows its job ID before the
+    POST (and cleanup can delete that exact key even if the POST fails). A
+    second submission would be a test bug, so it raises instead of inventing an ID.
+    """
+    remaining = [job_id]
+
+    def factory() -> UUID:
+        """Return the pre-chosen job ID the first time; raise on any later call."""
+        assert remaining, f"pre-chosen job ID {job_id} was already used by an earlier submission"
+        return remaining.pop()
+
+    return factory
+
+
+def build_api_job_service(env: PipelineEnv, *, job_id: UUID | None = None) -> JobService:
+    """Build the real `JobService` the API will use, pointed at DB 15 and the test topology only.
+
+    Called before the app starts by the main end-to-end, failover,
+    no-worker recovery and INTERNAL retry tests, with their `PipelineEnv`
+    and (optionally) the pre-chosen job ID; returns the service. Same parts as
+    `main.create_job_service` (real `LocalImageStorage`, `JobStore`,
+    `JobPublisher`), but never the production exchange or the default DB. Its
+    Redis client and RabbitMQ connection are created lazily on the
+    TestClient's own event loop and closed by the app's lifespan shutdown.
+    With `job_id`, the service assigns exactly that ID to its one submission.
+    """
+    config = env.config
+    extra = {} if job_id is None else {"id_factory": single_use_id_factory(job_id)}
+    return JobService(
+        storage=LocalImageStorage(env.image_dir),
+        store=JobStore(create_redis_client(config), config.job_ttl_seconds),
+        publisher=JobPublisher(
+            host=config.rabbitmq_host,
+            port=config.rabbitmq_port,
+            virtualhost=config.rabbitmq_vhost,
+            login=config.rabbitmq_user,
+            password=config.rabbitmq_password,
+            topology=env.topology,
+            connect_timeout_seconds=5,
+            confirm_timeout_seconds=5,
+        ),
+        max_upload_bytes=config.max_upload_bytes,
+        **extra,
+    )
+
+
+async def leftover_state(config: Settings, registry_prefix: str, job_ids: list[UUID], queue_names: list[str]):
+    """Return (registry keys, job keys, queues) of a finished test that still exist.
+
+    Called after `PipelineEnv` has exited, from fresh connections, to prove
+    cleanup removed everything the test created. Reads with the 10 s
+    inspection client.
+    """
+    client = inspection_redis_client(config)
+    connection = await aio_pika.connect(**rabbitmq_options(config), timeout=5)
+    try:
+        registry_keys = [key async for key in client.scan_iter(match=f"{registry_prefix}*", count=100)]
+        job_keys = [job_key(job_id) for job_id in job_ids if await client.exists(job_key(job_id))]
+        queues = []
+        for name in queue_names:
+            channel = await connection.channel()
+            try:
+                await channel.declare_queue(name, passive=True)
+                queues.append(name)
+            except aio_pika.exceptions.ChannelClosed:
+                pass
+        return registry_keys, job_keys, queues
+    finally:
+        await connection.close()
+        await client.aclose()
+
+
+def test_api_job_is_classified_by_a_registered_remote_worker(require_services, tmp_path: Path, monkeypatch) -> None:
+    """Main flow: POST /v1/jobs -> RabbitMQ -> real consume() -> remote worker over gRPC -> Redis -> GET.
+
+    The worker is registered through the real WorkerManager by its real
+    heartbeat sender. Asserts: the job completes on attempt 1 with the
+    worker's predictions (via Redis and the API), the message was ACKed,
+    nothing stays reserved or in flight, the image is deleted, the test
+    queues are empty, and cleanup leaves no registry or job keys.
+    """
+    env = PipelineEnv(tmp_path)
+    job_id = uuid4()  # the only ID: the API is given it, so cleanup knows the key even if the POST fails
+    env.job_ids.append(job_id)
+    api_service = build_api_job_service(env, job_id=job_id)
+    # The API must use only the isolated service: no production exchange, no default DB, no model.
+    assert api_service.publisher.topology == env.topology and env.topology.exchange != settings.job_exchange
+    assert api_service.store.redis.connection_pool.connection_kwargs["db"] == TEST_REDIS_DB
+    assert_production_redis_timeout(api_service.store.redis)
+    monkeypatch.setattr(main_module, "create_inference_service", lambda: object())
+    monkeypatch.setattr(main_module, "create_job_service", lambda: api_service)
+    predictor = FakeBatchPredictor("remote-tabby")
+    expected = [{"label": "remote-tabby", "score": 0.75}, {"label": "runner-up", "score": 0.25}]
+
+    async def scenario(client: TestClient):
+        """Run the whole flow on the shared loop; HTTP calls go through the TestClient's own loop in a thread."""
+        async with env:
+            manager = await start_manager(env)
+            worker = await env.start_worker(predictor)
+            sender = attach_heartbeats(worker, manager.port)
+
+            async def worker_healthy() -> bool:
+                """True once the manager has stored a fresh heartbeat for the worker."""
+                snapshot = await env.registry.get(sender.worker_id)
+                return snapshot is not None and snapshot.health is WorkerHealth.HEALTHY
+
+            await wait_until(worker_healthy, "the worker to be HEALTHY through real heartbeats")
+            snapshot = await env.registry.get(sender.worker_id)
+            assert snapshot.record.address == env.address_of(worker)
+            assert snapshot.record.capacity == WORKER_CAPACITY
+
+            response = await asyncio.to_thread(
+                client.post, "/v1/jobs", files={"file": ("cat.png", make_png_bytes(), "image/png")}
+            )
+            assert response.status_code == 202, response.text
+            assert response.json()["job_id"] == str(job_id)  # the pre-chosen ID, not a new one
+            assert response.json()["status"] == "QUEUED"
+            image_path = env.image_dir / f"{job_id}.png"
+            assert image_path.exists()
+            assert (await env.queue_counts()).main == 1  # published to the test queue only
+
+            env.start_consumer()
+
+            async def job_completed() -> bool:
+                """True once Redis shows the job COMPLETED."""
+                record = await env.read_job(job_id)
+                return record is not None and record["status"] == "COMPLETED"
+
+            await wait_until(job_completed, "the job to be COMPLETED in Redis")
+
+            async def nothing_in_flight() -> bool:
+                """True once the worker has finished its call and the image is gone."""
+                return worker.servicer.in_flight == 0 and not image_path.exists()
+
+            await wait_until(nothing_in_flight, "the worker call to finish and the image to be deleted")
+            record = await env.read_job(job_id)
+            assert record["attempts"] == "1"
+            assert env.selector.total_in_flight == 0
+            assert predictor.batches == [1]
+
+            api = await asyncio.to_thread(client.get, f"/v1/jobs/{job_id}")
+            assert api.status_code == 200, api.text
+            body = api.json()
+            assert body["status"] == "COMPLETED" and body["job_id"] == str(job_id)
+            assert body["predictions"] == expected
+            assert body["error"] is None
+
+            await env.stop_consumer()  # closing its connection would requeue an un-ACKed message
+            counts = await env.queue_counts()
+            assert counts == QueueCounts(main=0, dead=0, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+            names = [env.topology.queue, env.topology.dead_letter_queue, *map(env.topology.delay_queue_name, env.topology.delays_ms)]
+        return names
+
+    with TestClient(main_module.app) as client:
+        queue_names = run_in_loop(scenario(client))
+
+    registry_keys, job_keys, queues = run_in_loop(leftover_state(env.config, env.registry_prefix, env.job_ids, queue_names))
+    assert registry_keys == [] and job_keys == [] and queues == []
+
+
+# --- Step 3: a dead but still HEALTHY worker -> failover inside one attempt -------
+
+
+def test_remote_worker_failure_fails_over_without_retrying_job(require_services, tmp_path: Path, monkeypatch, caplog) -> None:
+    """Worker 1 is stopped but its registry record stays HEALTHY: the job fails over to worker 2 on attempt 1.
+
+    Worker 1 is chosen first because it reports fewer active jobs (0 vs 1,
+    same capacity), checked with a real `acquire()`. Its gRPC server is then
+    stopped without a draining heartbeat, so only the call itself can reveal
+    it. The real `RemoteClassifier.acquire` is wrapped (behaviour unchanged)
+    to keep the slot it hands to `JobProcessor`, so the test can read which
+    workers the job tried.
+    """
+    env = PipelineEnv(tmp_path)
+    job_id = uuid4()  # the only ID: the API is given it, so cleanup knows the key even if the POST fails
+    env.job_ids.append(job_id)
+    api_service = build_api_job_service(env, job_id=job_id)
+    assert api_service.publisher.topology == env.topology
+    assert api_service.store.redis.connection_pool.connection_kwargs["db"] == TEST_REDIS_DB
+    assert_production_redis_timeout(api_service.store.redis)
+    monkeypatch.setattr(main_module, "create_inference_service", lambda: object())
+    monkeypatch.setattr(main_module, "create_job_service", lambda: api_service)
+    predictor_one = FakeBatchPredictor("worker-one")
+    predictor_two = FakeBatchPredictor("worker-two")
+    expected = [{"label": "worker-two", "score": 0.75}, {"label": "runner-up", "score": 0.25}]
+    caplog.set_level(logging.INFO, logger="app.services.remote_classifier")
+
+    async def scenario(client: TestClient):
+        """Run the failover flow on the shared loop; HTTP calls go through the TestClient's loop in a thread."""
+        async with env:
+            env.start_consumer()
+            worker_one = await env.start_worker(predictor_one)
+            worker_two = await env.start_worker(predictor_two)
+
+            async def register_both() -> None:
+                """Record fresh heartbeats: worker 1 reports 0 active jobs, worker 2 reports 1."""
+                await env.register("worker-one", worker_one, active_jobs=0)
+                await env.register("worker-two", worker_two, active_jobs=1)
+
+            await register_both()
+            healthy = {snapshot.record.worker_id for snapshot in await env.registry.list_healthy()}
+            assert healthy == {"worker-one", "worker-two"}
+
+            probe = await env.classifier.acquire()  # the real selection rule, before anything fails
+            assert probe is not None and probe.worker_id == "worker-one"
+            probe.release()
+            assert env.selector.total_in_flight == 0
+
+            await env.stop_worker(worker_one)  # no draining heartbeat, registry entry untouched
+            await register_both()  # fresh record (same loads), so worker 1 is still HEALTHY when the job runs
+            before = await env.registry.get("worker-one")
+            assert before.health is WorkerHealth.HEALTHY
+            assert_production_redis_timeout(env.store.redis)
+            assert_production_redis_timeout(env.registry.redis)
+
+            slots = []
+            real_acquire = env.classifier.acquire
+
+            async def recording_acquire():
+                """Call the real `acquire` unchanged and keep the slot it returns."""
+                slot = await real_acquire()
+                slots.append(slot)
+                return slot
+
+            monkeypatch.setattr(env.classifier, "acquire", recording_acquire)
+
+            response = await asyncio.to_thread(
+                client.post, "/v1/jobs", files={"file": ("cat.png", make_png_bytes(), "image/png")}
+            )
+            assert response.status_code == 202, response.text
+            assert response.json()["job_id"] == str(job_id)  # the pre-chosen ID, not a new one
+            image_path = env.image_dir / f"{job_id}.png"
+
+            async def job_completed() -> bool:
+                """True once Redis shows the job COMPLETED."""
+                record = await env.read_job(job_id)
+                return record is not None and record["status"] == "COMPLETED"
+
+            await wait_until(job_completed, "the job to be COMPLETED in Redis after failover")
+
+            async def settled() -> bool:
+                """True once worker 2's call has finished and the image is gone."""
+                return worker_two.servicer.in_flight == 0 and not image_path.exists()
+
+            await wait_until(settled, "worker 2's call to finish and the image to be deleted")
+
+            after = await env.registry.get("worker-one")
+            assert after.health is WorkerHealth.HEALTHY  # still HEALTHY: only the failed call revealed it
+            assert after.record.last_heartbeat_ms == before.record.last_heartbeat_ms  # nothing wrote to it
+
+            assert len(slots) == 1 and slots[0].tried_worker_ids == ["worker-one", "worker-two"]
+            failovers = [r.getMessage() for r in caplog.records if "failing over to worker" in r.getMessage()]
+            assert failovers == [
+                f"Job {job_id}: worker {env.address_of(worker_one)} failed (WorkerUnavailableError); "
+                "failing over to worker worker-two."
+            ]
+            assert predictor_one.batches == [] and predictor_two.batches == [1]
+
+            record = await env.read_job(job_id)
+            assert record["status"] == "COMPLETED" and record["attempts"] == "1"
+            assert env.selector.total_in_flight == 0
+
+            api = await asyncio.to_thread(client.get, f"/v1/jobs/{job_id}")
+            assert api.status_code == 200, api.text
+            assert api.json()["status"] == "COMPLETED" and api.json()["predictions"] == expected
+
+            await env.stop_consumer()  # an un-ACKed message would return to the queue here
+            counts = await env.queue_counts()
+            assert counts == QueueCounts(main=0, dead=0, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+            names = [env.topology.queue, env.topology.dead_letter_queue, *map(env.topology.delay_queue_name, env.topology.delays_ms)]
+        return names
+
+    with TestClient(main_module.app) as client:
+        queue_names = run_in_loop(scenario(client))
+
+    registry_keys, job_keys, queues = run_in_loop(leftover_state(env.config, env.registry_prefix, env.job_ids, queue_names))
+    assert registry_keys == [] and job_keys == [] and queues == []
+
+
+# --- Step 4: no worker -> delay-queue cycling without claiming -> worker appears ------
+
+
+def test_job_waits_unclaimed_without_workers_then_completes_on_attempt_one(
+    require_services, tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """With no worker the job cycles through the real delay queue unclaimed; once one registers it completes on attempt 1.
+
+    No worker exists at first, so `JobProcessor` returns DELAY without
+    claiming and `handle_delivery` moves the message into the 300 ms delay
+    queue (confirmed copy, then ACK). The test waits for three confirmed
+    copies, which proves the delay queue re-delivered it, checks Redis is
+    still QUEUED with 0 attempts and that `claim` was never called, then
+    starts and registers a worker and checks the job completes exactly once.
+    `JobStore.claim` is wrapped (behaviour unchanged) only to count calls.
+    """
+    env = PipelineEnv(tmp_path)
+    job_id = uuid4()  # the only ID: the API is given it, so cleanup knows the key even if the POST fails
+    env.job_ids.append(job_id)
+    api_service = build_api_job_service(env, job_id=job_id)
+    assert api_service.publisher.topology == env.topology
+    assert api_service.store.redis.connection_pool.connection_kwargs["db"] == TEST_REDIS_DB
+    assert_production_redis_timeout(api_service.store.redis)
+    monkeypatch.setattr(main_module, "create_inference_service", lambda: object())
+    monkeypatch.setattr(main_module, "create_job_service", lambda: api_service)
+    predictor = FakeBatchPredictor("late-worker")
+    expected = [{"label": "late-worker", "score": 0.75}, {"label": "runner-up", "score": 0.25}]
+    caplog.set_level(logging.INFO, logger="app.workers.job_processor")
+    caplog.set_level(logging.INFO, logger="app.workers.inference_worker")
+    no_worker_line = f"Job {job_id}: no inference worker available; delaying without claiming."
+    delayed_line = f"Message {job_id}: delayed copy confirmed in {NO_WORKER_DELAY_MS} ms queue."
+
+    def logged(line: str) -> int:
+        """Return how many captured log records have exactly this message."""
+        return sum(1 for record in caplog.records if record.getMessage() == line)
+
+    async def scenario(client: TestClient):
+        """Run the no-worker-then-recovery flow on the shared loop; HTTP goes through the TestClient's loop in a thread."""
+        async with env:
+            assert env.config.job_busy_delay_ms == NO_WORKER_DELAY_MS
+            assert_production_redis_timeout(env.store.redis)
+            assert_production_redis_timeout(env.registry.redis)
+            assert await env.registry.list_workers() == []  # no worker anywhere, not even an unhealthy one
+
+            claims: list[UUID] = []
+            real_claim = env.store.claim
+
+            async def recording_claim(claim_job_id: UUID, **kwargs):
+                """Call the real `JobStore.claim` unchanged and record that it was called."""
+                claims.append(claim_job_id)
+                return await real_claim(claim_job_id, **kwargs)
+
+            monkeypatch.setattr(env.store, "claim", recording_claim)
+            env.start_consumer()
+
+            response = await asyncio.to_thread(
+                client.post, "/v1/jobs", files={"file": ("cat.png", make_png_bytes(), "image/png")}
+            )
+            assert response.status_code == 202, response.text
+            assert response.json()["job_id"] == str(job_id)  # the pre-chosen ID, not a new one
+            image_path = env.image_dir / f"{job_id}.png"
+
+            async def cycled_three_times() -> bool:
+                """True once three delayed copies were confirmed (two of them after a delay-queue redelivery)."""
+                return logged(delayed_line) >= 3
+
+            await wait_until(cycled_three_times, "the job to pass through the no-worker delay queue three times")
+            record = await env.read_job(job_id)
+            assert record["status"] == "QUEUED" and record["attempts"] == "0"
+            assert "lease_token" not in record  # never claimed, so never leased
+            assert claims == []
+            assert logged(no_worker_line) >= 3
+            assert not [r for r in caplog.records if "instead" in r.getMessage()]  # no sleep+NACK fallback
+            assert not [r for r in caplog.records if "requeueing" in r.getMessage()]
+            assert image_path.exists()
+            assert env.selector.total_in_flight == 0
+            assert (await env.queue_counts()).dead == 0
+            assert predictor.batches == []
+
+            worker = await env.start_worker(predictor)
+            await env.register("late-worker", worker)
+
+            async def job_completed() -> bool:
+                """True once Redis shows the job COMPLETED."""
+                record = await env.read_job(job_id)
+                return record is not None and record["status"] == "COMPLETED"
+
+            await wait_until(job_completed, "the job to be COMPLETED once a worker is registered")
+
+            async def settled() -> bool:
+                """True once the worker's call has finished and the image is gone."""
+                return worker.servicer.in_flight == 0 and not image_path.exists()
+
+            await wait_until(settled, "the worker call to finish and the image to be deleted")
+            record = await env.read_job(job_id)
+            assert record["status"] == "COMPLETED" and record["attempts"] == "1"
+            assert claims == [job_id]  # claimed exactly once, only after a worker was reserved
+            assert predictor.batches == [1]
+            assert env.selector.total_in_flight == 0
+
+            api = await asyncio.to_thread(client.get, f"/v1/jobs/{job_id}")
+            assert api.status_code == 200, api.text
+            assert api.json()["status"] == "COMPLETED" and api.json()["predictions"] == expected
+
+            await env.stop_consumer()  # an un-ACKed message (original or copy) would return to a queue here
+            counts = await env.queue_counts()
+            assert counts == QueueCounts(main=0, dead=0, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+            names = [env.topology.queue, env.topology.dead_letter_queue, *map(env.topology.delay_queue_name, env.topology.delays_ms)]
+            return names, logged(delayed_line)
+
+    with TestClient(main_module.app) as client:
+        queue_names, delay_cycles = run_in_loop(scenario(client))
+
+    registry_keys, job_keys, queues = run_in_loop(leftover_state(env.config, env.registry_prefix, env.job_ids, queue_names))
+    assert registry_keys == [] and job_keys == [] and queues == []
+    print(f"no-worker delay cycles before completion: {delay_cycles}")
+
+
+# --- Step 5: remote INTERNAL -> temporary failure -> delayed retry, no failover --------
+
+
+def test_remote_internal_error_is_retried_as_a_new_attempt_not_failed_over(
+    require_services, tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """A whole-batch failure (gRPC INTERNAL) is a failed attempt: retried after the delay, never failed over.
+
+    Worker 1 (chosen first: 0 vs 1 reported active jobs) fails its first
+    batch, which the servicer reports as INTERNAL and the client raises as
+    `RemoteInferenceError` (`retry_elsewhere` False). A healthy worker 2 is
+    registered, so a wrong failover would visibly finish the job on it within
+    attempt 1. Instead the job must go back to QUEUED (attempt 1 counted),
+    through the 300 ms retry delay queue, and complete on attempt 2.
+
+    `RemoteClassifier.acquire` and `JobStore.claim` are wrapped (behaviour
+    unchanged) to keep the slots and count claims. The second claim also
+    waits, bounded, until the test has checked the between-attempts state,
+    because that state only lasts about 300 ms; the pause is always released
+    in a `finally`.
+    """
+    env = PipelineEnv(tmp_path)
+    job_id = uuid4()  # the only ID: the API is given it, so cleanup knows the key even if the POST fails
+    env.job_ids.append(job_id)
+    api_service = build_api_job_service(env, job_id=job_id)
+    assert api_service.publisher.topology == env.topology
+    assert api_service.store.redis.connection_pool.connection_kwargs["db"] == TEST_REDIS_DB
+    assert_production_redis_timeout(api_service.store.redis)
+    monkeypatch.setattr(main_module, "create_inference_service", lambda: object())
+    monkeypatch.setattr(main_module, "create_job_service", lambda: api_service)
+    predictor_one = FakeBatchPredictor("worker-one", fail_batches=1)
+    predictor_two = FakeBatchPredictor("worker-two")
+    expected = [{"label": "worker-one", "score": 0.75}, {"label": "runner-up", "score": 0.25}]
+    for name in ("app.workers.job_processor", "app.workers.inference_worker", "app.services.remote_classifier"):
+        caplog.set_level(logging.INFO, logger=name)
+    retry_delay_ms = SHORT_DELAYS_MS[0]
+    delayed_line = f"Message {job_id}: delayed copy confirmed in {retry_delay_ms} ms queue."
+
+    def messages() -> list[str]:
+        """Return the text of every captured log record so far."""
+        return [record.getMessage() for record in caplog.records]
+
+    def lines_containing(*parts: str) -> list[str]:
+        """Return captured log messages that contain every given substring."""
+        return [message for message in messages() if all(part in message for part in parts)]
+
+    async def scenario(client: TestClient):
+        """Run the INTERNAL-then-retry flow on the shared loop; HTTP goes through the TestClient's loop in a thread."""
+        async with env:
+            assert env.config.job_busy_delay_ms == retry_delay_ms  # so the "other" 300 ms causes are ruled out by logs below
+            assert_production_redis_timeout(env.store.redis)
+            assert_production_redis_timeout(env.registry.redis)
+            max_attempts = env.config.job_max_attempts
+            assert max_attempts >= 2
+
+            worker_one = await env.start_worker(predictor_one)
+            worker_two = await env.start_worker(predictor_two)
+            await env.register("worker-one", worker_one, active_jobs=0)
+            await env.register("worker-two", worker_two, active_jobs=1)
+            healthy = {snapshot.record.worker_id for snapshot in await env.registry.list_healthy()}
+            assert healthy == {"worker-one", "worker-two"}
+
+            probe = await env.classifier.acquire()  # the real selection rule
+            assert probe is not None and probe.worker_id == "worker-one"
+            probe.release()
+            assert env.selector.total_in_flight == 0
+
+            slots = []
+            real_acquire = env.classifier.acquire
+
+            async def recording_acquire():
+                """Call the real `acquire` unchanged and keep the slot it returns."""
+                slot = await real_acquire()
+                slots.append(slot)
+                return slot
+
+            monkeypatch.setattr(env.classifier, "acquire", recording_acquire)
+
+            claims: list[UUID] = []
+            second_claim_started = asyncio.Event()
+            release_second_claim = asyncio.Event()
+            real_claim = env.store.claim
+
+            async def recording_claim(claim_job_id: UUID, **kwargs):
+                """Record the call; hold the second one (bounded) until the test releases it; then claim unchanged."""
+                claims.append(claim_job_id)
+                if len(claims) == 2:
+                    second_claim_started.set()
+                    await asyncio.wait_for(release_second_claim.wait(), timeout=WAIT_TIMEOUT_SECONDS)
+                return await real_claim(claim_job_id, **kwargs)
+
+            monkeypatch.setattr(env.store, "claim", recording_claim)
+            env.start_consumer()
+
+            response = await asyncio.to_thread(
+                client.post, "/v1/jobs", files={"file": ("cat.png", make_png_bytes(), "image/png")}
+            )
+            assert response.status_code == 202, response.text
+            assert response.json()["job_id"] == str(job_id)  # the pre-chosen ID, not a new one
+            image_path = env.image_dir / f"{job_id}.png"
+
+            async def second_claim_paused() -> bool:
+                """True once the retried message has come back and reached the second claim."""
+                return second_claim_started.is_set()
+
+            try:
+                await wait_until(second_claim_paused, "the retried message to reach its second claim")
+                # Between attempts: attempt 1 counted, lease released, nothing failed over.
+                record = await env.read_job(job_id)
+                assert record["status"] == "QUEUED" and record["attempts"] == "1"
+                assert record["last_error"] == "RemoteInferenceError"
+                assert "lease_token" not in record
+                assert claims == [job_id, job_id]  # the second one is the paused call
+                assert predictor_one.batches == [1] and predictor_two.batches == []
+                assert len(slots) == 2 and slots[0].tried_worker_ids == ["worker-one"]
+                failed = lines_containing(f"Job {job_id}: attempt 1 failed: ", "RemoteInferenceError", "gRPC INTERNAL")
+                assert len(failed) == 1, messages()
+                assert len(lines_containing(f"Job {job_id}: attempt 1/{max_attempts} started.")) == 1
+                assert messages().count(delayed_line) == 1  # the one retry copy, via the 300 ms queue
+                assert not lines_containing("failing over to worker")
+                assert not lines_containing("no inference worker available")
+                assert not lines_containing("another worker holds the lease")
+                assert not lines_containing("instead")  # no sleep+NACK fallback
+                assert image_path.exists()  # kept for the retry
+                assert env.selector.total_in_flight == 1  # the attempt-2 slot is reserved before claiming
+                assert (await env.queue_counts()).dead == 0
+            finally:
+                release_second_claim.set()  # never leave the consumer stuck, even if a check above failed
+
+            async def job_completed() -> bool:
+                """True once Redis shows the job COMPLETED."""
+                record = await env.read_job(job_id)
+                return record is not None and record["status"] == "COMPLETED"
+
+            await wait_until(job_completed, "the job to be COMPLETED on its second attempt")
+
+            async def settled() -> bool:
+                """True once both workers are idle and the image is gone."""
+                return worker_one.servicer.in_flight == 0 and worker_two.servicer.in_flight == 0 and not image_path.exists()
+
+            await wait_until(settled, "the worker calls to finish and the image to be deleted")
+            record = await env.read_job(job_id)
+            assert record["status"] == "COMPLETED" and record["attempts"] == "2"
+            assert record["last_error"] == "RemoteInferenceError"  # existing behaviour: kept after completion
+            assert claims == [job_id, job_id]
+            assert predictor_one.batches == [1, 1] and predictor_two.batches == []  # fail, then success; never worker 2
+            assert len(slots) == 2 and [slot.tried_worker_ids for slot in slots] == [["worker-one"], ["worker-one"]]
+            assert len(lines_containing(f"Job {job_id}: attempt 2/{max_attempts} started.")) == 1
+            assert messages().count(delayed_line) == 1
+            assert not lines_containing("failing over to worker")
+            assert env.selector.total_in_flight == 0
+
+            api = await asyncio.to_thread(client.get, f"/v1/jobs/{job_id}")
+            assert api.status_code == 200, api.text
+            assert api.json()["status"] == "COMPLETED" and api.json()["predictions"] == expected
+
+            await env.stop_consumer()  # an un-ACKed original or copy would return to a queue here
+            counts = await env.queue_counts()
+            assert counts == QueueCounts(main=0, dead=0, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+            names = [env.topology.queue, env.topology.dead_letter_queue, *map(env.topology.delay_queue_name, env.topology.delays_ms)]
+            return names
+
+    with TestClient(main_module.app) as client:
+        queue_names = run_in_loop(scenario(client))
+
+    registry_keys, job_keys, queues = run_in_loop(leftover_state(env.config, env.registry_prefix, env.job_ids, queue_names))
+    assert registry_keys == [] and job_keys == [] and queues == []
