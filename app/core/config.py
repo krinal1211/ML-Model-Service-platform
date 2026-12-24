@@ -50,6 +50,25 @@ def env_int(name: str, default: int) -> int:
     return value
 
 
+def env_bool(name: str, default: bool) -> bool:
+    """Read an on/off setting from the environment.
+
+    Called by `Settings` field defaults with a variable name and default;
+    accepts true/false, 1/0, yes/no and on/off (any case) and raises
+    `ValueError` naming the variable for anything else, so a typo in `.env`
+    fails clearly at startup instead of silently meaning "off".
+    """
+    raw_value = os.getenv(name)
+    if raw_value is None or raw_value.strip() == "":
+        return default
+    value = raw_value.strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be true or false, got {raw_value!r}.")
+
+
 def env_int_list(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
     """Read a comma-separated list of positive integers from the environment.
 
@@ -108,6 +127,29 @@ class Settings:
     worker_grpc_port: int = env_int("WORKER_GRPC_PORT", 50051)
     worker_max_concurrent_rpcs: int = env_int("WORKER_MAX_CONCURRENT_RPCS", 16)
     worker_shutdown_grace_seconds: int = env_int("WORKER_SHUTDOWN_GRACE_SECONDS", 10)
+
+    # M4.4: worker registry. Workers report every interval; a worker whose last
+    # heartbeat is older than the timeout is unresponsive. The Redis record
+    # lives 3 x timeout after the last heartbeat (derived, not configured).
+    # The combination is validated by `RegistrySettings`.
+    worker_heartbeat_interval_seconds: int = env_int("WORKER_HEARTBEAT_INTERVAL_SECONDS", 3)
+    worker_heartbeat_timeout_seconds: int = env_int("WORKER_HEARTBEAT_TIMEOUT_SECONDS", 10)
+
+    # M4.4: WorkerManager process, which receives worker heartbeats over gRPC
+    # and writes them to the registry. Localhost by default because the port
+    # is plaintext (no TLS, no authentication). Range checks are in
+    # `ManagerServerSettings`.
+    worker_manager_host: str = os.getenv("WORKER_MANAGER_HOST", "127.0.0.1")
+    worker_manager_port: int = env_int("WORKER_MANAGER_PORT", 50052)
+    worker_manager_shutdown_grace_seconds: int = env_int("WORKER_MANAGER_SHUTDOWN_GRACE_SECONDS", 5)
+
+    # M4.4d: the gRPC inference worker reports itself to the WorkerManager at
+    # WORKER_MANAGER_HOST:WORKER_MANAGER_PORT every heartbeat interval. It
+    # advertises WORKER_ADVERTISE_HOST (or WORKER_GRPC_HOST when empty) with
+    # its actual port; set it when the worker binds a wildcard such as
+    # 0.0.0.0. Disable heartbeats to run a standalone worker (M4.3 smoke test).
+    worker_heartbeat_enabled: bool = env_bool("WORKER_HEARTBEAT_ENABLED", True)
+    worker_advertise_host: str = os.getenv("WORKER_ADVERTISE_HOST", "")
 
     # M2: job submission limits and lifetimes.
     max_upload_bytes: int = env_int("MAX_UPLOAD_BYTES", 10 * 1024 * 1024)

@@ -16,7 +16,8 @@ A local-first M.Tech CSE project that is growing into a miniature distributed ma
 - **M4.1 implemented (batch inference only):** `MobileNetV2Classifier.predict_batch` classifies several images in one forward pass, isolating undecodable images, and `TORCH_NUM_THREADS` sets PyTorch's CPU threads once at startup. See [M4.1: batch inference](#m41-batch-inference).
 - **M4.2 implemented (dynamic batching component only):** `DynamicBatcher` (`app/workers/batcher.py`) groups concurrent single-image requests into one `predict_batch` call (flush at 4 images or after 10 ms by default). The M4.3 gRPC worker server uses it. See [M4.2: dynamic batching](#m42-dynamic-batching).
 - **M4.3 complete (gRPC worker server):** a standalone gRPC inference worker (`python -m app.workers.inference_server`) serves `Predict` and `Health` on `127.0.0.1:50051`, feeding requests through the `DynamicBatcher`, and shuts down gracefully. It does not use Redis or RabbitMQ, and nothing calls it yet except the smoke-test client `scripts/grpc_predict_smoke.py`. Its unit and in-process gRPC tests pass, and the manual smoke test against the real MobileNetV2 model passed 5/5 checks; see [M4.3: gRPC worker server](#m43-grpc-worker-server) and [Verified end-to-end behaviour (M4.3)](#verified-end-to-end-behaviour-m43).
-- **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, job scheduler (including its gRPC client to the workers), rate limiting, worker registry, monitoring, autoscaling, containerized API/worker, Kubernetes.
+- **M4.4 implemented (worker registry and heartbeats):** a separate, lightweight WorkerManager process (`python -m app.workers.worker_manager`, `127.0.0.1:50052`) receives a heartbeat from every gRPC inference worker every 3 s and stores it in a Redis worker registry, which classifies each worker as HEALTHY, DRAINING or UNRESPONSIVE. Nothing reads the registry yet; the scheduler (a later M4 step) will use it to pick workers. Verified on the real stack; see [M4.4: worker registry and heartbeats](#m44-worker-registry-and-heartbeats) and [Verified end-to-end behaviour (M4.4)](#verified-end-to-end-behaviour-m44).
+- **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, job scheduler (including its gRPC client to the workers and least-loaded selection), rate limiting, monitoring, autoscaling, containerized API/worker, Kubernetes.
 
 ## Architecture
 
@@ -65,6 +66,7 @@ app/
     job_queue.py             RabbitMQ topology and confirmed publishing
     job_service.py           Job submission and status lookup
     job_recovery.py          Recovery sweep: republish stuck jobs (M3.4)
+    worker_registry.py       Redis registry of gRPC inference workers and their health (M4.4)
   workers/
     job_processor.py         Per-message claim / ACK / retry decisions
     lease_heartbeat.py       Renews a running job's Redis lease (heartbeat)
@@ -72,6 +74,8 @@ app/
     maintenance.py           Maintenance process: runs the recovery sweep periodically
     batcher.py               Dynamic batching: groups concurrent requests for predict_batch (M4.2)
     inference_server.py      gRPC inference worker: Predict/Health and process lifecycle (M4.3)
+    worker_manager.py        WorkerManager process: receives worker heartbeats into the registry (M4.4)
+    worker_heartbeat.py      Heartbeat sender that runs inside each gRPC inference worker (M4.4)
   generated/
     inference_pb2.py         Generated protobuf message classes (do not edit)
     inference_pb2_grpc.py    Generated gRPC stubs and servicer bases (do not edit)
@@ -212,8 +216,8 @@ In M4 a job scheduler will hand jobs to inference workers over gRPC, a fast bina
 - `Inference` (served by each inference worker):
   - `Predict(PredictRequest) → PredictResponse`: classify one image. The request carries the `job_id` and the raw image bytes; the response echoes the `job_id` and lists the predictions (`label`, `score`), best first.
   - `Health(HealthRequest) → HealthResponse`: whether the worker accepts inference traffic (`SERVING`, `NOT_SERVING`; an unset value means not serving).
-- `WorkerManager` (served by the scheduler side):
-  - `Heartbeat(HeartbeatRequest) → HeartbeatResponse`: a worker's periodic liveness and load report (`worker_id`, `active_jobs`, `capacity`); the response says whether it was `accepted`.
+- `WorkerManager` (served by the separate WorkerManager process since M4.4, `app/workers/worker_manager.py`):
+  - `Heartbeat(HeartbeatRequest) → HeartbeatResponse`: a worker's periodic liveness and load report (`worker_id`, `active_jobs`, `capacity`, and since M4.4 `address`: the `host:port` where the worker serves `Inference`); the response says whether it was `accepted`. Adding `address` as a new field number (4) is backward compatible: a heartbeat without it decodes with an empty address.
 
 **Generated files.** `grpc_tools.protoc` turns the contract into Python in `app/generated/`:
 
@@ -316,7 +320,7 @@ caller C ─submit─┘                                                        
 
 **Status: complete.** The unit tests and the in-process gRPC tests pass with a fake model, and the manual smoke test (below) passed 5/5 checks against the real MobileNetV2 model; see [Verified end-to-end behaviour (M4.3)](#verified-end-to-end-behaviour-m43).
 
-In M4 the scheduler will send each job's image to an inference worker over gRPC. M4.3 builds that worker: a separate process that owns the model and a `DynamicBatcher`, and serves the `Inference` service from `proto/inference.proto`. It never reads or writes Redis or RabbitMQ: it only classifies the image it is sent and echoes the `job_id`. The scheduler (later M4 step) will own job state and results. Nothing calls this worker yet except the smoke-test client.
+In M4 the scheduler will send each job's image to an inference worker over gRPC. M4.3 builds that worker: a separate process that owns the model and a `DynamicBatcher`, and serves the `Inference` service from `proto/inference.proto`. It never reads or writes Redis or RabbitMQ: it only classifies the image it is sent and echoes the `job_id`. The scheduler (later M4 step) will own job state and results. Nothing calls this worker yet except the smoke-test client. Since M4.4 the worker also reports itself to the WorkerManager with a heartbeat; see [M4.4](#m44-worker-registry-and-heartbeats).
 
 ```text
 gRPC client ──Predict(job_id, image)──▶ InferenceGrpcServicer ──validate──▶ DynamicBatcher.submit ──▶ predict_batch (worker thread)
@@ -364,7 +368,7 @@ If any step fails (for example the port is already in use), everything already s
 
 **Graceful shutdown** (Ctrl+C or SIGTERM):
 
-1. **Stop accepting:** `Health` turns `NOT_SERVING` and new `Predict` calls get `UNAVAILABLE` at once.
+1. **Stop accepting:** `Health` turns `NOT_SERVING` and new `Predict` calls get `UNAVAILABLE` at once. Since M4.4 the worker then stops its periodic heartbeats and sends one final heartbeat with capacity 0 (DRAINING), bounded by its 2 s deadline.
 2. **Drain:** the gRPC server keeps running for up to `WORKER_SHUTDOWN_GRACE_SECONDS` while calls already in progress finish, with the batcher still working. (Calling gRPC's own `stop(grace)` immediately would leave new calls hanging until their deadline instead of answering `UNAVAILABLE`, so the worker drains first.)
 3. **Stop gRPC** with a short 1 s grace (calls still running after the drain are cancelled), then **close the batcher**: requests still waiting are run, or released after the grace period, so no batcher caller is left waiting.
 4. Log `Inference worker stopped.`
@@ -378,6 +382,15 @@ python -m app.workers.inference_server
 ```
 
 Stop the RabbitMQ worker (`app.workers.inference_worker`) first when testing on this laptop: each process loads its own copy of the model (about 340 MB).
+
+Since M4.4 the worker sends heartbeats by default. Either start the WorkerManager first (see [M4.4](#m44-worker-registry-and-heartbeats); it needs Redis), or, to test the worker alone, turn heartbeats off for that terminal:
+
+```cmd
+set WORKER_HEARTBEAT_ENABLED=false
+python -m app.workers.inference_server
+```
+
+Without a manager and with heartbeats on, the worker still starts and serves normally but logs a throttled warning (at most one every 30 s) that the manager is unreachable.
 
 **Smoke test** (a second Command Prompt, with the worker running):
 
@@ -400,7 +413,84 @@ Exit code 0 means every check passed, 1 that a check failed, 2 that the worker c
 
 - **Plaintext gRPC, no authentication or TLS.** Anyone who can reach the port can call the worker, which is why it listens on `127.0.0.1` by default. Do not bind it to a public address.
 - **A hung inference thread cannot be forcibly terminated.** Python cannot stop a thread that is already running. After shutdown has given up on it, its result is discarded, but the process only exits once the thread finishes; a truly hung inference requires killing the process.
-- **Not connected to the job pipeline yet:** the scheduler that will call this worker for RabbitMQ jobs, and the worker registry and heartbeats, are later M4 steps.
+- **Not connected to the job pipeline yet:** the scheduler that will call this worker for RabbitMQ jobs is a later M4 step. The worker registry and heartbeats were added in M4.4.
+
+## M4.4: worker registry and heartbeats
+
+**Status: implemented and verified on the real stack** (see [Verified end-to-end behaviour (M4.4)](#verified-end-to-end-behaviour-m44)). Nothing reads the registry yet: the scheduler (a later M4 step) will use it to find healthy workers and pick the least loaded one.
+
+The scheduler will need to know which gRPC inference workers exist, where they listen and how busy they are. M4.4 adds three pieces:
+
+- **Worker registry** (`app/services/worker_registry.py`, `WorkerRegistry`): stores each worker's latest report in Redis (worker ID, address, active jobs, capacity, state, time of registration and of the last heartbeat) and classifies its health. Each heartbeat is written by one atomic Lua script, and all times come from Redis' own clock.
+- **WorkerManager** (`app/workers/worker_manager.py`): a separate, small process serving the `WorkerManager.Heartbeat` RPC on `127.0.0.1:50052`. It validates each heartbeat and stores it in the registry. It loads no model and no PyTorch, and never connects to RabbitMQ.
+- **Heartbeat sender** (`app/workers/worker_heartbeat.py`, `WorkerHeartbeatSender`): runs inside each gRPC inference worker. Once the worker is serving, it sends a heartbeat at once and then every 3 s, with:
+  - a worker ID that is new for every process start (`<hostname>-<pid>-<8 random hex digits>`);
+  - the worker's real address, including the real port when port 0 was used;
+  - `active_jobs`: the number of `Predict` calls in progress at that moment;
+  - `capacity`: `WORKER_MAX_CONCURRENT_RPCS` (16 by default), or 0 when shutting down.
+
+```text
+gRPC inference worker ──Heartbeat(worker_id, address, active_jobs, capacity) every 3 s──▶ WorkerManager ──Lua──▶ Redis registry
+                                                                                                         (scheduler reads it later)
+```
+
+**Worker health** (decided from the last heartbeat's age on the Redis clock):
+
+| Health | Meaning |
+|---|---|
+| `HEALTHY` | last heartbeat at most 10 s old, capacity above 0: can take new work |
+| `DRAINING` | last heartbeat at most 10 s old, capacity 0: shutting down, finishing its calls, takes no new work |
+| `UNRESPONSIVE` | last heartbeat more than 10 s old: crashed, hung, cut off, or the manager is down |
+
+A record disappears 30 s after its last heartbeat. A heartbeat for a worker ID that is still live at a different address is refused (`accepted=False`); a new worker ID reporting an address that another ID owns replaces the old record (a restarted worker on the same port). Details are in [docs/architecture.md](docs/architecture.md) §13.
+
+**Heartbeat RPC status codes** (WorkerManager):
+
+| Outcome | Response |
+|---|---|
+| heartbeat stored (new or updated record) | `accepted=True` |
+| worker ID already live at another address | `accepted=False` |
+| invalid worker ID, address or load | `INVALID_ARGUMENT` |
+| Redis unreachable or failing, or manager shutting down | `UNAVAILABLE` |
+| any unexpected error | `INTERNAL` (generic message; details only in the manager log) |
+
+**When the manager or Redis is unavailable,** the worker keeps starting and serving inference normally: heartbeats never block or stop it. Failed heartbeats are retried every 3 s and logged as a throttled warning, at most one every 30 s with a count of suppressed warnings, for example `Heartbeat to worker manager 127.0.0.1:50052 failed: gRPC UNAVAILABLE (manager unreachable or not serving); inference continues, retrying every 3 s.` When heartbeats succeed again, the worker logs `Worker manager reachable again after N failed heartbeat(s).` Meanwhile its registry record goes UNRESPONSIVE after 10 s and disappears after 30 s, so the worker cannot be discovered through the registry until the manager is back.
+
+**Configuration** (optional, in `.env`; defaults shown):
+
+| Variable | Default | Used by | Meaning |
+|---|---|---|---|
+| `WORKER_MANAGER_HOST` | `127.0.0.1` | manager and workers | Address the manager binds, and the host workers dial |
+| `WORKER_MANAGER_PORT` | `50052` | manager and workers | Manager port |
+| `WORKER_MANAGER_SHUTDOWN_GRACE_SECONDS` | `5` | manager | How long shutdown waits for heartbeats in progress |
+| `WORKER_HEARTBEAT_INTERVAL_SECONDS` | `3` | manager and workers | Time between heartbeats |
+| `WORKER_HEARTBEAT_TIMEOUT_SECONDS` | `10` | manager | Heartbeat age after which a worker is UNRESPONSIVE; must be more than twice the interval. The record TTL is 3 × this (30 s) |
+| `WORKER_HEARTBEAT_ENABLED` | `true` | workers | Set `false` to run a worker without a manager |
+| `WORKER_ADVERTISE_HOST` | empty | workers | Host the worker reports in its address; empty means `WORKER_GRPC_HOST`. Required if the worker binds a wildcard such as `0.0.0.0` |
+
+Each heartbeat RPC has a deadline of 80 % of the interval, at most 2 s. Invalid values stop the process at startup with one clear error line (for a worker, before the model loads).
+
+**Run it** (each in its own Command Prompt, virtual environment active; Redis must be running for the manager):
+
+```cmd
+python -m app.workers.worker_manager
+python -m app.workers.inference_server
+```
+
+The manager logs `Worker manager serving on 127.0.0.1:50052`; the worker logs `Sending heartbeats as <worker_id> (address 127.0.0.1:50051, capacity 16) to 127.0.0.1:50052 every 3 s.` Ctrl+C stops either one gracefully. A stopping worker first reports DRAINING; a stopping manager answers new heartbeats with `UNAVAILABLE`, lets heartbeats in progress finish (up to 5 s), then closes its Redis connection.
+
+**Limitations** (details in [docs/architecture.md](docs/architecture.md) §13.7):
+
+- **The manager is a single point of failure.** If it is down, every record expires and no worker can be discovered, although the workers keep serving. It keeps no state of its own, so restarting it restores the registry within one heartbeat; a second instance is also safe, because the registry script is atomic.
+- **Plaintext gRPC without authentication,** like the inference worker. Anything that can reach port 50052 can register or replace a worker, which is why it listens on `127.0.0.1` by default.
+- **Address takeover trusts the reported address.** Two misconfigured live workers reporting the same address would keep replacing each other's record.
+- **Redis Cluster is not supported:** the heartbeat script builds other workers' key names itself.
+- **A long drain shows UNRESPONSIVE.** After its final DRAINING heartbeat a stopping worker sends no more, so if finishing its calls takes longer than 10 s, its record shows UNRESPONSIVE until it expires.
+- **A slow manager can delay worker shutdown** by up to the 2 s heartbeat deadline, because the DRAINING heartbeat is sent before the drain.
+- **Worker and manager timing are not cross-checked.** Both read the same `.env`, but nothing stops a worker's interval from being too long for the manager's timeout, which would make its health flip between HEALTHY and UNRESPONSIVE.
+- **A manager bound to a wildcard address cannot be dialled:** workers dial `WORKER_MANAGER_HOST` itself, so it must be a concrete host such as `127.0.0.1`.
+- **On Windows a stopped manager can be reported as `UNAVAILABLE` or `DEADLINE_EXCEEDED`:** Windows takes about 2 s to refuse a connection to a closed port, about the same as the 2 s heartbeat deadline. Both messages are accurate.
+- **A hung inference thread still looks HEALTHY:** heartbeats run on the event loop, which keeps running. Only `active_jobs` staying high shows it.
 
 ## Requirements
 
@@ -430,7 +520,7 @@ Create your local `.env` from the template and replace the placeholder passwords
 copy .env.example .env
 ```
 
-`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (PyTorch threads, dynamic batching limits, gRPC worker server address, concurrency and shutdown grace, upload limit, TTL, attempts, lease, heartbeat interval, processing cap, hosts, queue names, retry and busy delays, recovery sweep) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized.
+`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (PyTorch threads, dynamic batching limits, gRPC worker server address, concurrency and shutdown grace, WorkerManager address and shutdown grace, worker heartbeat interval, timeout, on/off switch and advertised host, upload limit, TTL, attempts, lease, heartbeat interval, processing cap, hosts, queue names, retry and busy delays, recovery sweep) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized.
 
 ## Run the platform
 
@@ -556,6 +646,23 @@ Manual verification of the gRPC worker with the real MobileNetV2 model on the de
 3. **Dynamic batching:** the worker log (`Running batch of N image(s).`) showed batches of 2 and 4 images during the concurrent check, as well as single-image batches.
 4. **Graceful shutdown** of the real worker was verified separately.
 
+## Verified end-to-end behaviour (M4.4)
+
+Isolated real-stack verification on the development laptop (Windows) on 2026-12-23. These are functional checks, not performance measurements. The WorkerManager and the real MobileNetV2 gRPC worker ran as separate processes in their own terminals. The manager used Redis database 15 (development data is in database 0, which was not touched), and a read-only observer script printed the registry once a second. Additional workers were a test harness that runs a toy `Inference` service with the real `WorkerHeartbeatSender`, so no second model was loaded. RabbitMQ was not involved, and no application code was changed for the tests. All times below are from the observer and are accurate to about 1 s.
+
+- **Registration:** the real worker registered `HEALTHY` at `127.0.0.1:50051` with capacity 16, and its heartbeats arrived every 3 s.
+- **Real model under load:** the M4.3 smoke test (`scripts\grpc_predict_smoke.py`) passed 5/5 against the registered worker. A heartbeat sent during the test reported `active_jobs=1`, the next one 0, and the worker stayed `HEALTHY`. (Batch-size log lines were not captured during this run.)
+- **A second, independent worker:** a fake worker registered `HEALTHY` at its own OS-assigned port with capacity 4, as a separate record; the real worker's record was unchanged.
+- **Active-job reporting:** two concurrent 8 s calls to the fake worker were reported as `active=2` by two heartbeats in a row, then `active=0` after the calls finished. Both calls succeeded with their own `job_id`.
+- **Graceful shutdown (fake worker):** stopped while two calls were running, it reported `DRAINING` with `active=2` and capacity 0, both calls completed successfully, and the process exited cleanly. Its record became `UNRESPONSIVE` about 10.6 s after its last heartbeat and disappeared about 30.4 s after it.
+- **Abrupt crash (fake worker, force-killed):** no `DRAINING` stage; the record went from `HEALTHY` straight to `UNRESPONSIVE` about 10.7 s after the last heartbeat (8.2 s after the kill) and disappeared about 29.4 s after the last heartbeat (26.9 s after the kill).
+- **Restart:** every new worker process registered with a fresh worker ID; expired IDs never reappeared.
+- **Address takeover (port 50061):** a fake worker on a fixed port was stopped (its record showed `DRAINING`), and a new fake worker was started on the same port within a few seconds. Its first heartbeat registered the new ID, and the old record disappeared in the same observer tick, about 27 s before its TTL would have removed it. Exactly one record owned the address afterwards. This was confirmed by the observer's events; the manager's `took over address` log line appeared in the manager terminal but was not saved, so its exact text is not reproduced here.
+- **Manager outage:** with the manager stopped, all three registered workers' records became `UNRESPONSIVE` and then disappeared, while every worker kept running and serving. The fake workers logged throttled warnings (one per 30 s, with a count of suppressed ones).
+- Afterwards Redis database 15 was empty again (every record expired through its TTL; nothing was deleted), database 0 was still empty, and the existing DLQ message was untouched.
+
+Not shown by these runs: the **real** worker's own `DRAINING` heartbeat on Ctrl+C was not observed, because the manager had already been stopped when the real worker was stopped. The same code path was observed with the fake workers (which use the real sender) and is covered by automated end-to-end tests.
+
 ## Known limitations
 
 - **Crash recovery waits for the lease:** a job held by a crashed worker is retried once its 30 s lease expires, about 30–35 s including the 5 s re-check delay.
@@ -571,5 +678,6 @@ Manual verification of the gRPC worker with the real MobileNetV2 model on the de
 - **Orphaned images:** an image file can be left behind after some crash sequences. No cleanup task exists yet.
 - **Backlogs longer than the TTL** lose jobs: an expired record makes the worker drop the message, and `GET` returns 404.
 - **Single machine only:** image sharing uses a local folder; multiple hosts would need shared network storage.
-- **The gRPC worker has no TLS or authentication** (M4.3): it listens on `127.0.0.1` by default and must not be exposed on a network.
+- **The gRPC worker has no TLS or authentication** (M4.3): it listens on `127.0.0.1` by default and must not be exposed on a network. The same applies to the WorkerManager (M4.4).
+- **Worker discovery depends on the WorkerManager** (M4.4): while it is down, registry records expire and no worker can be discovered, although workers keep serving. Other M4.4 limitations are listed in [M4.4](#m44-worker-registry-and-heartbeats).
 - **`/health` is liveness only;** it does not report Redis or RabbitMQ status.

@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the platform as implemented through M3.4: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, delayed retries through RabbitMQ delay queues from M3.2, lease renewal (heartbeats) for running jobs from M3.3, and recovery of stuck jobs by a separate maintenance process from M3.4. It also covers the gRPC contract added in M4.0 (section 9) and batch inference added in M4.1 (section 10), the dynamic batcher added in M4.2 (section 11), and the gRPC inference worker server added in M4.3 (section 12), which uses the batcher. The job pipeline (API, RabbitMQ worker, maintenance) does not use any M4 component yet.
+This document describes the platform as implemented through M3.4: the synchronous inference path from M1, the asynchronous job pipeline from M2, dead-lettering of failed messages from M3.1, delayed retries through RabbitMQ delay queues from M3.2, lease renewal (heartbeats) for running jobs from M3.3, and recovery of stuck jobs by a separate maintenance process from M3.4. It also covers the gRPC contract added in M4.0 (section 9) and batch inference added in M4.1 (section 10), the dynamic batcher added in M4.2 (section 11), the gRPC inference worker server added in M4.3 (section 12), which uses the batcher, and the worker registry, WorkerManager process and worker heartbeats added in M4.4 (section 13). The job pipeline (API, RabbitMQ worker, maintenance) does not use any M4 component yet.
 
 ## 1. Components
 
@@ -8,7 +8,9 @@ This document describes the platform as implemented through M3.4: the synchronou
 |---|---|---|
 | FastAPI app (`app/main.py`) | `python -m uvicorn app.main:app` | HTTP API: health, synchronous prediction, job submission and status |
 | Inference worker (`app/workers/`) | `python -m app.workers.inference_worker` | Consumes job messages, runs MobileNetV2, stores results |
-| Redis 7 | Docker Compose | Job records (status, attempts, lease, result) with TTL |
+| gRPC inference worker (M4.3) | `python -m app.workers.inference_server` | Serves `Predict`/`Health` over gRPC with dynamic batching; sends heartbeats to the WorkerManager (section 12) |
+| WorkerManager (M4.4) | `python -m app.workers.worker_manager` | Receives worker heartbeats over gRPC and stores them in the Redis worker registry (section 13) |
+| Redis 7 | Docker Compose | Job records (status, attempts, lease, result) with TTL; worker registry (M4.4) |
 | RabbitMQ 4 | Docker Compose | Durable job queue with publisher confirms and manual ACK; dead-letter queue for failed messages; delay queues for retries |
 | `data/images/` | Local folder | Uploaded job images shared by API and worker |
 
@@ -93,6 +95,8 @@ Key `job:<job_id>`, one hash:
 | `recovered_at`, `recovery_count` | Internal (M3.4, never returned by the API): Redis-clock time of the last recovery mark and how many times the job was marked (4.9) |
 
 Every write sets the TTL (`JOB_TTL_SECONDS`, default 3600) in the same atomic step, and worker transitions never recreate an expired key. This matters because Redis runs with `maxmemory 128mb` and `noeviction`: a key without a TTL would never disappear.
+
+**Redis client: one attempt per call.** `create_redis_client` (shared by the API, the RabbitMQ worker, the maintenance process and the WorkerManager) disables redis-py's client-side retries (`retry=Retry(NoBackoff(), 0)`). redis-py 8 would otherwise retry a failed connection or command 10 times with backoff, which took about 27 s to fail on Windows when Redis was down; now a call fails within about `REDIS_TIMEOUT_SECONDS`. It also prevents a Lua write whose reply timed out from being sent again and possibly applied twice. Every caller already retries at a higher level (worker requeue delay, lease heartbeat and sweep intervals, heartbeat interval, API 503). (Committed separately as `4f32dca`.)
 
 ### 4.4 Worker and ACK rules
 
@@ -307,12 +311,15 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - `app/workers/inference_worker.py`: consumer loop, prefetch, carrying out ACK/DELAY/REQUEUE/REJECT (including the DELAY fallback), reconnects, entry point.
 - `app/services/job_recovery.py`: `JobRecoverySweep` (SCAN, atomic mark, confirmed republish, sweep limits) and `RecoverySettings` (4.10).
 - `app/workers/maintenance.py`: maintenance entry point: builds store, publisher and sweep from settings, sweeps periodically, graceful shutdown (4.10).
-- `proto/inference.proto`, `app/generated/`: the M4 gRPC contract and the code generated from it (section 9); the `Inference` service is served by the M4.3 worker, `WorkerManager` is not implemented yet.
+- `proto/inference.proto`, `app/generated/`: the M4 gRPC contract and the code generated from it (section 9); the `Inference` service is served by the M4.3 worker, `WorkerManager` by the M4.4 WorkerManager process.
 - `app/models/`, `app/services/image_preprocessing.py`, `app/services/inference_service.py`: M1 inference code, reused unchanged by the worker; M4.1 adds `predict_batch`, `BatchItemResult` and `configure_torch_threads` (section 10).
 - `app/workers/batcher.py`: `DynamicBatcher` and `BatcherSettings`, the time-windowed request collector for batch inference (section 11); used by the gRPC worker server.
 - `app/workers/inference_server.py`: the gRPC inference worker (section 12): `InferenceGrpcServicer` (`Predict`, `Health`), `GrpcServerSettings`, server construction, startup and graceful shutdown, entry point.
 - `app/core/grpc_options.py`: `grpc_message_options`, the matching send/receive message limits for the worker and its clients, without importing torch (section 12).
 - `scripts/grpc_predict_smoke.py`: manual smoke-test client for a running worker (section 12).
+- `app/services/worker_registry.py`: `WorkerRegistry` (atomic heartbeat script, listing and lookup), `RegistrySettings`, `classify` and the heartbeat validation rules (section 13).
+- `app/workers/worker_manager.py`: the WorkerManager process (section 13): `WorkerManagerServicer` (`Heartbeat`), `ManagerServerSettings`, server construction, startup and graceful shutdown, entry point.
+- `app/workers/worker_heartbeat.py`: `WorkerHeartbeatSender` and `HeartbeatSenderSettings`, worker ID generation and the advertised address; runs inside the gRPC inference worker (section 13).
 
 ## 6. Infrastructure (`docker-compose.yml`)
 
@@ -332,7 +339,8 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - Stuck-job recovery is implemented as a periodic recovery sweep in a separate maintenance process (M3.4, 4.10); recovery exhaustion is not.
 - The gRPC contract for scheduler-to-worker communication is defined (M4.0, section 9).
 - Batch inference on a stacked tensor, the model half of the PDF's dynamic batching, is implemented (M4.1, section 10), and so is the time-windowed collector (M4.2, section 11). Both run inside the gRPC inference worker (M4.3, section 12), which is not yet connected to the job pipeline.
-- Not yet implemented: rate limiter, job scheduler (and its gRPC client to the workers), worker registry, recovery exhaustion, orphaned-image cleanup, Prometheus metrics, autoscaling.
+- The PDF's worker registry and worker heartbeats are implemented as a Redis registry fed by a separate WorkerManager process (M4.4, section 13); least-loaded selection is left to the scheduler.
+- Not yet implemented: rate limiter, job scheduler (and its gRPC client to the workers and least-loaded selection), recovery exhaustion, orphaned-image cleanup, Prometheus metrics, autoscaling.
 
 ## 8. Known limitations
 
@@ -351,7 +359,8 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 8. A queue backlog longer than the TTL drops jobs (expired record → message discarded → 404).
 9. Shared storage is a local folder, so API and workers must run on the same machine (a shared Docker volume is planned when they are containerized).
 10. `/health` reports process liveness only, not Redis/RabbitMQ readiness.
-11. The gRPC inference worker (section 12) uses plaintext gRPC without authentication; it listens on `127.0.0.1` by default.
+11. The gRPC inference worker (section 12) and the WorkerManager (section 13) use plaintext gRPC without authentication; both listen on `127.0.0.1` by default.
+12. Worker discovery depends on the WorkerManager: while it is down, registry records expire although workers keep serving. The other worker-registry limitations are in section 13.7.
 
 ## 9. gRPC contract (M4.0)
 
@@ -361,7 +370,7 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 |---|---|---|---|
 | `Inference` (worker) | `Predict` | `PredictRequest{job_id, image}` → `PredictResponse{job_id, predictions[label, score]}` | Classify one image; the worker's dynamic batcher (M4.2, section 11) groups concurrent calls |
 | `Inference` (worker) | `Health` | `HealthRequest{}` → `HealthResponse{status}` | `SERVING` / `NOT_SERVING`; the default value 0 (`SERVING_STATUS_UNSPECIFIED`) means not serving |
-| `WorkerManager` (scheduler side) | `Heartbeat` | `HeartbeatRequest{worker_id, active_jobs, capacity}` → `HeartbeatResponse{accepted}` | Worker liveness and load reports for least-loaded selection |
+| `WorkerManager` (WorkerManager process, M4.4) | `Heartbeat` | `HeartbeatRequest{worker_id, active_jobs, capacity, address}` → `HeartbeatResponse{accepted}` (`address` = field 4, added in M4.4) | Worker liveness and load reports for least-loaded selection |
 
 All methods are unary. Types: `job_id` and `worker_id` are strings (the job UUID in canonical form), `image` holds the raw uploaded bytes, `score` is a `double`, and the load counts are `uint32`, so negative values cannot be sent.
 
@@ -369,7 +378,7 @@ This worker heartbeat (worker liveness, `WorkerManager.Heartbeat`) is separate f
 
 `app/generated/inference_pb2.py` (messages) and `inference_pb2_grpc.py` (stubs, servicer bases, `add_*Servicer_to_server`) are produced by `grpc_tools.protoc` with the virtual path `app/generated=proto`, so they use package imports. They are never edited by hand; `tests/test_grpc_contract.py` checks the contract and fails if they differ from a fresh generation. Dependencies: `grpcio` and `protobuf` at run time, `grpcio-tools` for generation.
 
-Open points for later M4 steps: the 10 MB upload limit is above gRPC's default 4 MB message limit, so the server and client must raise their message size limits; a worker's gRPC address will be needed for registration (adding a field with a new number keeps the contract compatible).
+Both open points from M4.0 have since been resolved: the 10 MB upload limit is above gRPC's default 4 MB message limit, so the M4.3 server and its clients raise their message size limits (section 12.3); and M4.4 added the worker's gRPC address to `HeartbeatRequest` as the new field `address = 4`, which keeps the contract backward compatible (section 13).
 
 ## 10. Batch inference (M4.1)
 
@@ -413,7 +422,7 @@ Design points:
 
 **Status: complete.** Unit tests and in-process gRPC tests (fake model) pass. A manual run with the real MobileNetV2 model on `127.0.0.1:50051` passed all 5 smoke checks (section 12.5), the worker log showed dynamic batches of 2 and 4 images as well as single-image batches, and graceful shutdown was verified separately. No performance figures were recorded.
 
-`app/workers/inference_server.py` turns the batcher into a separate worker process, `python -m app.workers.inference_server`, serving the `Inference` service of section 9. The worker owns the model and its `DynamicBatcher`. It never reads or writes Redis or RabbitMQ: it classifies the image it is sent and echoes the `job_id`. In the M4 design the scheduler keeps ownership of job state, leases and results; the scheduler, worker registry and heartbeats are later steps, so nothing but the smoke-test client calls this worker yet.
+`app/workers/inference_server.py` turns the batcher into a separate worker process, `python -m app.workers.inference_server`, serving the `Inference` service of section 9. The worker owns the model and its `DynamicBatcher`. It never reads or writes Redis or RabbitMQ: it classifies the image it is sent and echoes the `job_id`. In the M4 design the scheduler keeps ownership of job state, leases and results. The scheduler is a later step, so nothing but the smoke-test client calls this worker yet; since M4.4 the worker reports itself to the WorkerManager with heartbeats (section 13).
 
 ```text
 client ──Predict(job_id, image)──▶ InferenceGrpcServicer.Predict
@@ -456,12 +465,12 @@ Startup (`run_inference_server`, `start_worker_server`): validate settings (an i
 
 Graceful shutdown (`stop_worker_server`, on SIGINT/SIGTERM through the maintenance process's `install_stop_handlers`):
 
-1. `begin_shutdown`: `Health` → `NOT_SERVING`, new `Predict` → `UNAVAILABLE`. The gRPC server keeps running so those answers are sent at once.
+1. `begin_shutdown`: `Health` → `NOT_SERVING`, new `Predict` → `UNAVAILABLE`. The gRPC server keeps running so those answers are sent at once. Since M4.4 the heartbeat sender's `drain()` then stops periodic heartbeats and sends one final heartbeat with capacity 0 (section 13.5).
 2. **Drain**: wait up to `WORKER_SHUTDOWN_GRACE_SECONDS` for in-flight calls to finish, with the batcher still running them. (A probe showed that during gRPC's own `stop(grace)` new calls are neither accepted nor rejected and hang until their deadline, which is why the worker drains before stopping gRPC.)
 3. `server.stop(1 s)`: calls still running are cancelled.
-4. `batcher.close(timeout=grace)`: waiting requests are flushed; any left after the timeout get `BatcherClosedError`.
+4. `batcher.close(timeout=grace)`: waiting requests are flushed; any left after the timeout get `BatcherClosedError`. The heartbeat channel is then closed.
 
-Shutdown therefore takes at most about 2 × grace + 1 s (about 21 s by default) when calls hang.
+Shutdown therefore takes at most about 2 × grace + 1 s (about 21 s by default) when calls hang, plus up to the 2 s heartbeat deadline if the WorkerManager is slow to answer the final heartbeat.
 
 ### 12.5 Smoke-test client
 
@@ -473,4 +482,113 @@ Shutdown therefore takes at most about 2 × grace + 1 s (about 21 s by default) 
 - Python cannot forcibly terminate an inference thread that is already running. After a forced shutdown its result is discarded, but the process exits only when the thread ends; a hung inference requires killing the process.
 - One batch runs at a time per worker, and only one worker process exists until the multi-worker steps.
 - The worker imports `app.workers.maintenance` to reuse its signal handling, which also imports the Redis and RabbitMQ client libraries; it never connects to them.
-- Not connected to the job pipeline yet: the scheduler, worker registry and `WorkerManager.Heartbeat` are later M4 steps.
+- Not connected to the job pipeline yet: the scheduler is a later M4 step. The worker registry and `WorkerManager.Heartbeat` were added in M4.4 (section 13).
+
+## 13. Worker registry and heartbeats (M4.4)
+
+**Status: implemented and verified on the real stack** (README, "Verified end-to-end behaviour (M4.4)"). Nothing reads the registry yet; the scheduler (later M4 step) will use `list_healthy` to choose a worker.
+
+```text
+gRPC inference worker (inference_server.py)
+  WorkerHeartbeatSender ──Heartbeat{worker_id, address, active_jobs, capacity} every 3 s──▶ WorkerManager (worker_manager.py, 127.0.0.1:50052)
+                                                                                              │ validate ──✗──▶ INVALID_ARGUMENT
+                                                                                              ▼
+                                                                                         WorkerRegistry.record_heartbeat ──one Lua script──▶ Redis
+```
+
+The worker never writes Redis itself: only the manager does, through `WorkerRegistry`. This keeps the worker free of Redis settings and leaves one writer per heartbeat.
+
+### 13.1 Redis layout and timing
+
+| Key | Type | Contents |
+|---|---|---|
+| `worker:{worker_id}` | hash, TTL | `worker_id`, `address`, `active_jobs`, `capacity`, `state` (`active` / `draining`), `registered_at_ms`, `last_heartbeat_ms` |
+| `workers:index` | sorted set, TTL | member `worker_id`, score `last_heartbeat_ms`; lists workers without SCAN |
+| `worker_address:{address}` | string, TTL | the `worker_id` that currently owns that `host:port` |
+
+| Setting | Default | Source |
+|---|---|---|
+| Heartbeat interval | 3 s | `WORKER_HEARTBEAT_INTERVAL_SECONDS` (measured from the start of one heartbeat to the next) |
+| Heartbeat RPC deadline | 2 s | derived: 80 % of the interval, at most 2 s |
+| Healthy timeout | 10 s | `WORKER_HEARTBEAT_TIMEOUT_SECONDS`; must be more than 2 × the interval, so one lost heartbeat does not make a worker UNRESPONSIVE |
+| Record TTL | 30 s | derived: 3 × the healthy timeout; refreshed on all three keys by every heartbeat |
+
+All timestamps come from Redis `TIME` inside the scripts, so the manager, the registry readers and any number of hosts agree on how old a heartbeat is. Index entries older than the TTL are removed by later heartbeats, and readers skip index entries whose hash has already expired.
+
+### 13.2 Health classification
+
+`classify` uses the record and the Redis time of the read:
+
+| Health | Rule |
+|---|---|
+| `UNRESPONSIVE` | `now − last_heartbeat_ms > healthy timeout` (checked first) |
+| `DRAINING` | fresh, and `capacity = 0` or `state = draining` |
+| `HEALTHY` | fresh, and `capacity > 0` |
+
+`list_healthy` returns only HEALTHY workers. A heartbeat with `active_jobs > capacity` is refused as invalid, except when capacity is 0: a draining worker can still be finishing more calls than its (now zero) capacity.
+
+### 13.3 One atomic heartbeat script
+
+`_HEARTBEAT_SCRIPT` runs the whole update as one Lua call, so concurrent heartbeats, two manager instances or a takeover can never leave half-written state:
+
+1. **Duplicate worker ID.** If `worker:{id}` exists with a *different* address and its last heartbeat is at most the healthy timeout old, the heartbeat is refused (`DUPLICATE_ID`; the manager answers `accepted=False` and logs a warning). Worker IDs are unique per process start, so this means a misconfiguration. If that old record is stale, it is replaced: its old address key is released (only if this ID still owns it) and the record starts afresh.
+2. **Address takeover.** If `worker_address:{address}` belongs to another ID whose record still has this address (or no longer exists), that record and its index entry are deleted. Only one process can bind a port, so the newer ID is the live one (typically a worker restarted on the same port). The manager logs `Worker <new> took over address <address> from <old>.`
+3. **Write.** The hash is written (keeping `registered_at_ms` for an existing ID), and all three keys get the record TTL; the index is pruned.
+
+The result is `REGISTERED`, `UPDATED` or `DUPLICATE_ID`. Reading (`list_workers`, `list_healthy`, `get`) uses separate read-only scripts that also return the Redis time.
+
+### 13.4 WorkerManager
+
+`python -m app.workers.worker_manager` serves only `WorkerManager.Heartbeat`. It imports no PyTorch, torchvision or FastAPI and opens no RabbitMQ connection.
+
+- **Validation** (before Redis): `worker_id` 1–128 characters from `[A-Za-z0-9._:-]`; `address` a `host:port` with a port 1–65535, no spaces, no wildcard host (`0.0.0.0`, `::`) and IPv6 in brackets; `active_jobs` and `capacity` as in 13.2. Invalid → `INVALID_ARGUMENT` with the registry's fixed message.
+- **Status mapping:** stored → `accepted=True`; duplicate ID → `accepted=False`; Redis unreachable or failing → `UNAVAILABLE`; shutting down → `UNAVAILABLE`; anything else → `INTERNAL` with a generic message (traceback only in the log). Messages are limited to 64 KiB and concurrent RPCs to 64.
+- **Startup:** validate `ManagerServerSettings` and `RegistrySettings` (an invalid value exits with code 1 before anything starts) → create the registry on the shared Redis client, which connects lazily, so the manager starts even while Redis is down and answers `UNAVAILABLE` until it is back → build, bind (a bind failure exits with code 1) and start the gRPC server → log `Worker manager serving on …`.
+- **Graceful shutdown** (SIGINT/SIGTERM, through the same `install_stop_handlers` as the maintenance process): new heartbeats get `UNAVAILABLE` → heartbeats in progress get up to `WORKER_MANAGER_SHUTDOWN_GRACE_SECONDS` (5 s) → gRPC stops with a 1 s grace → the Redis client is closed.
+
+### 13.5 Heartbeat sender inside the inference worker
+
+`run_inference_server` validates `HeartbeatSenderSettings` before the model loads (a wildcard bind host without `WORKER_ADVERTISE_HOST` stops startup with a clear message). After the gRPC server is serving and its real port is known, it creates and starts a `WorkerHeartbeatSender` with:
+
+- `worker_id` = `<hostname>-<pid>-<8 random hex digits>` (the hostname is reduced to `[A-Za-z0-9._-]`, at most 64 characters), new for every process start;
+- `address` = `WORKER_ADVERTISE_HOST` (or `WORKER_GRPC_HOST`) plus the real port;
+- `active_jobs` read from the servicer's in-flight `Predict` count at each heartbeat;
+- `capacity` = `WORKER_MAX_CONCURRENT_RPCS`.
+
+The first heartbeat is sent at once, then one every interval. A lock prevents overlapping calls, and each call has the 2 s deadline. Failures never raise into the worker: they are counted and logged as one warning per 30 s with a suppressed count, with a reason from `describe_rpc_failure` (`gRPC UNAVAILABLE (manager unreachable or not serving)`, `gRPC DEADLINE_EXCEEDED (no reply within the 2.0 s RPC deadline)`, or `gRPC <code>`). A refused duplicate and an exception from the `active_jobs` callback are reported the same way; in the latter case that heartbeat is skipped rather than sent with a guessed load. Recovery is logged once. `WORKER_HEARTBEAT_ENABLED=false` creates no sender.
+
+**Graceful draining sequence** (`stop_worker_server`):
+
+1. `begin_shutdown`: `Health` → `NOT_SERVING`, new `Predict` → `UNAVAILABLE`.
+2. `heartbeat.drain()`: the periodic loop is cancelled and one final heartbeat is sent with capacity 0 and the current `active_jobs`; the registry then shows DRAINING, so the scheduler will not send new work. Best effort, bounded by the deadline.
+3. In-flight `Predict` calls drain (up to `WORKER_SHUTDOWN_GRACE_SECONDS`), gRPC stops, the batcher closes (section 12.4).
+4. `heartbeat.close()` closes the channel (also on every error path).
+
+No further heartbeats follow the DRAINING one, so the record goes UNRESPONSIVE 10 s later and expires 30 s after it.
+
+### 13.6 Failures
+
+| Situation | Worker | Registry |
+|---|---|---|
+| WorkerManager down or unreachable | keeps starting and serving; heartbeats fail, are retried every 3 s and logged with throttling | records go UNRESPONSIVE after 10 s and expire after 30 s; nothing is discoverable until the manager is back, then each worker re-registers within one heartbeat |
+| Redis down (manager running) | same as above (the manager answers `UNAVAILABLE` within about `REDIS_TIMEOUT_SECONDS`) | no writes; existing records age out the same way |
+| Worker crashes | — | no DRAINING stage: HEALTHY → UNRESPONSIVE 10 s after the last heartbeat → gone after 30 s |
+| Worker restarts on the same port | new worker ID | the new ID's first heartbeat replaces the old record at once (takeover) |
+| Worker shuts down gracefully | final heartbeat with capacity 0 | DRAINING → UNRESPONSIVE → gone |
+| Manager shuts down gracefully | as "manager down" | heartbeats in progress are completed or answered `UNAVAILABLE` |
+
+On Windows, a connection to a closed local port takes about 2 s to be refused, about the same as the heartbeat deadline, so a stopped manager can appear in worker logs as either `UNAVAILABLE` or `DEADLINE_EXCEEDED`.
+
+### 13.7 Limitations
+
+- **Single point of failure:** discovery depends on the WorkerManager. It is stateless (a restart restores the registry within one heartbeat), and a second instance is safe because the heartbeat script is atomic, but nothing starts or monitors it automatically.
+- **No authentication:** plaintext gRPC; anything that can reach the manager port can register, update or replace workers. It listens on `127.0.0.1` by default.
+- **Takeover trusts the reported address.** Two misconfigured live workers reporting the same address replace each other's record on every heartbeat (each takeover is logged).
+- **No Redis Cluster:** the heartbeat script derives other workers' key names inside Lua, which Redis Cluster does not allow; fine for the single Redis used here.
+- **Long drains show UNRESPONSIVE:** with the default 10 s shutdown grace equal to the 10 s healthy timeout, a worker still finishing calls after 10 s appears UNRESPONSIVE until it exits. Either way the scheduler will not choose it.
+- **A slow manager delays worker shutdown** by up to the 2 s deadline, because the DRAINING heartbeat precedes the drain.
+- **Timing is not cross-checked:** the manager validates its interval and timeout, and the worker its interval and deadline, but neither checks that the worker's interval suits the manager's timeout. Both normally read the same `.env`.
+- **Wildcard manager binding is not supported:** workers dial `WORKER_MANAGER_HOST` as given, so binding the manager to `0.0.0.0` would make workers dial `0.0.0.0`.
+- **A hung inference thread is not detected:** the event loop keeps sending heartbeats, so the worker stays HEALTHY; only `active_jobs` staying high shows it.
+- **Heartbeats are 3 s snapshots:** short bursts between two heartbeats are not visible in `active_jobs`.
+- The manager and the inference worker import `app.workers.maintenance` for `install_stop_handlers`, which also imports the Redis and RabbitMQ client libraries; the inference worker never connects to them, and the manager connects only to Redis.

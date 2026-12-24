@@ -22,7 +22,8 @@ PROTO_DIR = PROJECT_ROOT / "proto"
 GENERATED_DIR = PROJECT_ROOT / "app" / "generated"
 PACKAGE = "mlserving.inference.v1"
 
-# (field name, number, protobuf type, repeated?) per message, as agreed for M4.0.
+# (field name, number, protobuf type, repeated?) per message, as agreed for M4.0
+# (HeartbeatRequest.address added in M4.4).
 EXPECTED_FIELDS = {
     "PredictRequest": [
         ("job_id", 1, FieldDescriptor.TYPE_STRING, False),
@@ -42,6 +43,7 @@ EXPECTED_FIELDS = {
         ("worker_id", 1, FieldDescriptor.TYPE_STRING, False),
         ("active_jobs", 2, FieldDescriptor.TYPE_UINT32, False),
         ("capacity", 3, FieldDescriptor.TYPE_UINT32, False),
+        ("address", 4, FieldDescriptor.TYPE_STRING, False),
     ],
     "HeartbeatResponse": [("accepted", 1, FieldDescriptor.TYPE_BOOL, False)],
 }
@@ -138,13 +140,44 @@ def test_predict_messages_round_trip_through_bytes():
 
 def test_heartbeat_messages_round_trip_and_reject_negative_counts():
     """Heartbeat messages round-trip, and the uint32 counts refuse negative values."""
-    request = inference_pb2.HeartbeatRequest(worker_id="worker-1", active_jobs=3, capacity=8)
+    request = inference_pb2.HeartbeatRequest(
+        worker_id="worker-1", active_jobs=3, capacity=8, address="127.0.0.1:50051"
+    )
     assert inference_pb2.HeartbeatRequest.FromString(request.SerializeToString()) == request
     assert inference_pb2.HeartbeatResponse.FromString(
         inference_pb2.HeartbeatResponse(accepted=True).SerializeToString()
     ).accepted is True
     with pytest.raises(ValueError):
         inference_pb2.HeartbeatRequest(active_jobs=-1)
+
+
+def test_heartbeat_address_is_field_4_and_backward_compatible():
+    """`address` (M4.4) is string field 4; messages without it still decode unchanged.
+
+    A heartbeat encoded before M4.4 (fields 1-3 only) must parse with an empty
+    address and the same values, and an M4.4 heartbeat's fields 1-3 must use
+    exactly the bytes of the old encoding, so old and new peers interoperate.
+    """
+    field = inference_pb2.HeartbeatRequest.DESCRIPTOR.fields_by_name["address"]
+    assert (field.number, field.type) == (4, FieldDescriptor.TYPE_STRING)
+
+    old_bytes = inference_pb2.HeartbeatRequest(worker_id="w", active_jobs=1, capacity=4).SerializeToString()
+    decoded = inference_pb2.HeartbeatRequest.FromString(old_bytes)
+    assert (decoded.worker_id, decoded.active_jobs, decoded.capacity, decoded.address) == ("w", 1, 4, "")
+
+    new_bytes = inference_pb2.HeartbeatRequest(
+        worker_id="w", active_jobs=1, capacity=4, address="127.0.0.1:50051"
+    ).SerializeToString()
+    assert new_bytes.startswith(old_bytes)
+    assert new_bytes[len(old_bytes)] == (4 << 3) | 2  # field 4, length-delimited
+
+
+def test_worker_manager_heartbeat_method_path_is_unchanged():
+    """The Heartbeat RPC keeps its full method path, so existing clients still reach it."""
+    method = inference_pb2.DESCRIPTOR.services_by_name["WorkerManager"].methods_by_name["Heartbeat"]
+    assert method.full_name == f"{PACKAGE}.WorkerManager.Heartbeat"
+    source = (GENERATED_DIR / "inference_pb2_grpc.py").read_text(encoding="utf-8")
+    assert f"'/{PACKAGE}.WorkerManager/Heartbeat'" in source
 
 
 def test_serving_status_enum_and_default():

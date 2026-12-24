@@ -26,11 +26,13 @@ traces only go to the worker log.
 
 Lifecycle (`run_inference_server`): validate settings → set torch threads and
 load the model → start the `DynamicBatcher` → build, bind and start the gRPC
-server → serve until SIGINT/SIGTERM → mark NOT_SERVING (new calls answered
-with UNAVAILABLE) → wait up to the grace period for in-flight calls, with the
-batcher still running → stop gRPC → close the batcher. Python cannot stop an
-inference thread that is already running; on exit the process waits for it
-to finish.
+server → start heartbeats to the WorkerManager with the actual port (M4.4d;
+the worker serves even if no manager is reachable) → serve until
+SIGINT/SIGTERM → mark NOT_SERVING (new calls answered with UNAVAILABLE) → stop
+periodic heartbeats and report capacity 0 (draining) → wait up to the grace
+period for in-flight calls, with the batcher still running → stop gRPC → close
+the batcher and the heartbeat channel. Python cannot stop an inference thread that is already running; on
+exit the process waits for it to finish.
 """
 
 from __future__ import annotations
@@ -59,6 +61,7 @@ from app.services.image_preprocessing import InvalidImageError
 from app.services.inference_service import InferenceService, InferenceServiceError
 from app.workers.batcher import BatcherClosedError, BatcherSettings, BatchPredictor, DynamicBatcher
 from app.workers.maintenance import install_stop_handlers
+from app.workers.worker_heartbeat import HeartbeatSenderSettings, WorkerHeartbeatSender, create_heartbeat_sender
 
 logger = logging.getLogger(__name__)
 
@@ -290,6 +293,8 @@ class RunningWorkerServer:
 
     Returned by `start_worker_server` and passed to `stop_worker_server`;
     `port` is the real port (useful when the configured port is 0).
+    `heartbeat` is the WorkerManager heartbeat sender (M4.4d), or None when
+    heartbeats are disabled or not started.
     """
 
     server: grpc.aio.Server
@@ -297,6 +302,7 @@ class RunningWorkerServer:
     batcher: DynamicBatcher
     host: str
     port: int
+    heartbeat: WorkerHeartbeatSender | None = None
 
 
 async def build_server(servicer: InferenceGrpcServicer, server_settings: GrpcServerSettings) -> tuple[grpc.aio.Server, int]:
@@ -358,25 +364,34 @@ async def stop_worker_server(running: RunningWorkerServer, grace_seconds: float)
     1. the servicer reports NOT_SERVING and answers new Predict calls with
        UNAVAILABLE, while the gRPC server keeps running (a stopping gRPC
        server would leave new calls hanging instead of answering them);
+       periodic heartbeats stop and one best-effort heartbeat reports
+       capacity 0 with the current active jobs (bounded by its deadline);
     2. in-flight Predict calls get up to `grace_seconds` to finish, with the
        batcher still running them;
     3. gRPC is stopped, with `SERVER_STOP_GRACE_SECONDS` to flush responses
        (calls still running after the drain are cancelled);
     4. the batcher is closed (waiting requests are flushed; after
-       `grace_seconds` any still waiting get BatcherClosedError).
+       `grace_seconds` any still waiting get BatcherClosedError), and the
+       heartbeat channel is closed.
     An inference thread that is still running cannot be stopped; it ends in
     the background and the process waits for it on exit.
     """
     logger.info("Shutting down: NOT_SERVING, finishing in-flight calls (grace %.0f s).", grace_seconds)
     running.servicer.begin_shutdown()
     try:
+        if running.heartbeat is not None:
+            await running.heartbeat.drain()
         if not await running.servicer.wait_until_idle(grace_seconds):
             logger.warning(
                 "%d call(s) still running after %.0f s; cancelling them.", running.servicer.in_flight, grace_seconds
             )
         await running.server.stop(SERVER_STOP_GRACE_SECONDS)
     finally:
-        await running.batcher.close(timeout=grace_seconds)
+        try:
+            await running.batcher.close(timeout=grace_seconds)
+        finally:
+            if running.heartbeat is not None:
+                await running.heartbeat.close()
     logger.info("Inference worker stopped.")
 
 
@@ -404,13 +419,16 @@ async def run_inference_server(
     Called by `serve` (tests call it directly with a fake `predictor_factory`
     and their own `stop` event). Settings are validated before the model is
     loaded, so configuration mistakes fail fast with `ValueError`. If `stop`
-    is set while the model loads, the server is never started. `on_ready` is
-    called once the server is serving (tests use it to learn the port).
+    is set while the model loads, the server is never started. Once serving,
+    heartbeats to the WorkerManager start with the actual port (unless
+    disabled); a missing manager only causes warnings. `on_ready` is called
+    after that (tests use it to learn the port).
     Startup failures (`ModelLoadError`, `ServerBindError`) are raised after
     any partly started parts were stopped.
     """
     batcher_settings = BatcherSettings.from_settings(config)
     server_settings = GrpcServerSettings.from_settings(config)
+    heartbeat_settings = HeartbeatSenderSettings.from_settings(config)
     stop = stop or asyncio.Event()
 
     logger.info("Loading model (torch threads=%d) ...", config.torch_num_threads)
@@ -423,6 +441,12 @@ async def run_inference_server(
 
     running = await start_worker_server(predictor, batcher_settings, server_settings)
     try:
+        running.heartbeat = create_heartbeat_sender(
+            heartbeat_settings, port=running.port,
+            capacity=server_settings.max_concurrent_rpcs, active_jobs=lambda: running.servicer.in_flight,
+        )
+        if running.heartbeat is not None:
+            running.heartbeat.start()
         logger.info(
             "Inference worker serving on %s:%d (max %d concurrent RPCs; batches of up to %d images or %d ms).",
             running.host, running.port, server_settings.max_concurrent_rpcs,

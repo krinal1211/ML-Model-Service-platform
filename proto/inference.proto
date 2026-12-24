@@ -78,6 +78,9 @@ message HeartbeatRequest {
   uint32 active_jobs = 2;
   // Maximum jobs the worker accepts at the same time.
   uint32 capacity = 3;
+  // gRPC address ("host:port") where this worker serves the Inference
+  // service, as clients should dial it (added in M4.4).
+  string address = 4;
 }
 
 message HeartbeatResponse {

@@ -50,10 +50,16 @@ def request(image: bytes = b"img") -> inference_pb2.PredictRequest:
 
 
 def worker_config(**overrides) -> Settings:
-    """Return settings for an isolated worker: ephemeral port, short grace, fast batches."""
+    """Return settings for an isolated worker: ephemeral port, short grace, fast batches.
+
+    Heartbeats are off (M4.4d) so these tests never contact a WorkerManager
+    that may be running on the default port; heartbeat wiring is tested in
+    `test_worker_heartbeat.py`.
+    """
     values = {
         "worker_grpc_host": "127.0.0.1",
         "worker_grpc_port": 0,
+        "worker_heartbeat_enabled": False,
         "worker_shutdown_grace_seconds": 2,
         "dynamic_batch_max_size": 1,
         "dynamic_batch_max_wait_ms": 1,

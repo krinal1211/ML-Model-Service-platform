@@ -24,15 +24,15 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1d\x61pp/generated/inference.proto\x12\x16mlserving.inference.v1\"/\n\x0ePredictRequest\x12\x0e\n\x06job_id\x18\x01 \x01(\t\x12\r\n\x05image\x18\x02 \x01(\x0c\"*\n\nPrediction\x12\r\n\x05label\x18\x01 \x01(\t\x12\r\n\x05score\x18\x02 \x01(\x01\"Z\n\x0fPredictResponse\x12\x0e\n\x06job_id\x18\x01 \x01(\t\x12\x37\n\x0bpredictions\x18\x02 \x03(\x0b\x32\".mlserving.inference.v1.Prediction\"\x0f\n\rHealthRequest\"G\n\x0eHealthResponse\x12\x35\n\x06status\x18\x01 \x01(\x0e\x32%.mlserving.inference.v1.ServingStatus\"L\n\x10HeartbeatRequest\x12\x11\n\tworker_id\x18\x01 \x01(\t\x12\x13\n\x0b\x61\x63tive_jobs\x18\x02 \x01(\r\x12\x10\n\x08\x63\x61pacity\x18\x03 \x01(\r\"%\n\x11HeartbeatResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08*M\n\rServingStatus\x12\x1e\n\x1aSERVING_STATUS_UNSPECIFIED\x10\x00\x12\x0b\n\x07SERVING\x10\x01\x12\x0f\n\x0bNOT_SERVING\x10\x02\x32\xc0\x01\n\tInference\x12Z\n\x07Predict\x12&.mlserving.inference.v1.PredictRequest\x1a\'.mlserving.inference.v1.PredictResponse\x12W\n\x06Health\x12%.mlserving.inference.v1.HealthRequest\x1a&.mlserving.inference.v1.HealthResponse2q\n\rWorkerManager\x12`\n\tHeartbeat\x12(.mlserving.inference.v1.HeartbeatRequest\x1a).mlserving.inference.v1.HeartbeatResponseb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1d\x61pp/generated/inference.proto\x12\x16mlserving.inference.v1\"/\n\x0ePredictRequest\x12\x0e\n\x06job_id\x18\x01 \x01(\t\x12\r\n\x05image\x18\x02 \x01(\x0c\"*\n\nPrediction\x12\r\n\x05label\x18\x01 \x01(\t\x12\r\n\x05score\x18\x02 \x01(\x01\"Z\n\x0fPredictResponse\x12\x0e\n\x06job_id\x18\x01 \x01(\t\x12\x37\n\x0bpredictions\x18\x02 \x03(\x0b\x32\".mlserving.inference.v1.Prediction\"\x0f\n\rHealthRequest\"G\n\x0eHealthResponse\x12\x35\n\x06status\x18\x01 \x01(\x0e\x32%.mlserving.inference.v1.ServingStatus\"]\n\x10HeartbeatRequest\x12\x11\n\tworker_id\x18\x01 \x01(\t\x12\x13\n\x0b\x61\x63tive_jobs\x18\x02 \x01(\r\x12\x10\n\x08\x63\x61pacity\x18\x03 \x01(\r\x12\x0f\n\x07\x61\x64\x64ress\x18\x04 \x01(\t\"%\n\x11HeartbeatResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08*M\n\rServingStatus\x12\x1e\n\x1aSERVING_STATUS_UNSPECIFIED\x10\x00\x12\x0b\n\x07SERVING\x10\x01\x12\x0f\n\x0bNOT_SERVING\x10\x02\x32\xc0\x01\n\tInference\x12Z\n\x07Predict\x12&.mlserving.inference.v1.PredictRequest\x1a\'.mlserving.inference.v1.PredictResponse\x12W\n\x06Health\x12%.mlserving.inference.v1.HealthRequest\x1a&.mlserving.inference.v1.HealthResponse2q\n\rWorkerManager\x12`\n\tHeartbeat\x12(.mlserving.inference.v1.HeartbeatRequest\x1a).mlserving.inference.v1.HeartbeatResponseb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'app.generated.inference_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_SERVINGSTATUS']._serialized_start=449
-  _globals['_SERVINGSTATUS']._serialized_end=526
+  _globals['_SERVINGSTATUS']._serialized_start=466
+  _globals['_SERVINGSTATUS']._serialized_end=543
   _globals['_PREDICTREQUEST']._serialized_start=57
   _globals['_PREDICTREQUEST']._serialized_end=104
   _globals['_PREDICTION']._serialized_start=106
@@ -44,11 +44,11 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_HEALTHRESPONSE']._serialized_start=259
   _globals['_HEALTHRESPONSE']._serialized_end=330
   _globals['_HEARTBEATREQUEST']._serialized_start=332
-  _globals['_HEARTBEATREQUEST']._serialized_end=408
-  _globals['_HEARTBEATRESPONSE']._serialized_start=410
-  _globals['_HEARTBEATRESPONSE']._serialized_end=447
-  _globals['_INFERENCE']._serialized_start=529
-  _globals['_INFERENCE']._serialized_end=721
-  _globals['_WORKERMANAGER']._serialized_start=723
-  _globals['_WORKERMANAGER']._serialized_end=836
+  _globals['_HEARTBEATREQUEST']._serialized_end=425
+  _globals['_HEARTBEATRESPONSE']._serialized_start=427
+  _globals['_HEARTBEATRESPONSE']._serialized_end=464
+  _globals['_INFERENCE']._serialized_start=546
+  _globals['_INFERENCE']._serialized_end=738
+  _globals['_WORKERMANAGER']._serialized_start=740
+  _globals['_WORKERMANAGER']._serialized_end=853
 # @@protoc_insertion_point(module_scope)
