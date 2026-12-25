@@ -20,6 +20,13 @@ handling finish (result stored, then ACK) for up to
 SCHEDULER_SHUTDOWN_GRACE_SECONDS (35 s by default), and only then cancels
 it; a cancelled job is never ACKed, so RabbitMQ redelivers it. Its
 connections are closed after the consumer has stopped.
+
+Metrics (M4 monitoring): with SCHEDULER_METRICS_PORT set (0, the default,
+disables it), the scheduler serves Prometheus metrics on
+`http://METRICS_HOST:SCHEDULER_METRICS_PORT/metrics` from a background
+thread: job deliveries and processing time (`job_consumer`) and end-to-end
+job latency (`job_processor`). It starts before anything else is built, so a
+busy port fails startup at once, and stops after everything else has closed.
 """
 
 import asyncio
@@ -30,6 +37,7 @@ import math
 import sys
 
 from app.core.config import Settings, settings
+from app.core.metrics import MetricsServerError, start_metrics_server, stop_metrics_server, validate_metrics_address
 from app.services.image_storage import LocalImageStorage
 from app.services.job_queue import JobTopologyMismatchError
 from app.services.job_store import JobStore, create_redis_client
@@ -225,11 +233,43 @@ async def run_scheduler(
     (`drain_consumer`); only then is it cancelled. If this coroutine itself
     is cancelled without `stop`, the consumer is cancelled at once. Either
     way the consumer is fully stopped before `close_components` runs.
+
+    Metrics: the metrics address (METRICS_HOST, SCHEDULER_METRICS_PORT) is
+    validated with the grace period (`ValueError`). If the port is not 0, the
+    metrics server starts before the components are built (a busy port
+    raises `MetricsServerError` with nothing built) and is stopped in a
+    `finally` after the components are closed, on every exit path.
     """
     grace_seconds = validate_shutdown_grace(
         config.scheduler_shutdown_grace_seconds if shutdown_grace_seconds is None else shutdown_grace_seconds
     )
+    validate_metrics_address(config.metrics_host, config.scheduler_metrics_port)
     stop = stop or asyncio.Event()
+    metrics_port = start_metrics_server(config.metrics_host, config.scheduler_metrics_port)
+    try:
+        await _consume_until_stopped(
+            config, stop, components_factory, consume_fn, reconnect_delay_seconds, grace_seconds
+        )
+    finally:
+        if metrics_port is not None:
+            stop_metrics_server()
+
+
+async def _consume_until_stopped(
+    config: Settings,
+    stop: asyncio.Event,
+    components_factory: Callable[[Settings], SchedulerComponents],
+    consume_fn: ConsumeFunction,
+    reconnect_delay_seconds: float,
+    grace_seconds: float,
+) -> None:
+    """Build the components, consume with reconnects until `stop`, drain, then close everything.
+
+    Called only by `run_scheduler`, with its validated grace period, while
+    the metrics server (if enabled) is running. This is the body of
+    `run_scheduler` from before M4 monitoring, unchanged: see that docstring
+    for the reconnect and graceful-shutdown rules.
+    """
     components = components_factory(config)
     logger.info(
         "Scheduler started: consuming %r, remote workers from the registry (%s), shutdown grace %g s.",
@@ -299,12 +339,14 @@ def main() -> None:
     """Command-line entry point: `python -m app.workers.scheduler`.
 
     Configures logging and runs until SIGINT/SIGTERM (Ctrl+C). Invalid
-    settings are logged as one clear line and exit with status 1.
+    settings, and a metrics port that cannot be served
+    (`MetricsServerError`), are logged as one clear line and exit with
+    status 1.
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
         asyncio.run(serve())
-    except ValueError as exc:
+    except (ValueError, MetricsServerError) as exc:
         logger.error("Scheduler failed to start: %s", exc)
         sys.exit(1)
     except KeyboardInterrupt:

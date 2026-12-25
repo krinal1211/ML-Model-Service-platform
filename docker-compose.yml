@@ -6,6 +6,12 @@
 #   docker compose --profile app up -d   also the containerized services:
 #                                        api, scheduler, worker-manager,
 #                                        inference-worker, maintenance
+#   --profile multi-worker               together with `app`: a second gRPC
+#                                        worker, inference-worker-2
+#   --profile monitoring                 Prometheus, UI on http://127.0.0.1:9090
+#                                        (config: prometheus.yml)
+#   --scale scheduler=2                  two scheduler replicas (Prometheus
+#                                        finds every replica through DNS)
 #
 # Use one or the other against the same queue, not both: the containerized
 # scheduler and a local `inference_worker` or scheduler would consume the same
@@ -13,8 +19,8 @@
 #
 # The application services use images built from the root Dockerfile; they are
 # never pulled. Build them first:
-#   docker build --target core -t ml-serving-core:c3 .
-#   docker build --target ml   -t ml-serving-ml:c3   .
+#   docker build --target core -t ml-serving-core:m4 .
+#   docker build --target ml   -t ml-serving-ml:m4   .
 #
 # Credentials come from a local, Git-ignored `.env` file (copy `.env.example`
 # to `.env` and change the values). Compose refuses to start if a required
@@ -46,6 +52,19 @@ x-rabbitmq-env: &rabbitmq-env
   RABBITMQ_PORT: "5672"
   RABBITMQ_USER: ${RABBITMQ_USER:?Set RABBITMQ_USER in .env}
   RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+
+# Environment shared by every gRPC inference worker; each worker adds its own
+# WORKER_ADVERTISE_HOST. Metrics listen on all interfaces of the container but
+# the port is only exposed on the Compose network (never published).
+x-inference-worker-env: &inference-worker-env
+  WORKER_GRPC_HOST: 0.0.0.0
+  WORKER_GRPC_PORT: "50051"
+  WORKER_MANAGER_HOST: worker-manager
+  WORKER_MANAGER_PORT: "50052"
+  # Matches the 2-CPU limit below, so PyTorch does not oversubscribe.
+  TORCH_NUM_THREADS: "2"
+  METRICS_HOST: 0.0.0.0
+  METRICS_PORT: "9100"
 
 services:
   redis:
@@ -131,7 +150,7 @@ services:
   # loads MobileNetV2 at startup (ml image).
   api:
     <<: *app-service
-    image: ml-serving-ml:c3
+    image: ml-serving-ml:m4
     command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       <<: [*redis-env, *rabbitmq-env]
@@ -167,7 +186,7 @@ services:
   # Redis worker registry. Torch-free (core image); needs only Redis.
   worker-manager:
     <<: *app-service
-    image: ml-serving-core:c3
+    image: ml-serving-core:m4
     command: ["python", "-m", "app.workers.worker_manager"]
     environment:
       <<: *redis-env
@@ -198,23 +217,20 @@ services:
   # gRPC inference worker: loads MobileNetV2, serves Predict with dynamic
   # batching and sends heartbeats to the WorkerManager. Receives image bytes
   # over gRPC, so it needs no image volume and no Redis/RabbitMQ credentials.
-  # One worker by default; a second one needs its own service with its own
-  # WORKER_ADVERTISE_HOST (not `--scale`, which would advertise one address).
-  inference-worker:
+  # The second worker is `inference-worker-2` below, a separate service with
+  # its own WORKER_ADVERTISE_HOST (not `--scale`, which would advertise one
+  # address). Metrics: http://inference-worker:9100/metrics (Compose network).
+  inference-worker: &inference-worker
     <<: *app-service
-    image: ml-serving-ml:c3
+    image: ml-serving-ml:m4
     command: ["python", "-m", "app.workers.inference_server"]
     environment:
-      WORKER_GRPC_HOST: 0.0.0.0
-      WORKER_GRPC_PORT: "50051"
+      <<: *inference-worker-env
       # The address registered for the scheduler to dial (0.0.0.0 is refused).
       WORKER_ADVERTISE_HOST: inference-worker
-      WORKER_MANAGER_HOST: worker-manager
-      WORKER_MANAGER_PORT: "50052"
-      # Matches the 2-CPU limit below, so PyTorch does not oversubscribe.
-      TORCH_NUM_THREADS: "2"
     expose:
-      - "50051"
+      - "50051"   # gRPC
+      - "9100"    # Prometheus metrics
     depends_on:
       worker-manager:
         condition: service_healthy
@@ -233,16 +249,31 @@ services:
           memory: 1g
           cpus: "2.0"
 
+  # Second gRPC inference worker (profile "multi-worker", used together with
+  # "app"): same image, settings, health check and limits as inference-worker
+  # (YAML merge), with its own advertised address and its own registry record.
+  inference-worker-2:
+    <<: *inference-worker
+    profiles: ["multi-worker"]
+    environment:
+      <<: *inference-worker-env
+      WORKER_ADVERTISE_HOST: inference-worker-2
+
   # Scheduler: consumes jobs from RabbitMQ, reserves a registered worker,
   # calls it over gRPC, stores the result in Redis, then ACKs. Torch-free
   # (core image). Reads and deletes images from the shared volume.
   scheduler:
     <<: *app-service
-    image: ml-serving-core:c3
+    image: ml-serving-core:m4
     command: ["python", "-m", "app.workers.scheduler"]
     environment:
       <<: [*redis-env, *rabbitmq-env]
       IMAGE_STORAGE_DIR: /data/images
+      # Prometheus metrics on the Compose network; each replica serves its own.
+      METRICS_HOST: 0.0.0.0
+      SCHEDULER_METRICS_PORT: "9101"
+    expose:
+      - "9101"
     volumes:
       - image-data:/data/images
     depends_on:
@@ -250,7 +281,8 @@ services:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
-    # No health check: the scheduler serves no port. With no healthy worker
+    # No health check: its only port is the metrics endpoint (Prometheus
+    # reports each replica's `up`). With no healthy worker
     # registered it delays jobs (5 s) without claiming them, so it does not
     # need to wait for the worker.
     # SCHEDULER_SHUTDOWN_GRACE_SECONDS=35 + 5 s cleanup window + connection
@@ -266,7 +298,7 @@ services:
   # (core image); passes image references only, so no image volume.
   maintenance:
     <<: *app-service
-    image: ml-serving-core:c3
+    image: ml-serving-core:m4
     command: ["python", "-m", "app.workers.maintenance"]
     environment:
       <<: [*redis-env, *rabbitmq-env]
@@ -282,6 +314,41 @@ services:
           memory: 128m
           cpus: "0.25"
 
+  # Prometheus (profile "monitoring"): scrapes the inference workers, every
+  # scheduler replica and RabbitMQ over the Compose network (prometheus.yml).
+  # The UI and API are published on 127.0.0.1:9090 only; no metrics endpoint
+  # is published to the host. Pinned to the 3.13 LTS release by digest.
+  prometheus:
+    image: prom/prometheus:v3.13.7@sha256:51c6c8c4b7866c76507995b1a16559e32ea8e96a75f77aba60d681ff40a973b9
+    profiles: ["monitoring"]
+    # Pulled from Docker Hub only when the pinned image is not present locally.
+    pull_policy: missing
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=2d
+      - --storage.tsdb.retention.size=256MB
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      # Healthy once Prometheus reports ready. Uses the busybox `wget` of the
+      # base image (verified in P6: present, and the check reported healthy).
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    stop_grace_period: 15s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          cpus: "0.50"
+
 # Named volumes are managed by Docker and survive `docker compose down`.
 # They are deleted only by `docker compose down -v` or `docker volume rm`.
 volumes:
@@ -291,3 +358,5 @@ volumes:
   # use Docker copies /data/images from the image, owned by the non-root user
   # app (10001), so both containers can write.
   image-data:
+  # Prometheus time-series data (2 days / 256 MB retention).
+  prometheus-data:

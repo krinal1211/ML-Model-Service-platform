@@ -10,16 +10,27 @@ unacknowledged message is returned to the queue by RabbitMQ automatically.
 Moved unchanged from `app.workers.inference_worker` (M4.5e), which still
 re-exports these names; this module imports no torch, torchvision, PIL or
 FastAPI, so a process that runs inference elsewhere can use it.
+
+Metrics (M4 monitoring): `handle_delivery` counts each delivery once in
+`ml_job_deliveries_total` and observes `ml_job_processing_seconds` (the time
+spent in `processor.process`), both labelled with the action actually
+carried out (a DELAY whose copy could not be confirmed counts as REQUEUE).
+They are recorded only after the ACK/NACK/REJECT has completed; a delivery
+interrupted before that (cancellation, lost channel) is not counted, and its
+redelivery is counted when it is handled. The four action series are created
+at import, so they are exported as 0 before the first delivery.
 """
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 import logging
+import time
 from typing import Protocol
 
 import aio_pika
 
 from app.core.config import Settings
+from app.core.metrics import JOB_DELIVERIES, JOB_PROCESSING_SECONDS
 from app.services.job_queue import (
     DelayedCopyPublisher,
     JobPublishError,
@@ -32,6 +43,13 @@ logger = logging.getLogger(__name__)
 
 PREFETCH_COUNT = 1
 RECONNECT_DELAY_SECONDS = 5.0
+
+# Export every action's series from the start (value 0), so Prometheus rates
+# are correct from the first delivery. Bounded: one series per `Action`.
+for _action in Action:
+    JOB_DELIVERIES.labels(action=_action.value)
+    JOB_PROCESSING_SECONDS.labels(action=_action.value)
+del _action
 
 
 class Delivery(Protocol):
@@ -79,13 +97,21 @@ async def handle_delivery(
     the original; if the copy cannot be confirmed, the original is never
     ACKed but requeued after the intended delay (REQUEUE is returned then).
     Returns the action performed.
+
+    Once that action has completed, `record_delivery` counts it with the
+    time `processor.process` took (the requeue wait and the ACK itself are
+    not included). If the action raises or the task is cancelled first,
+    nothing is recorded.
     """
+    started = time.perf_counter()
     try:
         decision = await processor.process(delivery.body)
     except Exception:
         logger.exception("Unexpected worker error; requeueing message.")
         decision = Decision(Action.REQUEUE, "unexpected worker error", RECONNECT_DELAY_SECONDS)
+    processing_seconds = time.perf_counter() - started
 
+    performed = decision.action
     if decision.action is Action.ACK:
         await delivery.ack()
     elif decision.action is Action.REJECT:
@@ -97,13 +123,27 @@ async def handle_delivery(
             # Fallback (M2 behaviour): keep the original, wait the intended delay.
             await sleep(decision.delay_ms / 1000)
             await delivery.nack(requeue=True)
-            return Action.REQUEUE
+            performed = Action.REQUEUE
     else:
         # Waiting before the NACK avoids a tight redelivery loop; prefetch=1
         # means this worker takes no other message meanwhile.
         await sleep(decision.delay_seconds)
         await delivery.nack(requeue=True)
-    return decision.action
+    record_delivery(performed, processing_seconds)
+    return performed
+
+
+def record_delivery(action: Action, processing_seconds: float) -> None:
+    """Count one handled delivery and observe its processing time, labelled by `action`.
+
+    Called by `handle_delivery` exactly once per delivery, after its ACK,
+    NACK, REJECT or confirmed delayed copy has completed, with the action
+    actually performed and the seconds spent in `processor.process`.
+    Returns nothing. The label is one of the four `Action` values, so the
+    number of series stays fixed.
+    """
+    JOB_DELIVERIES.labels(action=action.value).inc()
+    JOB_PROCESSING_SECONDS.labels(action=action.value).observe(processing_seconds)
 
 
 async def publish_delayed_copy(

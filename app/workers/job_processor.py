@@ -27,6 +27,15 @@ reserves worker capacity *before* the job is claimed: with no free worker the
 message is DELAYed without touching Redis (no attempt counted), and the
 reservation is released on every outcome. This module imports no PyTorch,
 torchvision, PIL or FastAPI.
+
+Metrics (M4 monitoring): `ml_job_end_to_end_seconds` is observed once per
+job, when this delivery's `complete` returns OK, i.e. Redis confirms that
+this lease holder moved the job to COMPLETED. The Lua guard lets that happen
+only once per job, so duplicate, recovered or late deliveries (which get
+FINISHED, ALREADY_FINISHED or LEASE_LOST) never record it again. The time is
+measured from the message's `submitted_at` to the `now` stored with the
+result; recording happens before the Decision is returned, so ACK ordering
+is unchanged.
 """
 
 import asyncio
@@ -43,6 +52,7 @@ from pydantic import ValidationError
 from app.schemas.job import JobMessage
 from app.schemas.prediction import PredictionItem
 from app.core.clock import utc_now
+from app.core.metrics import JOB_END_TO_END_SECONDS
 from app.services.classifier import Classifier, LocalClassifier, PreClaimClassifier, SyncPredictor
 from app.services.image_errors import InvalidImageError
 from app.services.image_storage import (
@@ -306,14 +316,20 @@ class JobProcessor:
 
         Called by `process` after successful inference. If Redis fails, the
         message is requeued, not ACKed, so the result can be recomputed.
+        Only when Redis confirms our COMPLETED (outcome OK) is the job's
+        end-to-end latency recorded (`record_end_to_end_latency`); a Redis
+        error or a pre-empted outcome records nothing.
         """
+        completed_at = self.clock()
         try:
             outcome = await self.store.complete(
-                message.job_id, token=token, predictions=items, now=self.clock()
+                message.job_id, token=token, predictions=items, now=completed_at
             )
         except JobStoreError:
             logger.warning("Job %s: could not store result; requeueing.", message.job_id)
             return self._store_unavailable()
+        if outcome is TransitionOutcome.OK:
+            record_end_to_end_latency(message, completed_at)
         return await self._after_transition(message, outcome, "completed")
 
     async def _fail(self, message: JobMessage, token: str, error: str) -> Decision:
@@ -414,3 +430,25 @@ class JobProcessor:
             await asyncio.to_thread(self.storage.delete, message.image_ref)
         except (ImageStorageError, InvalidImageRefError):
             logger.warning("Job %s: could not delete image.", message.job_id, exc_info=True)
+
+
+def record_end_to_end_latency(message: JobMessage, completed_at: datetime) -> None:
+    """Observe `ml_job_end_to_end_seconds` for one confirmed completion; never raises.
+
+    Called by `JobProcessor._complete` only after Redis returned OK for this
+    delivery's COMPLETED transition, with the message (its `submitted_at`,
+    set by the API and kept by M3.4 recovery) and the `now` stored with the
+    result. Returns nothing. A duration that cannot be computed (a naive
+    datetime from an injected clock) or that is negative (clock skew between
+    the API and scheduler hosts) is skipped and only logged at DEBUG, so a
+    bad clock can never change the job's outcome.
+    """
+    try:
+        seconds = (completed_at - message.submitted_at).total_seconds()
+    except TypeError:  # naive vs aware datetime
+        logger.debug("Job %s: cannot compute end-to-end latency; not recorded.", message.job_id)
+        return
+    if seconds < 0:
+        logger.debug("Job %s: end-to-end latency %r s is invalid (clock skew?); not recorded.", message.job_id, seconds)
+        return
+    JOB_END_TO_END_SECONDS.observe(seconds)

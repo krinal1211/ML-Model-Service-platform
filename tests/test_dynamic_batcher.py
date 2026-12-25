@@ -13,11 +13,13 @@ import threading
 import time
 
 import pytest
+from prometheus_client import REGISTRY
 
 from app.core.config import Settings
 from app.models.image_classification_model import BatchItemResult, ClassPrediction
 from app.services.image_preprocessing import InvalidImageError
 from app.services.inference_service import InferenceServiceError
+from app.workers import batcher as batcher_module
 from app.workers.batcher import (
     MAX_ALLOWED_BATCH_SIZE,
     MAX_ALLOWED_WAIT_MS,
@@ -401,3 +403,277 @@ def test_each_batch_is_logged_with_its_size_but_not_its_images(caplog: pytest.Lo
     lines = [r.getMessage() for r in caplog.records if r.name == "app.workers.batcher"]
     assert lines == ["Running batch of 3 image(s).", "Running batch of 1 image(s)."]
     assert not any("secret" in line for line in lines)
+
+
+# --- M4 monitoring (P2): batch metrics ----------------------------------------
+
+
+def sample(name: str, **labels: str) -> float:
+    """Return the current value of one sample in the default Prometheus registry (0 if absent).
+
+    Called by the metric tests below before and after a scenario, so they
+    assert deltas and stay independent of earlier tests in the session.
+    """
+    return REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+def test_batch_size_metric_records_each_real_batch_size():
+    """Ten callers with max size 4 record three batches of 4, 4 and 2 images in `ml_batch_size`."""
+    predictor = FakePredictor()
+    images = [f"img-{i}".encode() for i in range(10)]
+    before = {
+        "count": sample("ml_batch_size_count"),
+        "sum": sample("ml_batch_size_sum"),
+        "le2": sample("ml_batch_size_bucket", le="2.0"),
+        "le4": sample("ml_batch_size_bucket", le="4.0"),
+    }
+
+    async def scenario():
+        """Submit ten images concurrently."""
+        async with DynamicBatcher(predictor, BatcherSettings(max_batch_size=4, max_wait_ms=50)) as batcher:
+            await submit_all(batcher, images)
+
+    asyncio.run(scenario())
+    assert [len(batch) for batch in predictor.batches] == [4, 4, 2]
+    assert sample("ml_batch_size_count") - before["count"] == 3
+    assert sample("ml_batch_size_sum") - before["sum"] == 10
+    assert sample("ml_batch_size_bucket", le="2.0") - before["le2"] == 1
+    assert sample("ml_batch_size_bucket", le="4.0") - before["le4"] == 3
+
+
+def test_batch_size_metric_ignores_a_caller_that_already_left():
+    """A request cancelled before its batch runs is not counted in the batch size."""
+    predictor = FakePredictor()
+    count_before, sum_before = sample("ml_batch_size_count"), sample("ml_batch_size_sum")
+
+    async def scenario():
+        """Cancel one of two waiting requests before the window ends."""
+        async with DynamicBatcher(predictor, BatcherSettings(max_batch_size=4, max_wait_ms=100)) as batcher:
+            dropped = asyncio.create_task(batcher.submit(b"dropped"))
+            kept = asyncio.create_task(batcher.submit(b"kept"))
+            await asyncio.sleep(0)
+            dropped.cancel()
+            await kept
+
+    asyncio.run(scenario())
+    assert predictor.batches == [[b"kept"]]
+    assert sample("ml_batch_size_count") - count_before == 1
+    assert sample("ml_batch_size_sum") - sum_before == 1
+
+
+def test_batch_inference_duration_is_recorded_as_ok():
+    """A successful batch adds one `ok` observation that covers at least the predictor's run time."""
+    predictor = FakePredictor(delay=0.05)
+    count_before = sample("ml_batch_inference_seconds_count", outcome="ok")
+    sum_before = sample("ml_batch_inference_seconds_sum", outcome="ok")
+    errors_before = sample("ml_batch_inference_seconds_count", outcome="error")
+
+    async def scenario():
+        """Run one batch of two images through a predictor that takes 50 ms."""
+        async with DynamicBatcher(predictor, BatcherSettings(max_batch_size=2, max_wait_ms=1000)) as batcher:
+            await submit_all(batcher, [b"a", b"b"])
+
+    asyncio.run(scenario())
+    assert sample("ml_batch_inference_seconds_count", outcome="ok") - count_before == 1
+    # Lower bound only (the fake sleeps 50 ms); no upper bound, so a slow machine cannot fail it.
+    assert sample("ml_batch_inference_seconds_sum", outcome="ok") - sum_before >= 0.04
+    assert sample("ml_batch_inference_seconds_count", outcome="error") == errors_before
+
+
+@pytest.mark.parametrize(
+    "predictor",
+    [FakePredictor(fail=RuntimeError("model crashed")), FakePredictor(short_by=1)],
+    ids=["exception", "wrong-result-count"],
+)
+def test_failed_batch_inference_is_recorded_as_error(predictor):
+    """A batch that raises or returns the wrong number of results is timed under `error`, not `ok`."""
+    errors_before = sample("ml_batch_inference_seconds_count", outcome="error")
+    ok_before = sample("ml_batch_inference_seconds_count", outcome="ok")
+    sizes_before = sample("ml_batch_size_count")
+
+    async def scenario():
+        """Submit two images into one failing batch."""
+        async with DynamicBatcher(predictor, BatcherSettings(max_batch_size=2, max_wait_ms=1000)) as batcher:
+            return await submit_all(batcher, [b"a", b"b"])
+
+    results = asyncio.run(scenario())
+    assert all(isinstance(r, InferenceServiceError) for r in results)
+    assert sample("ml_batch_inference_seconds_count", outcome="error") - errors_before == 1
+    assert sample("ml_batch_inference_seconds_count", outcome="ok") == ok_before
+    assert sample("ml_batch_size_count") - sizes_before == 1
+
+
+def test_forced_close_mid_batch_records_no_inference_duration():
+    """A batch cancelled by a forced close records its size but no duration (the thread still runs)."""
+    gate = threading.Event()
+    predictor = FakePredictor(gate=gate)
+    ok_before = sample("ml_batch_inference_seconds_count", outcome="ok")
+    errors_before = sample("ml_batch_inference_seconds_count", outcome="error")
+    sizes_before = sample("ml_batch_size_count")
+
+    async def scenario():
+        """Start a blocked batch, force-close the batcher, then release the thread."""
+        batcher = DynamicBatcher(predictor, BatcherSettings(max_batch_size=1, max_wait_ms=1))
+        batcher.start()
+        task = asyncio.create_task(batcher.submit(b"blocked"))
+        await asyncio.to_thread(predictor.started.wait, 5)
+        await batcher.close(timeout=0.05)
+        gate.set()
+        return await asyncio.gather(task, return_exceptions=True)
+
+    (result,) = asyncio.run(scenario())
+    assert isinstance(result, BatcherClosedError)
+    assert sample("ml_batch_size_count") - sizes_before == 1
+    assert sample("ml_batch_inference_seconds_count", outcome="ok") == ok_before
+    assert sample("ml_batch_inference_seconds_count", outcome="error") == errors_before
+
+
+# --- M4 monitoring (P2): batch wait (`ml_batch_wait_seconds`) -----------------
+
+
+class StepClock:
+    """Fake `time.perf_counter` returning scripted readings, then a fixed final value.
+
+    Used by `test_batch_wait_is_measured_with_perf_counter_per_request`,
+    which patches it in as the batcher module's `time`. `readings` are
+    returned in order, one per call; once they run out every call returns
+    `after` (used for the inference-duration readings the test ignores).
+    """
+
+    def __init__(self, readings: list[float], after: float) -> None:
+        """Store the scripted readings and the value returned after them."""
+        self._readings = list(readings)
+        self._after = after
+
+    def perf_counter(self) -> float:
+        """Return the next scripted reading, or `after` when none are left."""
+        return self._readings.pop(0) if self._readings else self._after
+
+
+def test_batch_wait_is_recorded_for_every_live_request():
+    """Ten callers in batches of 4, 4 and 2 add ten wait observations, one per request."""
+    predictor = FakePredictor()
+    images = [f"img-{i}".encode() for i in range(10)]
+    count_before = sample("ml_batch_wait_seconds_count")
+
+    async def scenario():
+        """Submit ten images concurrently with max batch size 4."""
+        async with DynamicBatcher(predictor, BatcherSettings(max_batch_size=4, max_wait_ms=50)) as batcher:
+            return await submit_all(batcher, images)
+
+    results = asyncio.run(scenario())
+    assert [label_of(r) for r in results] == [image.decode() for image in images]
+    assert [len(batch) for batch in predictor.batches] == [4, 4, 2]
+    assert sample("ml_batch_wait_seconds_count") - count_before == 10
+
+
+def test_batch_wait_of_a_lone_request_covers_the_batching_window():
+    """A lone request waits out the window, so its recorded wait is a real, non-trivial duration."""
+    predictor = FakePredictor()
+    count_before = sample("ml_batch_wait_seconds_count")
+    sum_before = sample("ml_batch_wait_seconds_sum")
+
+    async def scenario():
+        """Submit one image under a 60 ms window."""
+        async with DynamicBatcher(predictor, BatcherSettings(max_batch_size=4, max_wait_ms=60)) as batcher:
+            await batcher.submit(b"a")
+
+    asyncio.run(scenario())
+    assert sample("ml_batch_wait_seconds_count") - count_before == 1
+    # Lower bound only, with room for the loop clock's 15.6 ms Windows tick
+    # (the window is timed on that clock); no upper bound for slow machines.
+    assert sample("ml_batch_wait_seconds_sum") - sum_before >= 0.03
+
+
+def test_batch_wait_ignores_a_caller_that_already_left():
+    """A request cancelled before its batch runs records no wait; the kept one does."""
+    predictor = FakePredictor()
+    count_before = sample("ml_batch_wait_seconds_count")
+
+    async def scenario():
+        """Cancel one of two waiting requests before the window ends."""
+        async with DynamicBatcher(predictor, BatcherSettings(max_batch_size=4, max_wait_ms=100)) as batcher:
+            dropped = asyncio.create_task(batcher.submit(b"dropped"))
+            kept = asyncio.create_task(batcher.submit(b"kept"))
+            await asyncio.sleep(0)
+            dropped.cancel()
+            return await kept, dropped
+
+    kept, dropped = asyncio.run(scenario())
+    assert label_of(kept) == "kept"
+    assert dropped.cancelled()
+    assert predictor.batches == [[b"kept"]]
+    assert sample("ml_batch_wait_seconds_count") - count_before == 1
+
+
+def test_batch_wait_ignores_requests_failed_at_forced_close_without_running():
+    """Requests still queued when a forced close fails them were never selected, so record no wait."""
+    gate = threading.Event()
+    predictor = FakePredictor(gate=gate)
+    count_before = sample("ml_batch_wait_seconds_count")
+
+    async def scenario():
+        """Block the first batch, queue two more requests, and force-close."""
+        batcher = DynamicBatcher(predictor, BatcherSettings(max_batch_size=1, max_wait_ms=1))
+        batcher.start()
+        tasks = [asyncio.create_task(batcher.submit(image)) for image in (b"running", b"queued-1", b"queued-2")]
+        await asyncio.to_thread(predictor.started.wait, 5)
+        await batcher.close(timeout=0.05)
+        gate.set()  # let the abandoned inference thread finish
+        return await asyncio.gather(*tasks, return_exceptions=True)
+
+    results = asyncio.run(scenario())
+    assert all(isinstance(r, BatcherClosedError) for r in results)
+    assert predictor.batches == [[b"running"]]
+    # Only "running" was selected for a batch; the two queued requests were not.
+    assert sample("ml_batch_wait_seconds_count") - count_before == 1
+
+
+def test_batch_wait_is_recorded_even_when_the_batch_then_fails():
+    """Wait ends at selection, before inference, so a failing batch still records both waits."""
+    predictor = FakePredictor(fail=RuntimeError("model crashed"))
+    count_before = sample("ml_batch_wait_seconds_count")
+
+    async def scenario():
+        """Submit two images into one failing batch."""
+        async with DynamicBatcher(predictor, BatcherSettings(max_batch_size=2, max_wait_ms=1000)) as batcher:
+            return await submit_all(batcher, [b"a", b"b"])
+
+    results = asyncio.run(scenario())
+    assert all(isinstance(r, InferenceServiceError) for r in results)
+    assert sample("ml_batch_wait_seconds_count") - count_before == 2
+
+
+def test_batch_wait_is_measured_with_perf_counter_per_request(monkeypatch: pytest.MonkeyPatch):
+    """Each request's wait is selection time minus its own `perf_counter` enqueue time.
+
+    The fake clock gives sub-millisecond waits (1.2 ms and 0.7 ms), finer
+    than the event loop clock's 15.6 ms tick on Windows, so the test passes
+    the same way on Windows and Linux and proves the loop clock is not used.
+    Calls in order: submit(a), submit(b), batch selection.
+    """
+    clock = StepClock([10.0, 10.0005, 10.0012], after=10.002)
+    monkeypatch.setattr(batcher_module, "time", clock)
+    predictor = FakePredictor()
+    count_before = sample("ml_batch_wait_seconds_count")
+    sum_before = sample("ml_batch_wait_seconds_sum")
+    le_1ms_before = sample("ml_batch_wait_seconds_bucket", le="0.001")
+    le_2_5ms_before = sample("ml_batch_wait_seconds_bucket", le="0.0025")
+
+    async def scenario():
+        """Submit two images that fill one batch (the 1 s window never expires)."""
+        async with DynamicBatcher(predictor, BatcherSettings(max_batch_size=2, max_wait_ms=1000)) as batcher:
+            return await submit_all(batcher, [b"a", b"b"])
+
+    results = asyncio.run(scenario())
+    assert [label_of(r) for r in results] == ["a", "b"]
+    assert predictor.batches == [[b"a", b"b"]]
+    assert sample("ml_batch_wait_seconds_count") - count_before == 2
+    assert sample("ml_batch_wait_seconds_sum") - sum_before == pytest.approx(0.0012 + 0.0007)
+    assert sample("ml_batch_wait_seconds_bucket", le="0.001") - le_1ms_before == 1  # b: 0.7 ms
+    assert sample("ml_batch_wait_seconds_bucket", le="0.0025") - le_2_5ms_before == 2  # a: 1.2 ms
+
+
+def test_perf_counter_resolves_sub_millisecond_waits_on_this_platform():
+    """`time.perf_counter` is fine-grained enough here (Windows 100 ns, Linux 1 ns) for 1 ms buckets."""
+    assert time.get_clock_info("perf_counter").resolution <= 1e-6

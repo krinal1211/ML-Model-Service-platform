@@ -16,3 +16,8 @@ python-dotenv>=1.2,<2
 # M4.0: gRPC runtime for app/generated/ (scheduler -> workers, workers -> manager).
 grpcio==1.86.1
 protobuf==7.37.1
+
+# M4 monitoring: Prometheus metric types and the metrics HTTP server used by
+# app/core/metrics.py (being wired into the processes step by step). Pure
+# Python with no required dependencies.
+prometheus-client==0.27.0

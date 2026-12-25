@@ -92,6 +92,26 @@ def env_int_list(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(values)
 
 
+def env_port(name: str, default: int) -> int:
+    """Read a TCP port setting where 0 is allowed and means "disabled".
+
+    Called by `Settings` field defaults (for example `METRICS_PORT`) with a
+    variable name and default; returns an integer from 0 to 65535, or raises
+    `ValueError` naming the variable for anything else, so a typo in `.env`
+    fails clearly at startup. Unlike `env_int`, 0 is valid here.
+    """
+    raw_value = os.getenv(name)
+    if raw_value is None or raw_value.strip() == "":
+        return default
+    try:
+        value = int(raw_value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer port, got {raw_value!r}.") from exc
+    if not 0 <= value <= 65535:
+        raise ValueError(f"{name} must be between 0 and 65535 (0 disables it), got {value}.")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     """Settings that can be overridden through environment variables.
@@ -156,6 +176,19 @@ class Settings:
     # for up to SCHEDULER_SHUTDOWN_GRACE_SECONDS (default 35 = the 30 s remote
     # call deadline plus a margin) before cancelling it unACKed.
     scheduler_shutdown_grace_seconds: int = env_int("SCHEDULER_SHUTDOWN_GRACE_SECONDS", 35)
+
+    # M4 monitoring: Prometheus metrics endpoint of a process without its own
+    # HTTP server (`app.core.metrics.start_metrics_server`). METRICS_PORT=0
+    # (the default) disables it, so local `.venv` runs are unchanged. Set it
+    # per process (each Compose service, or each local terminal), because two
+    # processes on one host cannot share a port. Localhost by default because
+    # the endpoint has no authentication. METRICS_PORT is the gRPC inference
+    # worker's; the scheduler has its own SCHEDULER_METRICS_PORT (also 0 = off)
+    # because local runs share one `.env`, so one variable cannot give the two
+    # processes different ports. Both use METRICS_HOST.
+    metrics_host: str = os.getenv("METRICS_HOST", "127.0.0.1")
+    metrics_port: int = env_port("METRICS_PORT", 0)
+    scheduler_metrics_port: int = env_port("SCHEDULER_METRICS_PORT", 0)
 
     # M2: job submission limits and lifetimes.
     max_upload_bytes: int = env_int("MAX_UPLOAD_BYTES", 10 * 1024 * 1024)

@@ -18,12 +18,25 @@ Design:
 - Every caller future is always resolved: with predictions, the image's
   `InvalidImageError`, an `InferenceServiceError` for a whole-batch failure,
   or `BatcherClosedError` if the batcher shuts down before running it.
+- Metrics (M4 monitoring, `app.core.metrics`): every batch that runs records
+  its real size (`ml_batch_size`, requests whose caller already left are not
+  counted) and how long the `predict_batch` call took, with outcome `ok` or
+  `error` (`ml_batch_inference_seconds`). A batch interrupted by a forced
+  close records no duration. Each request that is actually selected into a
+  batch records how long it waited in the queue (`ml_batch_wait_seconds`);
+  requests that were cancelled, timed out or failed at close are never
+  recorded. Recording never changes what callers receive.
+- Two clocks per request: `enqueued_at` (the event loop's clock) drives the
+  batching window, exactly as before; `queued_perf` (`time.perf_counter`) is
+  used only for the wait metric, because the loop's clock ticks in about
+  15.6 ms steps on Windows (Python 3.11), too coarse for a 10 ms window.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -31,6 +44,7 @@ from typing import Any, Protocol
 from PIL import Image
 
 from app.core.config import Settings
+from app.core.metrics import BATCH_INFERENCE_SECONDS, BATCH_SIZE, BATCH_WAIT_SECONDS
 from app.models.image_classification_model import BatchItemResult, ClassPrediction
 from app.services.inference_service import InferenceServiceError
 
@@ -90,11 +104,17 @@ class BatcherSettings:
 
 @dataclass
 class _Request:
-    """One caller's image, its result future and when it arrived (loop time)."""
+    """One caller's image, its result future and when it arrived.
+
+    `enqueued_at` is the event loop's time and decides when the batching
+    window ends. `queued_perf` is `time.perf_counter()` at the same moment and
+    is used only to measure the wait for `ml_batch_wait_seconds`.
+    """
 
     image: ImageInput
     future: asyncio.Future = field(repr=False)
     enqueued_at: float
+    queued_perf: float
 
 
 class DynamicBatcher:
@@ -168,7 +188,9 @@ class DynamicBatcher:
         if self._task is None:
             raise RuntimeError("DynamicBatcher.start() must be called before submit().")
         loop = asyncio.get_running_loop()
-        request = _Request(image=image, future=loop.create_future(), enqueued_at=loop.time())
+        request = _Request(
+            image=image, future=loop.create_future(), enqueued_at=loop.time(), queued_perf=time.perf_counter()
+        )
         self._pending.append(request)
         self._wakeup.set()
         return await request.future
@@ -254,12 +276,25 @@ class DynamicBatcher:
         not match) gives each caller its own `InferenceServiceError`. If this
         task is cancelled mid-batch (forced close), the callers get
         `BatcherClosedError`.
+
+        Metrics: once the live requests are known, and before inference,
+        each one records its queue wait (from `queued_perf` to now, one
+        `perf_counter` reading for the whole batch) and the batch records its
+        size; requests whose caller already left are in neither. The call's
+        duration is recorded as `ok`, or as `error` for an exception or a
+        wrong result count. A cancelled batch records no duration, because
+        the inference thread is still running.
         """
         live = [request for request in batch if not request.future.done()]
         if not live:
             return
+        selected = time.perf_counter()
+        for request in live:
+            BATCH_WAIT_SECONDS.observe(selected - request.queued_perf)
         # Size only: never log image bytes or request data.
         logger.info("Running batch of %d image(s).", len(live))
+        BATCH_SIZE.observe(len(live))
+        started = time.perf_counter()
         try:
             results = await self._run_in_thread(self._predictor.predict_batch, [r.image for r in live])
             if len(results) != len(live):
@@ -269,12 +304,14 @@ class DynamicBatcher:
                 _fail(request, BatcherClosedError("Batcher closed while the batch was running."))
             raise
         except Exception as exc:
+            BATCH_INFERENCE_SECONDS.labels(outcome="error").observe(time.perf_counter() - started)
             logger.warning("Batch of %d image(s) failed: %r", len(live), exc)
             for request in live:
                 error = InferenceServiceError("Batch image classification failed.")
                 error.__cause__ = exc
                 _fail(request, error)
             return
+        BATCH_INFERENCE_SECONDS.labels(outcome="ok").observe(time.perf_counter() - started)
 
         for request, result in zip(live, results):
             if request.future.done():

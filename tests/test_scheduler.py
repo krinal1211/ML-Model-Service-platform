@@ -14,12 +14,16 @@ from dataclasses import replace
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
+import urllib.request
 
 import pytest
 
+from app.core import metrics
 from app.core.config import PROJECT_ROOT, settings
 from app.services.classifier import PreClaimClassifier
 from app.services.inference_client import DEFAULT_TIMEOUT_SECONDS
@@ -813,3 +817,253 @@ def test_scheduler_never_imports_the_ml_or_api_stack() -> None:
     )
     assert completed.returncode == 0, completed.stderr
     assert "HEAVY=\n" in completed.stdout
+
+
+# --- M4 monitoring (P3): scheduler metrics server ----------------------------------------
+
+
+def free_port() -> int:
+    """Return a TCP port on 127.0.0.1 that is free right now (0 would mean "metrics disabled")."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def metrics_server_threads() -> list[threading.Thread]:
+    """Return the live threads running a prometheus_client server loop (`serve_forever`)."""
+    return [thread for thread in threading.enumerate() if "serve_forever" in thread.name]
+
+
+def scrape_metrics(port: int) -> str:
+    """Fetch the scheduler's `/metrics` page on 127.0.0.1:`port` and return it as text."""
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
+        return response.read().decode()
+
+
+def port_is_free(port: int) -> bool:
+    """Report whether a plain listener can bind 127.0.0.1:`port` (i.e. the metrics server let it go)."""
+    with socket.socket() as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+        return True
+
+
+@pytest.fixture
+def stop_metrics_afterwards():
+    """Make sure no metrics server outlives a test, even when the test fails before the scheduler stops it."""
+    yield
+    metrics.stop_metrics_server()
+
+
+def run_until_consuming(config, probe, events: list[str] | None = None):
+    """Run `run_scheduler` with fake components until its consume function has run `probe`, then stop.
+
+    Called by the metrics-server tests with the settings to use and an async
+    `probe()` that runs while the scheduler is up (e.g. a scrape). The fake
+    consume awaits the probe, sets `stop` and returns, so the normal shutdown
+    path runs. Returns the probe's result. Bounded by `TEST_TIMEOUT_SECONDS`.
+    """
+    seen = {}
+
+    async def consume(cfg, processor, *, stop) -> None:
+        """Fake consumer: run the probe while the scheduler is up, then stop it."""
+        seen["value"] = await probe()
+        stop.set()
+
+    async def scenario() -> None:
+        """Run the scheduler with fake components and the probing consumer."""
+        await run_scheduler(
+            config, stop=asyncio.Event(), components_factory=lambda cfg: fake_components(events if events is not None else []),
+            consume_fn=consume, reconnect_delay_seconds=0, shutdown_grace_seconds=5,
+        )
+
+    asyncio.run(asyncio.wait_for(scenario(), TEST_TIMEOUT_SECONDS))
+    return seen["value"]
+
+
+def test_scheduler_metrics_port_defaults_to_0_and_metrics_host_is_shared() -> None:
+    """Verify the scheduler's own port setting is off by default and the worker's settings are unchanged."""
+    assert settings.scheduler_metrics_port == 0
+    assert settings.metrics_port == 0
+    assert settings.metrics_host == "127.0.0.1"
+
+
+@pytest.mark.usefixtures("stop_metrics_afterwards")
+@pytest.mark.parametrize("worker_port", [0, "free"], ids=["all-off", "worker-port-set"])
+def test_scheduler_starts_no_metrics_server_when_its_port_is_0(worker_port) -> None:
+    """With SCHEDULER_METRICS_PORT=0 no server runs, even if the worker's METRICS_PORT is set in the same `.env`."""
+    config = replace(settings, scheduler_metrics_port=0, metrics_port=free_port() if worker_port == "free" else 0)
+
+    async def probe() -> int:
+        """Count metrics server threads while the scheduler is running."""
+        return len(metrics_server_threads())
+
+    assert run_until_consuming(config, probe) == 0
+
+
+@pytest.mark.usefixtures("stop_metrics_afterwards")
+def test_scheduler_serves_job_metrics_while_running_and_stops_the_server_on_shutdown() -> None:
+    """Verify `/metrics` answers with the job metrics while consuming, and the server is gone after a normal stop.
+
+    The server must also outlive the component cleanup (stopped last), and
+    the port must be free again afterwards.
+    """
+    port = free_port()
+    events: list[str] = []
+    config = replace(settings, scheduler_metrics_port=port)
+
+    async def probe() -> str:
+        """Scrape the scheduler's metrics page from a thread while it consumes."""
+        return await asyncio.to_thread(scrape_metrics, port)
+
+    text = run_until_consuming(config, probe, events)
+
+    assert "# TYPE ml_job_deliveries_total counter" in text
+    assert 'ml_job_deliveries_total{action="ACK"}' in text
+    assert "# TYPE ml_job_processing_seconds histogram" in text
+    assert "# TYPE ml_job_end_to_end_seconds histogram" in text
+    assert events == ["close pool", "close registry", "close store"]
+    assert metrics_server_threads() == []
+    assert port_is_free(port)
+
+
+@pytest.mark.usefixtures("stop_metrics_afterwards")
+def test_busy_metrics_port_fails_startup_before_anything_is_built() -> None:
+    """Verify a port already in use raises `MetricsServerError` before the components are built or consuming starts."""
+    events: list[str] = []
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        port = holder.getsockname()[1]
+        config = replace(settings, scheduler_metrics_port=port)
+
+        def factory(cfg) -> SchedulerComponents:
+            """Record that the components were built (they must not be)."""
+            events.append("built")
+            return fake_components(events)
+
+        with pytest.raises(metrics.MetricsServerError, match=f"Cannot serve metrics on 127.0.0.1:{port}"):
+            asyncio.run(asyncio.wait_for(
+                run_scheduler(config, stop=asyncio.Event(), components_factory=factory,
+                              consume_fn=ScriptedConsume(events), shutdown_grace_seconds=5),
+                TEST_TIMEOUT_SECONDS,
+            ))
+    assert events == []
+    assert metrics_server_threads() == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"scheduler_metrics_port": 70000}, "Metrics port must be an integer from 0 to 65535"),
+        ({"scheduler_metrics_port": -1}, "Metrics port must be an integer from 0 to 65535"),
+        ({"scheduler_metrics_port": 9102, "metrics_host": " "}, "Metrics host must be a non-empty host name"),
+    ],
+    ids=["port-too-large", "negative-port", "blank-host"],
+)
+def test_invalid_metrics_settings_are_rejected_before_anything_starts(overrides, message) -> None:
+    """Verify an unusable metrics address raises `ValueError` before any server, component or consumer starts."""
+    events: list[str] = []
+    with pytest.raises(ValueError, match=message):
+        asyncio.run(run_scheduler(
+            replace(settings, **overrides), stop=asyncio.Event(),
+            components_factory=lambda cfg: events.append("built"), consume_fn=ScriptedConsume(events),
+        ))
+    assert events == []
+    assert metrics_server_threads() == []
+
+
+@pytest.mark.usefixtures("stop_metrics_afterwards")
+def test_component_factory_failure_still_stops_the_metrics_server() -> None:
+    """Verify the metrics server started first is stopped again when building the components fails."""
+    port = free_port()
+
+    def failing_factory(cfg) -> SchedulerComponents:
+        """Fail like an invalid timing setting would."""
+        raise ValueError("bad component settings")
+
+    with pytest.raises(ValueError, match="bad component settings"):
+        asyncio.run(run_scheduler(
+            replace(settings, scheduler_metrics_port=port), stop=asyncio.Event(),
+            components_factory=failing_factory, consume_fn=ScriptedConsume([]),
+        ))
+    assert metrics_server_threads() == []
+    assert port_is_free(port)
+
+
+@pytest.mark.usefixtures("stop_metrics_afterwards")
+def test_cancelling_the_scheduler_stops_the_metrics_server_after_closing_everything() -> None:
+    """Verify cancelling `run_scheduler` (no `stop`) still closes the components and then stops the metrics server."""
+    port = free_port()
+    events: list[str] = []
+    consume = ScriptedConsume(events)
+
+    async def scenario() -> None:
+        """Start the scheduler, wait until it consumes, then cancel it."""
+        task = asyncio.create_task(run_scheduler(
+            replace(settings, scheduler_metrics_port=port), stop=asyncio.Event(),
+            components_factory=lambda cfg: fake_components(events), consume_fn=consume,
+            reconnect_delay_seconds=0, shutdown_grace_seconds=5,
+        ))
+        await consume.blocking.wait()
+        assert len(metrics_server_threads()) == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(scenario(), TEST_TIMEOUT_SECONDS))
+    assert events == ["consume 1", "consumer cancelled", "close pool", "close registry", "close store"]
+    assert metrics_server_threads() == []
+    assert port_is_free(port)
+
+
+def test_main_reports_a_metrics_server_error_and_exits_with_status_1(monkeypatch, caplog) -> None:
+    """Verify `main` logs a `MetricsServerError` as one clear startup error and exits 1."""
+
+    async def failing_serve() -> None:
+        """Fail like `run_scheduler` does when the metrics port is busy."""
+        raise metrics.MetricsServerError("Cannot serve metrics on 127.0.0.1:9102: the port is already in use")
+
+    monkeypatch.setattr(scheduler, "serve", failing_serve)
+    with caplog.at_level(logging.ERROR, logger="app.workers.scheduler"), pytest.raises(SystemExit) as exit_info:
+        scheduler.main()
+    assert exit_info.value.code == 1
+    assert "Scheduler failed to start: Cannot serve metrics on 127.0.0.1:9102" in caplog.text
+
+
+def test_invalid_scheduler_metrics_port_in_the_environment_fails_with_the_variable_name() -> None:
+    """Verify `SCHEDULER_METRICS_PORT=abc` fails the real entry point clearly while the settings load."""
+    completed = subprocess.run(
+        [sys.executable, "-m", "app.workers.scheduler"], cwd=PROJECT_ROOT, capture_output=True, text=True,
+        timeout=60, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "SCHEDULER_METRICS_PORT": "abc"},
+    )
+    assert completed.returncode != 0
+    assert "SCHEDULER_METRICS_PORT must be an integer port, got 'abc'." in completed.stderr
+
+
+def test_scheduler_with_metrics_stays_torch_free_and_starts_no_server_on_import() -> None:
+    """Verify, in a fresh interpreter, that the instrumented scheduler loads no ML/API stack and starts no server by itself.
+
+    Imports the scheduler (which now imports `app.core.metrics` and
+    prometheus_client), builds its real components, and checks that no
+    metrics thread is running: only `run_scheduler` with a non-zero
+    SCHEDULER_METRICS_PORT starts one.
+    """
+    code = (
+        "import asyncio, sys, threading\n"
+        "from app.core.config import settings\n"
+        "from app.workers.scheduler import close_components, create_scheduler\n"
+        "asyncio.run(close_components(create_scheduler(settings)))\n"
+        "assert 'prometheus_client' in sys.modules\n"
+        "heavy = [m for m in sys.modules if m.split('.')[0] in ('torch', 'torchvision', 'PIL', 'fastapi', 'starlette', 'numpy')]\n"
+        "servers = [t for t in threading.enumerate() if 'serve_forever' in t.name]\n"
+        "print('HEAVY=' + ','.join(sorted(heavy)) + ';SERVERS=' + str(len(servers)))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code], cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "HEAVY=;SERVERS=0" in completed.stdout

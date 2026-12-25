@@ -15,6 +15,8 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+import urllib.request
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,6 +25,7 @@ import grpc
 import pytest
 
 import app.workers.inference_server as server_module
+from app.core import metrics
 from app.core.config import Settings
 from app.generated import inference_pb2, inference_pb2_grpc
 from app.models.image_classification_model import BatchItemResult, ClassPrediction, ModelLoadError
@@ -268,10 +271,13 @@ def test_shutdown_after_grace_resolves_every_waiting_caller():
         {"worker_grpc_host": " "},
         {"dynamic_batch_max_size": 100},
         {"dynamic_batch_max_wait_ms": 5000},
+        {"metrics_port": 70000},
+        {"metrics_port": -1},
+        {"metrics_port": 9101, "metrics_host": " "},
     ],
 )
 def test_invalid_settings_fail_before_the_model_is_loaded(overrides):
-    """Bad server or batching settings raise `ValueError` without calling the model factory."""
+    """Bad server, batching or metrics settings raise `ValueError` without calling the model factory."""
     factory = FactorySpy()
     with pytest.raises(ValueError):
         asyncio.run(run_inference_server(worker_config(**overrides), predictor_factory=factory))
@@ -418,3 +424,112 @@ def test_entry_point_exits_with_a_clear_error_before_loading_the_model():
     assert message in result.stderr
     assert "Loading model" not in result.stderr
     assert "Traceback" not in result.stderr
+
+
+# --- M4 monitoring (P2): the worker's metrics server ---------------------------
+
+
+def free_port() -> int:
+    """Return a TCP port on 127.0.0.1 that is free right now (0 would mean "metrics disabled")."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def metrics_server_threads() -> list[threading.Thread]:
+    """Return the live threads running a prometheus_client server loop (`serve_forever`)."""
+    return [thread for thread in threading.enumerate() if "serve_forever" in thread.name]
+
+
+def scrape_metrics(port: int) -> str:
+    """Fetch the worker's `/metrics` page on 127.0.0.1:`port` and return it as text."""
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
+        return response.read().decode()
+
+
+@pytest.fixture
+def stop_metrics_afterwards():
+    """Make sure no metrics server outlives a test, even when the test fails before the worker stops it."""
+    yield
+    metrics.stop_metrics_server()
+
+
+def test_metrics_server_is_not_started_when_the_port_is_zero(stop_metrics_afterwards):
+    """With the default METRICS_PORT=0 the worker serves gRPC but starts no metrics server."""
+    before = len(metrics_server_threads())
+
+    async def scenario():
+        """Run a worker with default metrics settings and count server threads while it serves."""
+        async with running_worker(worker_config(), FactorySpy()) as (stub, _running, _stop, _task):
+            await stub.Predict(request(b"one"))
+            return len(metrics_server_threads())
+
+    assert worker_config().metrics_port == 0
+    assert asyncio.run(scenario()) == before
+    assert len(metrics_server_threads()) == before
+
+
+def test_metrics_server_serves_worker_metrics_and_stops_with_the_worker(stop_metrics_afterwards):
+    """With a metrics port the worker exposes its metrics while serving and frees the port on shutdown."""
+    port = free_port()
+    before = len(metrics_server_threads())
+
+    async def scenario():
+        """Serve one request, scrape `/metrics`, then shut the worker down and time it."""
+        async with running_worker(worker_config(metrics_port=port), FactorySpy()) as (stub, _running, stop, task):
+            await stub.Predict(request(b"one"))
+            page = await asyncio.to_thread(scrape_metrics, port)
+            threads_while_serving = len(metrics_server_threads())
+            started = time.perf_counter()
+            stop.set()
+            await asyncio.wait_for(task, 15)
+            return page, threads_while_serving, time.perf_counter() - started
+
+    page, threads_while_serving, shutdown_seconds = asyncio.run(scenario())
+    assert threads_while_serving == before + 1
+    assert 'ml_inference_requests_total{code="OK"}' in page
+    assert "ml_batch_size_count" in page and "ml_inference_in_flight" in page
+    assert len(metrics_server_threads()) == before
+    assert not port_is_listening(port)
+    # Generous bound: the 2 s grace from worker_config plus slack; it must not add a long wait.
+    assert shutdown_seconds < 5
+
+
+def test_busy_metrics_port_fails_before_the_model_is_loaded(stop_metrics_afterwards):
+    """A metrics port already in use raises `MetricsServerError` without loading the model or binding gRPC."""
+    factory = FactorySpy()
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        busy = holder.getsockname()[1]
+        with pytest.raises(metrics.MetricsServerError, match=str(busy)):
+            asyncio.run(run_inference_server(worker_config(metrics_port=busy), predictor_factory=factory))
+    assert factory.calls == []
+
+
+def test_startup_failure_after_the_metrics_server_started_stops_it(stop_metrics_afterwards):
+    """If the model fails to load, the already started metrics server is stopped and its port freed."""
+    port = free_port()
+    before = len(metrics_server_threads())
+
+    with pytest.raises(ModelLoadError):
+        asyncio.run(
+            run_inference_server(
+                worker_config(metrics_port=port), predictor_factory=FactorySpy(error=ModelLoadError("no weights"))
+            )
+        )
+    assert len(metrics_server_threads()) == before
+    assert not port_is_listening(port)
+
+
+def test_entry_point_reports_a_metrics_port_error_as_a_clear_startup_failure(monkeypatch, caplog):
+    """`main` logs a `MetricsServerError` as one "failed to start" line and exits with status 1."""
+    async def failing_serve():
+        """Stand in for `serve` and fail the way a busy metrics port does."""
+        raise metrics.MetricsServerError("Cannot serve metrics on 127.0.0.1:9101: the port is already in use.")
+
+    monkeypatch.setattr(server_module, "serve", failing_serve)
+    with caplog.at_level("ERROR", logger="app.workers.inference_server"), pytest.raises(SystemExit) as exit_info:
+        server_module.main()
+    assert exit_info.value.code == 1
+    assert any("Inference worker failed to start" in r.getMessage() and "9101" in r.getMessage() for r in caplog.records)

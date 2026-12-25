@@ -18,8 +18,9 @@ A local-first M.Tech CSE project that is growing into a miniature distributed ma
 - **M4.3 complete (gRPC worker server):** a standalone gRPC inference worker (`python -m app.workers.inference_server`) serves `Predict` and `Health` on `127.0.0.1:50051`, feeding requests through the `DynamicBatcher`, and shuts down gracefully. It does not use Redis or RabbitMQ. Since M4.5e the scheduler process sends it queued jobs; the smoke-test client `scripts/grpc_predict_smoke.py` can also call it directly. Its unit and in-process gRPC tests pass, and the manual smoke test against the real MobileNetV2 model passed 5/5 checks; see [M4.3: gRPC worker server](#m43-grpc-worker-server) and [Verified end-to-end behaviour (M4.3)](#verified-end-to-end-behaviour-m43).
 - **M4.4 implemented (worker registry and heartbeats):** a separate, lightweight WorkerManager process (`python -m app.workers.worker_manager`, `127.0.0.1:50052`) receives a heartbeat from every gRPC inference worker every 3 s and stores it in a Redis worker registry, which classifies each worker as HEALTHY, DRAINING or UNRESPONSIVE. Since M4.5 the `WorkerSelector` reads it to pick workers. Verified on the real stack; see [M4.4: worker registry and heartbeats](#m44-worker-registry-and-heartbeats) and [Verified end-to-end behaviour (M4.4)](#verified-end-to-end-behaviour-m44).
 - **M4.5 complete (remote inference through a separate scheduler):** a torch-free scheduler process (`python -m app.workers.scheduler`, M4.5e) consumes jobs from RabbitMQ and runs each one on a registered gRPC inference worker. `JobProcessor` depends only on a torch-free `Classifier` protocol (M4.5a); `RemoteClassifier` reserves the least-loaded HEALTHY worker (`WorkerSelector`, M4.5c) *before* the job is claimed, calls it with the async gRPC `InferenceClient` (M4.5b), and fails over once to another worker if the first is unreachable or overloaded (M4.5d). The RabbitMQ consumer now lives in its own torch-free module, `app/workers/job_consumer.py`, shared by the scheduler and the local worker, and the scheduler shuts down gracefully (`SCHEDULER_SHUTDOWN_GRACE_SECONDS`, 35 s). Verified by unit tests, by live in-process integration tests with real Redis, RabbitMQ and gRPC and fake predictors, and by a separate-process run with the real MobileNetV2 worker. The local worker (`python -m app.workers.inference_worker`) still works as before; run **either** it **or** the scheduler against a job queue, not both. See [M4.5: remote inference path](#m45-remote-inference-path) and [Verified end-to-end behaviour (M4.5e)](#verified-end-to-end-behaviour-m45e).
-- **M4 containerization implemented (C1–C5):** one multi-stage `Dockerfile` builds two images: a torch-free `core` image for the scheduler, WorkerManager and maintenance, and a CPU-only `ml` image with the MobileNetV2 weights for the API and the gRPC inference worker. `docker-compose.yml` runs all five application services next to Redis and RabbitMQ under the Compose profile `app`. The full stack was verified with the real model against an isolated Redis DB and RabbitMQ vhost. See [Run in Docker](#run-in-docker-m4-containerization) and [docs/DOCKER.md](docs/DOCKER.md).
-- **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, rate limiting, monitoring (for example Prometheus metrics), automatic scaling of schedulers or workers, Kubernetes, production deployment.
+- **M4 containerization implemented (C1–C5):** one multi-stage `Dockerfile` builds two images: a torch-free `core` image for the scheduler, WorkerManager and maintenance, and a CPU-only `ml` image with the MobileNetV2 weights for the API and the gRPC inference worker. `docker-compose.yml` runs all five application services next to Redis and RabbitMQ under the Compose profile `app` (the C5 state; M4 monitoring later added the `multi-worker` and `monitoring` profiles). The full stack was verified with the real model against an isolated Redis DB and RabbitMQ vhost. See [Run in Docker](#run-in-docker-m4-containerization) and [docs/DOCKER.md](docs/DOCKER.md).
+- **M4 monitoring implemented (Prometheus):** the gRPC inference workers and the scheduler export Prometheus metrics. The shared module `app/core/metrics.py` defines batch size, batch wait, batch inference time, `Predict` requests and in-flight requests, job delivery outcomes (ACK, REQUEUE, DELAY, REJECT), job processing time and end-to-end job latency. Prometheus 3.13.7 (Compose profile `monitoring`, UI on `127.0.0.1:9090`) scrapes them together with RabbitMQ's queue metrics. The profile `multi-worker` adds a second inference worker, and `--scale scheduler=2` runs two schedulers. Verified on the real stack (P6): 8/8 jobs completed and all 7 scrape targets were UP. With equal loads every job went to the first worker; see [Verified end-to-end behaviour (M4 monitoring)](#verified-end-to-end-behaviour-m4-monitoring).
+- **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, rate limiting, metrics for the API, WorkerManager and maintenance, alerting and dashboards, balanced selection across equally loaded workers, automatic scaling of schedulers or workers, Kubernetes, production deployment.
 
 ## Architecture
 
@@ -66,6 +67,7 @@ Run **either** the local worker **or** the scheduler against a job queue, not bo
 | gRPC inference worker (option 2) | `python -m app.workers.inference_server` | yes | Runs dynamically batched MobileNetV2 inference for `Predict` calls |
 | Maintenance (optional) | `python -m app.workers.maintenance` | no | Republishes stuck jobs (recovery sweep) |
 | Redis, RabbitMQ | Docker Compose | – | Redis: job state, leases, results, worker registry. RabbitMQ: delivery, delayed retries, dead-lettering |
+| Prometheus (optional, M4) | Docker Compose profile `monitoring` | no | Scrapes the metrics of the gRPC inference workers, the scheduler replicas and RabbitMQ; UI on `127.0.0.1:9090` |
 
 All processes run from the same `.venv`, or each in its own container (see [Run in Docker](#run-in-docker-m4-containerization)). The API and the process that consumes jobs (local worker or scheduler) share the `data/images` folder; the gRPC inference workers receive the image bytes in the call and never read that folder. Design details, failure handling and the Redis/RabbitMQ contracts are in [docs/architecture.md](docs/architecture.md).
 
@@ -82,6 +84,7 @@ app/
     grpc_options.py   gRPC message-size options shared by worker and clients (M4.3)
     media_types.py    Supported image types and image-reference naming
     clock.py          utc_now, the default clock (standard library only, M4.5a)
+    metrics.py        Prometheus metrics and the metrics HTTP server (torch-free, M4 monitoring)
   models/
     image_classification_model.py   MobileNetV2 loading, top-five inference, batch inference
   schemas/
@@ -126,7 +129,8 @@ docs/architecture.md  Architecture and design decisions
 docs/DOCKER.md        Building and running the containerized stack (M4)
 Dockerfile            Multi-stage build: core (torch-free) and ml (CPU PyTorch + weights) images
 .dockerignore         Keeps .env, data/, caches and the venv out of the build context
-docker-compose.yml    Redis and RabbitMQ; the application services under the "app" profile
+docker-compose.yml    Redis and RabbitMQ; profiles "app" (application), "multi-worker" (second worker), "monitoring" (Prometheus)
+prometheus.yml        Prometheus scrape configuration (workers, schedulers, RabbitMQ)
 rabbitmq.conf         RabbitMQ memory alarm (256 MiB)
 .env.example          Template for local credentials and optional settings
 requirements.txt      Local development install (includes the two groups below, test and codegen tools)
@@ -671,25 +675,45 @@ The API starts even when Redis or RabbitMQ are down: `/health` and `/v1/predict`
 ## Run in Docker (M4 containerization)
 
 Instead of the `.venv` processes above, the whole platform can run in containers. Two images are built from the `Dockerfile`:
-- `ml-serving-core:c3`, torch-free, for the scheduler, WorkerManager and maintenance;
-- `ml-serving-ml:c3`, with CPU-only PyTorch and the MobileNetV2 weights, for the API and the gRPC inference worker.
+- `ml-serving-core:m4`, torch-free, for the scheduler, WorkerManager and maintenance;
+- `ml-serving-ml:m4`, with CPU-only PyTorch and the MobileNetV2 weights, for the API and the gRPC inference workers.
 
-Compose runs five application services (`api`, `scheduler`, `worker-manager`, `inference-worker`, `maintenance`) next to Redis and RabbitMQ:
-- They sit under the profile `app`, so a plain `docker compose up -d` still starts only Redis and RabbitMQ.
-- Only the API is published, on `127.0.0.1:8000`.
+The C3–C5 steps used the tags `:c3`. Those images predate the metrics code; Compose now refers only to `:m4`.
+
+Compose profiles:
+
+| Profile | Starts | Note |
+|---|---|---|
+| (none) | `redis`, `rabbitmq` | a plain `docker compose up -d` |
+| `app` | `api`, `scheduler`, `worker-manager`, `inference-worker`, `maintenance` | the application with one worker |
+| `multi-worker` | `inference-worker-2` | only together with `app`; it advertises its own hostname, `inference-worker-2:50051` |
+| `monitoring` | `prometheus` | UI on <http://127.0.0.1:9090> |
+
+- Only the API (`127.0.0.1:8000`) and the Prometheus UI (`127.0.0.1:9090`) are published, both on localhost only; the gRPC and metrics ports stay inside the Compose network.
+- `--scale scheduler=2` runs two scheduler replicas on the same queue; Prometheus finds both through DNS.
 - The API and the scheduler share the named volume `image-data`.
 
-From the project folder (PowerShell):
+From the project folder (PowerShell), build the images, then start the application with one worker:
 
 ```powershell
-docker build --target core -t ml-serving-core:c3 .
-docker build --target ml   -t ml-serving-ml:c3   .
+docker build --target core -t ml-serving-core:m4 .
+docker build --target ml   -t ml-serving-ml:m4   .
 docker compose --profile app up -d --wait
 docker compose --profile app ps
 curl.exe http://127.0.0.1:8000/health
 ```
 
-To stop only the application services:
+Or start the monitored stack with two workers and two schedulers. This is the command verified in P6:
+
+```powershell
+docker compose --profile app --profile multi-worker --profile monitoring up -d --no-recreate --no-build --pull never --scale scheduler=2
+```
+
+- `--no-recreate` keeps the existing Redis and RabbitMQ containers as they are. On the development laptop they were created from WSL, so from PowerShell Compose sees a different `rabbitmq.conf` mount path and would otherwise **recreate (restart) the broker**.
+- `--no-build` and `--pull never` make Compose use only images that are already present.
+- Repeat `--scale scheduler=2` on later `up` commands, or Compose goes back to one scheduler.
+
+To stop only the five `app` services (with the monitored stack, `inference-worker-2` and `prometheus` keep running; the command for all profiles is in [docs/DOCKER.md](docs/DOCKER.md#4-running-the-system) and has not been run yet):
 
 ```powershell
 docker compose --profile app down api scheduler worker-manager inference-worker maintenance
@@ -701,7 +725,31 @@ Before the first containerized start, run `docker compose --profile app --dry-ru
 
 Run **either** the containerized stack **or** the `.venv` processes, not both: they would consume the same queue and both APIs want port 8000. Rebuild the images after code changes, because the code is copied into them.
 
-Configuration, storage, resource limits, the C5 verification results and troubleshooting are in [docs/DOCKER.md](docs/DOCKER.md).
+### Monitoring (Prometheus)
+
+- **Setup:**
+  - Prometheus 3.13.7 (`prom/prometheus:v3.13.7`, pinned by digest), configured by `prometheus.yml` (mounted read-only).
+  - It scrapes every 5 s: both workers (`:9100`), every scheduler replica (`:9101`, found through DNS), RabbitMQ's aggregated metrics and per-queue metrics (`:15692`), and itself.
+  - Data is kept in the volume `prometheus-data` for 2 days or 256 MB.
+  - The UI is bound to `127.0.0.1:9090`, so it is reachable only from this machine. Prometheus has no login.
+- **Application metrics:**
+
+  | Metric | Recorded by | Shows |
+  |---|---|---|
+  | `ml_inference_requests_total{code}`, `ml_inference_request_seconds{code}` | inference worker | gRPC `Predict` requests and their duration, including the batching wait |
+  | `ml_inference_in_flight` | inference worker | requests being handled right now |
+  | `ml_batch_size`, `ml_batch_wait_seconds`, `ml_batch_inference_seconds{outcome}` | inference worker | dynamic batches: size, queue wait, inference time |
+  | `ml_job_deliveries_total{action}` | scheduler | delivery outcomes: `ACK`, `REQUEUE`, `DELAY`, `REJECT` |
+  | `ml_job_processing_seconds{action}` | scheduler | time to process one message |
+  | `ml_job_end_to_end_seconds` | scheduler | submission to the stored result, recorded once per completed job |
+
+  RabbitMQ queue depth and consumers come from its plugin, for example `rabbitmq_detailed_queue_messages` and `rabbitmq_detailed_queue_consumers` per queue. The API, WorkerManager and maintenance have no metrics yet, so there are no HTTP request metrics.
+- **Reading the metrics:**
+  - Some series appear only after the first matching request or job. For example, `ml_inference_requests_total{code="OK"}` appears after a worker's first `Predict`.
+  - Because every process shares the same metric definitions, some processes export zero-valued series for metrics they never record: the schedulers export the batch metrics and `ml_inference_in_flight`, and the workers export `ml_job_end_to_end_seconds`. Filter queries by `job`, for example `sum by (action) (increase(ml_job_deliveries_total{job="scheduler"}[15m]))`.
+  - For local `.venv` runs the metrics servers are off by default (`METRICS_PORT=0`, `SCHEDULER_METRICS_PORT=0`).
+
+Configuration, storage, resource limits, the full metric list and example queries, the C5 and P6 verification results and troubleshooting are in [docs/DOCKER.md](docs/DOCKER.md).
 
 ## Run tests
 
@@ -830,6 +878,30 @@ Both tests passed 5 consecutive runs on their own and the seven-test file passed
 - **Test launcher note:** processes started by an automated launcher inherited Windows' "ignore Ctrl+C" setting, so the first scheduler ignored Ctrl+C. The launcher had to clear that setting for its child processes; a process started from a normal terminal is not affected.
 - **Cleanup:** the temporary vhost and user were deleted, the two test job keys were deleted by name and the worker registry keys expired by themselves (DB 15 empty, nothing flushed). The development vhost and its existing DLQ message were untouched.
 
+## Verified end-to-end behaviour (M4 monitoring)
+
+Real-stack verification on 2026-12-24 (P6), on the development laptop:
+- All nine Compose services ran with the `:m4` images and two scheduler replicas, started with the command in [Run in Docker](#run-in-docker-m4-containerization).
+- The stack used the default Redis DB 0 and RabbitMQ vhost `/`, not an isolated test environment.
+- These are **functional checks, not a performance benchmark**. The 8 jobs used synthetic JPEGs from `make_test_image` in `scripts/grpc_predict_smoke.py`.
+
+- **Startup:** every container ran, with 0 restarts and 0 OOM kills, and every health-checked service was healthy, including Prometheus, whose `wget` health check was verified. Redis and RabbitMQ kept their original containers (`--no-recreate`).
+- **Discovery:** both workers registered as healthy with their own worker IDs and addresses. Prometheus reported **all 7 targets UP**: both workers, **two distinct scheduler targets** found through DNS, RabbitMQ aggregated and per-queue metrics, and itself. The main queue showed 2 consumers.
+- **Jobs:** 4 jobs one at a time, then 4 with at most 2 in flight.
+  - **8/8 COMPLETED** on attempt 1, each result persisted in Redis and identical to the API response.
+  - **One ACK per job:** the scheduler's ACK counter and RabbitMQ's broker-wide ACK counter each rose by 1 after each of the 4 sequential jobs and by 4 in total for the 4 concurrent jobs (per-job increases were not measured there), 8 in total.
+  - **No retries, redeliveries or duplicate completions**: `ml_job_end_to_end_seconds_count` was 8.
+  - The existing DLQ message stayed untouched (1 message throughout).
+- **Distribution:**
+  - The two schedulers handled 4 jobs each.
+  - **Worker 1 processed all 8 jobs and worker 2 none.** When both workers report the same load, the selector breaks the tie by worker ID; that is most likely what happened here (inferred from the code and the outcome; the registry values at selection time were not captured). So the second worker currently provides failover capacity, not demonstrated load balancing. Changing the selector is deferred.
+  - Twice, two jobs arriving together were batched into one inference call of 2 images, so worker 1 ran 6 batches for the 8 images.
+- **Observations, not guarantees:**
+  - Average batch wait was 12.8 ms. Average end-to-end latency was 1.24 s over 8 jobs, and the first, cold job took 4.78 s.
+  - Total container memory was about 1,437.6 MiB after the jobs, in a Docker VM of about 3,850 MiB: worker 1 about 410 MiB, worker 2 about 306 MiB and Prometheus about 107.7 MiB.
+
+Details, including what P6 did not verify, are in [docs/DOCKER.md](docs/DOCKER.md#9-verification-of-the-monitored-stack-with-two-workers-p6).
+
 ## Known limitations
 
 - **Crash recovery waits for the lease:** a job held by a crashed worker is retried once its 30 s lease expires, about 30–35 s including the 5 s re-check delay.
@@ -857,4 +929,6 @@ Both tests passed 5 consecutive runs on their own and the seven-test file passed
 - **No worker means repeated delays** (M4.5): while no inference worker is available, every message on the remote path, including duplicates of finished jobs, cycles through the 5 s delay queue unclaimed until a worker returns.
 - **Worker reservations are per process** (M4.5): several scheduler processes would see each other's load only through the workers' heartbeats (up to about 4 s old), so together they could briefly exceed a worker's per-scheduler limit; the worker's own concurrency limit and failover still apply.
 - **`/health` is liveness only;** it does not report Redis or RabbitMQ status.
-- **Containerized stack** (M4): one Docker host only, one inference worker by default (more need separately named services, not `--scale`), local images that must be rebuilt after code changes, and plaintext internal gRPC. A real RabbitMQ container restart and maintenance's publish-after-reconnect were not verified. See [docs/DOCKER.md](docs/DOCKER.md#9-limitations-of-the-containerized-stack).
+- **Containerized stack** (M4): one Docker host only; one inference worker by default, two with the `multi-worker` profile (more need separately named services, not `--scale`); local images that must be rebuilt after code changes; plaintext internal gRPC and metrics endpoints. A real RabbitMQ container restart and maintenance's publish-after-reconnect were not verified. See [docs/DOCKER.md](docs/DOCKER.md#11-limitations-of-the-containerized-stack).
+- **Equally loaded workers are not balanced** (M4): the `WorkerSelector` breaks ties by worker ID, and with `prefetch=1` plus 3 s heartbeats the reported loads are most likely equal at most choices (inferred from the code; not captured). In P6 the first worker ran all 8 jobs. The second worker adds failover capacity, not proven load sharing; selector changes are deferred.
+- **Monitoring is partial** (M4): only the inference workers and the scheduler export application metrics. There is no alerting and no dashboard, Prometheus keeps 2 days or 256 MB of history, and its UI has no login (it is bound to `127.0.0.1` only).

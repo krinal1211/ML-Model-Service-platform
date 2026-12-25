@@ -1,0 +1,55 @@
+# Prometheus configuration for the ml-serving Compose stack (M4 monitoring).
+# Mounted read-only into the `prometheus` service (profile "monitoring"):
+#   docker compose --profile app --profile monitoring up -d
+# Every target is reached by its Compose service name on the Compose network;
+# none of these metrics ports is published to the host.
+
+global:
+  # Job and batch durations are sub-second, so scrape often. The timeout must
+  # not exceed the interval.
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # gRPC inference workers (app.workers.inference_server, METRICS_PORT=9100):
+  # batch size, batch wait, batch inference time, Predict requests and
+  # in-flight calls. inference-worker-2 runs only with --profile multi-worker;
+  # without it that target is reported as down (up = 0).
+  - job_name: inference-worker
+    static_configs:
+      - targets: ["inference-worker:9100", "inference-worker-2:9100"]
+
+  # Scheduler replicas (app.workers.scheduler, SCHEDULER_METRICS_PORT=9101):
+  # job deliveries, processing time and end-to-end latency. Replicas from
+  # `--scale scheduler=N` share one service name; Docker's DNS returns one
+  # address per replica, so each becomes its own target. A stopped replica
+  # disappears from the list instead of showing up = 0.
+  - job_name: scheduler
+    dns_sd_configs:
+      - names: ["scheduler"]
+        type: A
+        port: 9101
+        refresh_interval: 15s
+
+  # RabbitMQ (rabbitmq_prometheus plugin): node-wide totals.
+  - job_name: rabbitmq
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  # RabbitMQ per-queue depth and consumers (ml.jobs.image_classification, the
+  # two delay queues and the dead-letter queue) for vhost "/". Prometheus
+  # requests /metrics/detailed?family=queue_coarse_metrics
+  # &family=queue_consumer_count&vhost=%2F.
+  - job_name: rabbitmq-queues
+    metrics_path: /metrics/detailed
+    params:
+      vhost: ["/"]
+      family: ["queue_coarse_metrics", "queue_consumer_count"]
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  # Prometheus itself.
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

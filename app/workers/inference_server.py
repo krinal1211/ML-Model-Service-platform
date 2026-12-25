@@ -24,14 +24,26 @@ Status codes (agreed in the M4.3 design):
 Client-facing details are fixed, generic strings; exception text and stack
 traces only go to the worker log.
 
-Lifecycle (`run_inference_server`): validate settings → set torch threads and
+Metrics (M4 monitoring, `app.core.metrics`): every `Predict` call that
+reaches the handler is counted once with its final gRPC status code
+(`ml_inference_requests_total`) and timed from entry to answer
+(`ml_inference_request_seconds`); a call cancelled by its client or deadline
+counts as CANCELLED. Calls refused by gRPC itself (RESOURCE_EXHAUSTED at the
+concurrency limit) never reach the handler and are not counted.
+`ml_inference_in_flight` follows the accepted calls (`in_flight`). The only
+label is the status code name, never a job ID or error text. When
+`METRICS_PORT` is not 0, the worker serves these on `/metrics` from startup
+(before the model loads) until shutdown.
+
+Lifecycle (`run_inference_server`): validate settings → start the metrics
+server if enabled → set torch threads and
 load the model → start the `DynamicBatcher` → build, bind and start the gRPC
 server → start heartbeats to the WorkerManager with the actual port (M4.4d;
 the worker serves even if no manager is reachable) → serve until
 SIGINT/SIGTERM → mark NOT_SERVING (new calls answered with UNAVAILABLE) → stop
 periodic heartbeats and report capacity 0 (draining) → wait up to the grace
 period for in-flight calls, with the batcher still running → stop gRPC → close
-the batcher and the heartbeat channel. Python cannot stop an inference thread that is already running; on
+the batcher and the heartbeat channel → stop the metrics server. Python cannot stop an inference thread that is already running; on
 exit the process waits for it to finish.
 """
 
@@ -50,6 +62,15 @@ import grpc
 
 from app.core.config import Settings, settings
 from app.core.grpc_options import grpc_message_options  # re-exported for existing callers
+from app.core.metrics import (
+    INFERENCE_IN_FLIGHT,
+    INFERENCE_REQUEST_SECONDS,
+    INFERENCE_REQUESTS,
+    MetricsServerError,
+    start_metrics_server,
+    stop_metrics_server,
+    validate_metrics_address,
+)
 from app.generated import inference_pb2, inference_pb2_grpc
 from app.models.image_classification_model import (
     ClassPrediction,
@@ -177,6 +198,19 @@ def to_predict_response(job_id: str, predictions: list[ClassPrediction]) -> infe
     )
 
 
+def record_request(code: grpc.StatusCode, started: float) -> None:
+    """Count one finished `Predict` call and record its duration under its status code.
+
+    Called by `InferenceGrpcServicer.Predict` exactly once per call, just
+    before it returns or aborts, with the final status (OK, INVALID_ARGUMENT,
+    INTERNAL, UNAVAILABLE or CANCELLED) and the `time.perf_counter()` value
+    taken when the call entered the handler. The label is the status name, a
+    small fixed set. Returns nothing.
+    """
+    INFERENCE_REQUESTS.labels(code=code.name).inc()
+    INFERENCE_REQUEST_SECONDS.labels(code=code.name).observe(time.perf_counter() - started)
+
+
 class InferenceGrpcServicer(inference_pb2_grpc.InferenceServicer):
     """Async gRPC handlers for `Predict` and `Health`, backed by a `DynamicBatcher`."""
 
@@ -239,20 +273,32 @@ class InferenceGrpcServicer(inference_pb2_grpc.InferenceServicer):
         an ordinary `Exception` that a broad handler would otherwise swallow.
         If the client cancels or its deadline passes, gRPC cancels this
         handler and the batcher drops the request if its batch has not started.
+
+        Metrics: each call is recorded once by `record_request` with its final
+        status, before the abort or return (an abort raises, so nothing after
+        it would run); a cancellation is recorded as CANCELLED and re-raised
+        unchanged. The in-flight gauge moves together with `in_flight`.
         """
+        started = time.perf_counter()
         problem = validate_predict_request(request, self._max_image_bytes)
         if problem is not None:
+            record_request(grpc.StatusCode.INVALID_ARGUMENT, started)
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, problem)
         if not self.serving:
+            record_request(grpc.StatusCode.UNAVAILABLE, started)
             await context.abort(grpc.StatusCode.UNAVAILABLE, DETAIL_SHUTTING_DOWN)
 
         code: grpc.StatusCode | None = None
         detail = DETAIL_INTERNAL
         self._in_flight += 1
+        INFERENCE_IN_FLIGHT.inc()
         self._idle.clear()
         try:
             predictions = await self._batcher.submit(request.image)
             response = to_predict_response(request.job_id, predictions)
+        except asyncio.CancelledError:
+            record_request(grpc.StatusCode.CANCELLED, started)
+            raise
         except InvalidImageError:
             logger.info("Job %s: image could not be decoded.", request.job_id)
             code, detail = grpc.StatusCode.INVALID_ARGUMENT, DETAIL_UNDECODABLE_IMAGE
@@ -267,9 +313,11 @@ class InferenceGrpcServicer(inference_pb2_grpc.InferenceServicer):
             code, detail = grpc.StatusCode.INTERNAL, DETAIL_INTERNAL
         finally:
             self._in_flight -= 1
+            INFERENCE_IN_FLIGHT.dec()
             if self._in_flight == 0:
                 self._idle.set()
 
+        record_request(code if code is not None else grpc.StatusCode.OK, started)
         if code is not None:
             await context.abort(code, detail)
         return response
@@ -425,40 +473,53 @@ async def run_inference_server(
     after that (tests use it to learn the port).
     Startup failures (`ModelLoadError`, `ServerBindError`) are raised after
     any partly started parts were stopped.
+
+    Metrics (M4 monitoring): with `METRICS_PORT` not 0, the metrics server
+    starts after the settings are validated and before the model loads, so
+    a busy metrics port (`MetricsServerError`) fails fast without loading
+    the model. It is stopped last, on every exit path, after the gRPC server,
+    batcher and heartbeats (stopping it takes at most about half a second).
+    With port 0 nothing is started or stopped.
     """
     batcher_settings = BatcherSettings.from_settings(config)
     server_settings = GrpcServerSettings.from_settings(config)
     heartbeat_settings = HeartbeatSenderSettings.from_settings(config)
+    validate_metrics_address(config.metrics_host, config.metrics_port)
     stop = stop or asyncio.Event()
 
-    logger.info("Loading model (torch threads=%d) ...", config.torch_num_threads)
-    started = time.perf_counter()
-    predictor = await asyncio.to_thread(predictor_factory, config)
-    logger.info("Model loaded in %.1f s.", time.perf_counter() - started)
-    if stop.is_set():
-        logger.info("Stop requested during model loading; not starting the server.")
-        return
-
-    running = await start_worker_server(predictor, batcher_settings, server_settings)
+    metrics_port = start_metrics_server(config.metrics_host, config.metrics_port)
     try:
-        running.heartbeat = create_heartbeat_sender(
-            heartbeat_settings, port=running.port,
-            capacity=server_settings.max_concurrent_rpcs, active_jobs=lambda: running.servicer.in_flight,
-        )
-        if running.heartbeat is not None:
-            running.heartbeat.start()
-        logger.info(
-            "Inference worker serving on %s:%d (max %d concurrent RPCs; batches of up to %d images or %d ms).",
-            running.host, running.port, server_settings.max_concurrent_rpcs,
-            batcher_settings.max_batch_size, batcher_settings.max_wait_ms,
-        )
-        if on_ready is not None:
-            result = on_ready(running)
-            if asyncio.iscoroutine(result):
-                await result
-        await stop.wait()
+        logger.info("Loading model (torch threads=%d) ...", config.torch_num_threads)
+        started = time.perf_counter()
+        predictor = await asyncio.to_thread(predictor_factory, config)
+        logger.info("Model loaded in %.1f s.", time.perf_counter() - started)
+        if stop.is_set():
+            logger.info("Stop requested during model loading; not starting the server.")
+            return
+
+        running = await start_worker_server(predictor, batcher_settings, server_settings)
+        try:
+            running.heartbeat = create_heartbeat_sender(
+                heartbeat_settings, port=running.port,
+                capacity=server_settings.max_concurrent_rpcs, active_jobs=lambda: running.servicer.in_flight,
+            )
+            if running.heartbeat is not None:
+                running.heartbeat.start()
+            logger.info(
+                "Inference worker serving on %s:%d (max %d concurrent RPCs; batches of up to %d images or %d ms).",
+                running.host, running.port, server_settings.max_concurrent_rpcs,
+                batcher_settings.max_batch_size, batcher_settings.max_wait_ms,
+            )
+            if on_ready is not None:
+                result = on_ready(running)
+                if asyncio.iscoroutine(result):
+                    await result
+            await stop.wait()
+        finally:
+            await stop_worker_server(running, server_settings.shutdown_grace_seconds)
     finally:
-        await stop_worker_server(running, server_settings.shutdown_grace_seconds)
+        if metrics_port is not None:
+            stop_metrics_server()
 
 
 async def serve(
@@ -485,13 +546,13 @@ def main() -> None:
     """Command-line entry point: `python -m app.workers.inference_server`.
 
     Configures logging and runs until SIGINT/SIGTERM (Ctrl+C). Configuration,
-    model-loading and bind errors are logged as one clear line and exit with
-    status 1.
+    model-loading, bind and metrics-port errors are logged as one clear line
+    and exit with status 1.
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
         asyncio.run(serve())
-    except (ValueError, ModelLoadError, ServerBindError) as exc:
+    except (ValueError, ModelLoadError, ServerBindError, MetricsServerError) as exc:
         logger.error("Inference worker failed to start: %s", exc)
         sys.exit(1)
     except KeyboardInterrupt:

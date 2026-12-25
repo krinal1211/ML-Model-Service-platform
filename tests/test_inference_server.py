@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 
 import grpc
 import pytest
+from prometheus_client import REGISTRY, generate_latest
 
 from app.core.config import GRPC_MESSAGE_MARGIN_BYTES, Settings
 from app.generated import inference_pb2, inference_pb2_grpc
@@ -508,3 +509,168 @@ def test_invalid_server_settings_are_rejected(kwargs):
     """Out-of-range server settings fail at construction."""
     with pytest.raises(ValueError):
         GrpcServerSettings(**kwargs)
+
+
+# --- M4 monitoring (P2): request metrics --------------------------------------
+
+
+def sample(name: str, **labels: str) -> float:
+    """Return the current value of one sample in the default Prometheus registry (0 if absent).
+
+    Called by the metric tests below before and after a scenario, so they
+    assert deltas and stay independent of earlier tests in the session.
+    """
+    return REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+def request_samples(code: str) -> tuple[float, float]:
+    """Return (requests counter, request-duration observation count) for one status code."""
+    return sample("ml_inference_requests_total", code=code), sample("ml_inference_request_seconds_count", code=code)
+
+
+def test_successful_request_is_counted_and_timed_as_ok():
+    """One successful Predict over gRPC adds one OK count and one OK duration; in-flight returns to its start."""
+    predictor = FakePredictor()
+    before = request_samples("OK")
+    sum_before = sample("ml_inference_request_seconds_sum", code="OK")
+    in_flight_before = sample("ml_inference_in_flight")
+
+    async def scenario():
+        """Send one valid Predict call."""
+        async with serving_fake(predictor) as (stub, _servicer, _batcher):
+            return await stub.Predict(inference_pb2.PredictRequest(job_id=job_id(), image=b"cat"))
+
+    response = asyncio.run(scenario())
+    assert response.predictions[0].label == "cat-top"
+    after = request_samples("OK")
+    assert (after[0] - before[0], after[1] - before[1]) == (1, 1)
+    assert sample("ml_inference_request_seconds_sum", code="OK") - sum_before > 0
+    assert sample("ml_inference_in_flight") == in_flight_before
+
+
+@pytest.mark.parametrize(
+    ("make_servicer", "request_kwargs", "code"),
+    [
+        (lambda: InferenceGrpcServicer(RaisingBatcher(RuntimeError("unused")), max_image_bytes=IMAGE_LIMIT),
+         {"job_id": "not-a-uuid", "image": b"a"}, "INVALID_ARGUMENT"),
+        (lambda: InferenceGrpcServicer(RaisingBatcher(InvalidImageError("x")), max_image_bytes=IMAGE_LIMIT),
+         None, "INVALID_ARGUMENT"),
+        (lambda: InferenceGrpcServicer(RaisingBatcher(InferenceServiceError("x")), max_image_bytes=IMAGE_LIMIT),
+         None, "INTERNAL"),
+        (lambda: InferenceGrpcServicer(RaisingBatcher(ValueError("x")), max_image_bytes=IMAGE_LIMIT),
+         None, "INTERNAL"),
+        (lambda: InferenceGrpcServicer(RaisingBatcher(BatcherClosedError("x")), max_image_bytes=IMAGE_LIMIT),
+         None, "UNAVAILABLE"),
+    ],
+    ids=["validation", "undecodable-image", "batch-failure", "unexpected-error", "batcher-closed"],
+)
+def test_failed_request_is_counted_and_timed_under_its_status_code(make_servicer, request_kwargs, code):
+    """Every failure path records exactly one count and one duration under the status it aborts with."""
+    context = FakeContext()
+    servicer = make_servicer()
+    before = request_samples(code)
+    ok_before = request_samples("OK")
+    in_flight_before = sample("ml_inference_in_flight")
+    kwargs = request_kwargs or {"job_id": job_id(), "image": b"a"}
+
+    with pytest.raises(AbortCalled):
+        asyncio.run(servicer.Predict(inference_pb2.PredictRequest(**kwargs), context))
+
+    assert [aborted_code.name for aborted_code, _ in context.aborts] == [code]
+    after = request_samples(code)
+    assert (after[0] - before[0], after[1] - before[1]) == (1, 1)
+    assert request_samples("OK") == ok_before
+    assert sample("ml_inference_in_flight") == in_flight_before
+
+
+def test_request_refused_during_shutdown_is_counted_as_unavailable():
+    """A Predict call after shutdown began is counted once as UNAVAILABLE and never enters in-flight."""
+    predictor = FakePredictor()
+    before = request_samples("UNAVAILABLE")
+    in_flight_before = sample("ml_inference_in_flight")
+
+    async def scenario():
+        """Begin shutdown, then send one Predict call over gRPC."""
+        async with serving_fake(predictor) as (stub, servicer, _batcher):
+            servicer.begin_shutdown()
+            return await call_status(stub.Predict(inference_pb2.PredictRequest(job_id=job_id(), image=b"a")))
+
+    assert asyncio.run(scenario()) == (grpc.StatusCode.UNAVAILABLE, DETAIL_SHUTTING_DOWN)
+    after = request_samples("UNAVAILABLE")
+    assert (after[0] - before[0], after[1] - before[1]) == (1, 1)
+    assert sample("ml_inference_in_flight") == in_flight_before
+
+
+def test_in_flight_gauge_follows_accepted_calls():
+    """While two calls wait on a blocked batch the gauge is 2 higher; afterwards it is back where it was."""
+    gate = threading.Event()
+    predictor = FakePredictor(gate=gate)
+    before = sample("ml_inference_in_flight")
+
+    async def scenario():
+        """Start two calls into one blocked batch, read the gauge, then release the batch."""
+        async with serving_fake(predictor, BatcherSettings(max_batch_size=2, max_wait_ms=1000)) as (stub, servicer, _b):
+            calls = [
+                asyncio.ensure_future(stub.Predict(inference_pb2.PredictRequest(job_id=job_id(), image=n)))
+                for n in (b"a", b"b")
+            ]
+            await asyncio.to_thread(predictor.started.wait, 5)
+            during = sample("ml_inference_in_flight") - before, servicer.in_flight
+            gate.set()
+            await asyncio.gather(*calls)
+            return during
+
+    during = asyncio.run(scenario())
+    assert during == (2, 2)
+    assert sample("ml_inference_in_flight") == before
+
+
+def test_cancelled_request_is_counted_as_cancelled():
+    """A call cancelled by its client while queued is counted once as CANCELLED; in-flight returns to its start."""
+    gate = threading.Event()
+    predictor = FakePredictor(gate=gate)
+    before = request_samples("CANCELLED")
+    in_flight_before = sample("ml_inference_in_flight")
+
+    async def scenario():
+        """Block the first batch, cancel a queued call, then release (as in the cancellation test above)."""
+        async with serving_fake(predictor, BatcherSettings(max_batch_size=1, max_wait_ms=1)) as (stub, _s, _b):
+            first = asyncio.ensure_future(stub.Predict(inference_pb2.PredictRequest(job_id=job_id(), image=b"first")))
+            await asyncio.to_thread(predictor.started.wait, 5)
+            queued = stub.Predict(inference_pb2.PredictRequest(job_id=job_id(), image=b"cancelled"))
+            await asyncio.sleep(0.1)
+            queued.cancel()
+            await asyncio.sleep(0.1)
+            gate.set()
+            await first
+            await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())
+    after = request_samples("CANCELLED")
+    assert (after[0] - before[0], after[1] - before[1]) == (1, 1)
+    assert sample("ml_inference_in_flight") == in_flight_before
+    assert predictor.batches == [[b"first"]]
+
+
+def test_request_metrics_carry_only_the_status_code_label():
+    """The exposed request series have exactly one label, `code`, and never contain a job id or image."""
+    predictor = FakePredictor()
+    request_id = job_id()
+
+    async def scenario():
+        """Send one good and one undecodable image."""
+        async with serving_fake(predictor) as (stub, _servicer, _batcher):
+            await stub.Predict(inference_pb2.PredictRequest(job_id=request_id, image=b"cat"))
+            await call_status(stub.Predict(inference_pb2.PredictRequest(job_id=request_id, image=b"bad-image")))
+
+    asyncio.run(scenario())
+    exposition = generate_latest(REGISTRY).decode()
+    assert request_id not in exposition and "bad-image" not in exposition
+    request_lines = [
+        line for line in exposition.splitlines()
+        if line.startswith(("ml_inference_requests_total{", "ml_inference_request_seconds_count{"))
+    ]
+    assert request_lines
+    for line in request_lines:
+        labels = line[line.index("{") + 1:line.index("}")]
+        assert labels.startswith('code="') and labels.count("=") == 1, line
