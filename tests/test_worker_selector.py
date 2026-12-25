@@ -1,8 +1,11 @@
-"""Tests for the M4.5c `WorkerSelector` and its pure selection rule.
+"""Tests for the M4.5c `WorkerSelector` and its selection rule, with the M5B1 random tie-break.
 
 No Redis, network or gRPC: registry snapshots are built by hand, the worker
 source is a small fake and the clock is a counter the tests move forward.
-Each async test runs in its own `asyncio.run`, like the rest of the suite.
+Random tie-breaks are made deterministic with `PickAt` (a fake random source
+that records what it was offered) or a seeded `random.Random`; no test relies
+on unseeded randomness. Each async test runs in its own `asyncio.run`, like
+the rest of the suite.
 """
 
 import asyncio
@@ -23,6 +26,7 @@ from app.services.worker_registry import (
     WorkerRegistryUnavailableError,
     WorkerSnapshot,
 )
+from app.services import worker_selector
 from app.services.worker_selector import (
     DEFAULT_PER_WORKER_LIMIT,
     DEFAULT_REGISTRY_CACHE_SECONDS,
@@ -94,6 +98,31 @@ class FakeSource:
         return list(self.snapshots)
 
 
+class PickAt:
+    """Fake random source for tie-breaks: picks a fixed position and records every offer.
+
+    `index` selects the element of each offered sequence (negative counts
+    from the end); `offers` keeps the worker IDs of every sequence passed to
+    `choice`, so tests can check exactly which workers were in the tie.
+    """
+
+    def __init__(self, index: int = 0) -> None:
+        """Pick position `index` of every offered sequence; no offers recorded yet.
+
+        Called by tests.
+        """
+        self.index = index
+        self.offers: list[list[str]] = []
+
+    def choice(self, seq):
+        """Record the offered worker IDs and return the element at `index`.
+
+        Called by `choose_worker` only when two or more workers tie.
+        """
+        self.offers.append([item.worker_id for item in seq])
+        return seq[self.index]
+
+
 class FakeClock:
     """Monotonic clock the tests advance by hand."""
 
@@ -106,14 +135,15 @@ class FakeClock:
         return self.now
 
 
-def make_selector(snapshots, **settings) -> tuple[WorkerSelector, FakeSource, FakeClock]:
+def make_selector(snapshots, *, rng=None, **settings) -> tuple[WorkerSelector, FakeSource, FakeClock]:
     """Create a selector over a fake source and clock.
 
-    Called by tests; `settings` become `SelectorSettings` fields. Returns
+    Called by tests; `settings` become `SelectorSettings` fields and `rng`
+    (optional) is the selector's random source for ties. Returns
     (selector, source, clock).
     """
     source, clock = FakeSource(snapshots), FakeClock()
-    return WorkerSelector(source, SelectorSettings(**settings), clock=clock), source, clock
+    return WorkerSelector(source, SelectorSettings(**settings), clock=clock, rng=rng), source, clock
 
 
 # --- estimate_load -----------------------------------------------------------
@@ -212,23 +242,84 @@ def test_load_uses_max_of_reported_and_local() -> None:
     assert choice.worker_id == "b" and choice.estimated_load == 2
 
 
-def test_equal_ratio_prefers_the_lower_load_then_the_lower_worker_id() -> None:
-    """Ratio ties (2/8 vs 1/4) go to the lower load; full ties go to the lowest worker ID."""
+def test_equal_ratio_prefers_the_lower_load_without_a_random_draw() -> None:
+    """A ratio tie (2/8 vs 1/4) is not a tie: the lower load wins and nothing is drawn."""
+    rng = PickAt(0)
     ratio_tie = [snapshot("x", active=2, capacity=8), snapshot("y", active=1, capacity=4)]
-    assert choose_worker(ratio_tie, {}, per_worker_limit=8).worker_id == "y"
-    full_tie = [snapshot("w3"), snapshot("w1"), snapshot("w2")]
-    assert choose_worker(full_tie, {}, per_worker_limit=8).worker_id == "w1"
+    assert choose_worker(ratio_tie, {}, per_worker_limit=8, rng=rng).worker_id == "y"
+    assert rng.offers == []
 
 
 def test_choice_does_not_depend_on_input_order() -> None:
-    """Shuffling the snapshots never changes the chosen worker."""
+    """With the same random source, shuffling the snapshots never changes the chosen worker."""
     workers = [snapshot(f"w{i}", active=i % 3, capacity=8 + (i % 2) * 8) for i in range(10)]
-    expected = choose_worker(workers, {"w0": 2}, per_worker_limit=8)
-    rng = random.Random(7)
+    expected = choose_worker(workers, {"w0": 2}, per_worker_limit=8, rng=random.Random(3))
+    shuffler = random.Random(7)
     for _ in range(20):
         shuffled = workers[:]
-        rng.shuffle(shuffled)
-        assert choose_worker(shuffled, {"w0": 2}, per_worker_limit=8) == expected
+        shuffler.shuffle(shuffled)
+        assert choose_worker(shuffled, {"w0": 2}, per_worker_limit=8, rng=random.Random(3)) == expected
+
+
+# --- choose_worker: random tie-break (M5B1) ---------------------------------
+
+
+def test_single_least_loaded_worker_is_chosen_without_a_random_draw() -> None:
+    """With one clear least-loaded worker it is chosen, and the random source is never asked."""
+    rng = PickAt(-1)
+    workers = [snapshot("a", active=1), snapshot("b", active=0), snapshot("c", active=2)]
+    assert choose_worker(workers, {}, per_worker_limit=8, rng=rng).worker_id == "b"
+    assert rng.offers == []
+
+
+def test_tie_offers_exactly_the_equally_least_loaded_eligible_workers() -> None:
+    """Only idle, healthy, non-excluded, non-full workers enter the draw, sorted by ID; busier ones never do."""
+    workers = [
+        snapshot("w3"),
+        snapshot("w1"),
+        snapshot("w2"),
+        snapshot("w4-busier", active=1),
+        snapshot("w5-local-busy"),  # reported 0, but this scheduler has a call on it
+        snapshot("w0-unresponsive", health=WorkerHealth.UNRESPONSIVE),
+        snapshot("w0-draining", capacity=0, health=WorkerHealth.DRAINING, state=STATE_DRAINING),
+        snapshot("w0-excluded"),
+        snapshot("w0-full", capacity=1, active=1),
+    ]
+    rng = PickAt(0)
+    choice = choose_worker(workers, {"w5-local-busy": 1}, per_worker_limit=8, exclude={"w0-excluded"}, rng=rng)
+    assert rng.offers == [["w1", "w2", "w3"]]
+    assert choice.worker_id == "w1" and choice.estimated_load == 0
+
+
+@pytest.mark.parametrize(("index", "expected"), [(0, "w1"), (1, "w2"), (2, "w3")])
+def test_every_tied_worker_can_be_chosen(index, expected) -> None:
+    """Whatever the random source picks among the tied workers is the worker returned."""
+    workers = [snapshot("w3"), snapshot("w1"), snapshot("w2")]
+    addresses = {w.record.worker_id: w.record.address for w in workers}
+    choice = choose_worker(workers, {}, per_worker_limit=8, rng=PickAt(index))
+    assert choice.worker_id == expected and choice.address == addresses[expected]
+
+
+def test_ties_are_compared_by_ratio_and_load_not_only_load() -> None:
+    """Equal load with different limits is not a tie (1/16 beats 1/8); equal load and limit is."""
+    rng = PickAt(-1)
+    workers = [snapshot("a", active=1, capacity=8), snapshot("b", active=1, capacity=16), snapshot("c", active=1, capacity=16)]
+    choice = choose_worker(workers, {}, per_worker_limit=16, rng=rng)
+    assert rng.offers == [["b", "c"]] and choice.worker_id == "c"
+
+
+def test_without_an_rng_ties_use_the_random_module(monkeypatch) -> None:
+    """`choose_worker` without `rng` draws ties with `random.choice` (patched here, so nothing is random)."""
+    offered: list[list[str]] = []
+
+    def fake_choice(seq):
+        """Record the offered worker IDs and pick the last one."""
+        offered.append([item.worker_id for item in seq])
+        return seq[-1]
+
+    monkeypatch.setattr(worker_selector.random, "choice", fake_choice)
+    choice = choose_worker([snapshot("b"), snapshot("a")], {}, per_worker_limit=8)
+    assert offered == [["a", "b"]] and choice.worker_id == "b"
 
 
 # --- WorkerSelector: reservations ---------------------------------------------
@@ -254,8 +345,8 @@ def test_reserve_counts_and_release_undoes_it_idempotently() -> None:
 
 
 def test_reservations_spread_across_workers_until_all_are_full() -> None:
-    """With two idle workers and limit 2, reservations go a, b, a, b, then None."""
-    selector, _source, _clock = make_selector([snapshot("b"), snapshot("a")], per_worker_limit=2)
+    """With two idle workers, limit 2 and ties going to the first ID, reservations go a, b, a, b, then None."""
+    selector, _source, _clock = make_selector([snapshot("b"), snapshot("a")], per_worker_limit=2, rng=PickAt(0))
 
     async def scenario():
         """Reserve five times and return the chosen worker IDs (None when none is left)."""
@@ -264,6 +355,51 @@ def test_reservations_spread_across_workers_until_all_are_full() -> None:
 
     assert asyncio.run(scenario()) == ["a", "b", "a", "b", None]
     assert selector.in_flight("a") == selector.in_flight("b") == 2
+
+
+def test_selector_uses_its_random_source_for_ties() -> None:
+    """The selector's `rng` decides ties: picking the last tied ID gives b, a, b, a, then None."""
+    rng = PickAt(-1)
+    selector, _source, _clock = make_selector([snapshot("a"), snapshot("b")], per_worker_limit=2, rng=rng)
+
+    async def scenario():
+        """Reserve five times and return the chosen worker IDs (None when none is left)."""
+        reservations = [await selector.reserve() for _ in range(5)]
+        return [r.choice.worker_id if r else None for r in reservations]
+
+    assert asyncio.run(scenario()) == ["b", "a", "b", "a", None]
+    assert rng.offers == [["a", "b"], ["a", "b"]]  # only the two full ties were drawn
+
+
+def test_idle_equal_workers_all_receive_reservations() -> None:
+    """The P6 pattern (reserve, finish, reserve again on idle workers) now reaches every worker.
+
+    Seeded, so the outcome is fixed: 60 reserve/release cycles over three idle
+    workers. With the old worker-ID tie-break all 60 went to "w1".
+    """
+    selector, _source, _clock = make_selector(
+        [snapshot("w1"), snapshot("w2"), snapshot("w3")], rng=random.Random(2026)
+    )
+
+    async def scenario():
+        """Reserve and immediately release 60 times; count the chosen workers."""
+        counts = {"w1": 0, "w2": 0, "w3": 0}
+        for _ in range(60):
+            reservation = await selector.reserve()
+            counts[reservation.choice.worker_id] += 1
+            reservation.release()
+        return counts
+
+    counts = asyncio.run(scenario())
+    assert sum(counts.values()) == 60 and all(count > 0 for count in counts.values()), counts
+    assert selector.total_in_flight == 0
+
+
+def test_each_selector_gets_its_own_random_source() -> None:
+    """Without `rng`, every selector creates a separate `random.Random`, so processes do not share tie-breaks."""
+    first, second = WorkerSelector(FakeSource([])), WorkerSelector(FakeSource([]))
+    assert isinstance(first._rng, random.Random) and isinstance(second._rng, random.Random)
+    assert first._rng is not second._rng
 
 
 def test_released_slot_is_reused() -> None:

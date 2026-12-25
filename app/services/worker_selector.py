@@ -6,7 +6,8 @@ one in-flight call against it until the returned `Reservation` is released.
 The scheduler (a later M4.5 step) will hold a reservation for the duration of
 one `InferenceClient.predict` call.
 
-Selection rule (`choose_worker`, a pure function):
+Selection rule (`choose_worker`: no I/O and no side effects; randomness is
+used only to break ties, from the random source it is given):
 
 1. Only HEALTHY workers (fresh heartbeat, capacity above zero, not draining).
 2. Skip worker IDs in `exclude` (e.g. a worker that just failed this job).
@@ -14,8 +15,20 @@ Selection rule (`choose_worker`, a pure function):
 4. `estimated_load = max(reported active_jobs, this scheduler's in-flight)`.
 5. Eligible only if `estimated_load < limit` (full workers are skipped).
 6. Least loaded by `estimated_load / limit` (compared exactly), then by
-   `estimated_load`, then by `worker_id`, so ties are deterministic.
-7. No eligible worker: `None`.
+   `estimated_load`.
+7. Workers that tie on both (M5B1): one of them is chosen at random. A worker
+   with a higher load is never chosen over a lower-loaded one.
+8. No eligible worker: `None`.
+
+Why ties are random (M5B1): ties used to go to the lowest `worker_id`. With
+`prefetch=1` a scheduler has no call of its own in flight when it chooses, and
+the reported `active_jobs` come from heartbeats every 3 s, so equally idle
+workers tie on almost every choice. Every scheduler then chose the same
+worker (the P6 run sent all 8 jobs to one of two workers). Each
+`WorkerSelector` draws from its own `random.Random`, seeded independently, so
+different scheduler processes do not repeat each other's choices. The tied
+workers are sorted by `worker_id` before the draw, so with a given random
+source the result does not depend on the order of the registry snapshots.
 
 Why `max` and not a sum: a worker's reported `active_jobs` already includes
 this scheduler's calls that were in flight at its last heartbeat, so adding
@@ -34,9 +47,10 @@ The module is torch-free: it imports only the registry's data types.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import math
+import random
 import time
 from typing import Protocol
 
@@ -51,6 +65,13 @@ class WorkerSource(Protocol):
 
     async def list_workers(self) -> list[WorkerSnapshot]:
         """Return every registered worker with its health; may raise `WorkerRegistryUnavailableError`."""
+
+
+class ChoiceSource(Protocol):
+    """Where a random tie-break comes from: `random.Random`, the `random` module, or a fake in tests."""
+
+    def choice(self, seq: Sequence[WorkerChoice]) -> WorkerChoice:
+        """Return one element of the non-empty `seq`."""
 
 
 @dataclass(frozen=True)
@@ -101,15 +122,19 @@ def choose_worker(
     *,
     per_worker_limit: int,
     exclude: Iterable[str] = (),
+    rng: ChoiceSource | None = None,
 ) -> WorkerChoice | None:
     """Apply the selection rule in the module docstring and return the best worker, or None.
 
     Called by `WorkerSelector.reserve` (and tests) with registry snapshots,
-    this scheduler's in-flight count per worker ID, the per-worker limit and
-    worker IDs to skip. Pure: reads nothing else and changes nothing.
+    this scheduler's in-flight count per worker ID, the per-worker limit,
+    worker IDs to skip and the random source for ties (`rng`; the `random`
+    module when None). Only the equally least-loaded eligible workers, sorted
+    by `worker_id`, are passed to `rng.choice`, and only when there are two
+    or more of them. Reads nothing else and changes nothing.
     """
     excluded = frozenset(exclude)
-    best: WorkerChoice | None = None
+    tied: list[WorkerChoice] = []
     for snapshot in snapshots:
         record = snapshot.record
         if snapshot.health is not WorkerHealth.HEALTHY or record.worker_id in excluded:
@@ -119,24 +144,33 @@ def choose_worker(
         if limit < 1 or load >= limit:
             continue
         candidate = WorkerChoice(record.worker_id, record.address, load, limit)
-        if best is None or _less_loaded(candidate, best):
-            best = candidate
-    return best
+        order = _compare_load(candidate, tied[0]) if tied else -1
+        if order < 0:
+            tied = [candidate]
+        elif order == 0:
+            tied.append(candidate)
+    if not tied:
+        return None
+    if len(tied) == 1:
+        return tied[0]
+    tied.sort(key=lambda choice: choice.worker_id)
+    return (rng if rng is not None else random).choice(tied)
 
 
-def _less_loaded(a: WorkerChoice, b: WorkerChoice) -> bool:
-    """Return True if `a` should be chosen over `b`.
+def _compare_load(a: WorkerChoice, b: WorkerChoice) -> int:
+    """Return -1 if `a` is less loaded than `b`, 1 if more, 0 if they tie.
 
     Called by `choose_worker`. Compares load ratios exactly with integers
-    (`a.load * b.limit` vs `b.load * a.limit`), then the load itself, then the
-    worker ID, so the result never depends on float rounding or input order.
+    (`a.load * b.limit` vs `b.load * a.limit`), then the load itself, so the
+    result never depends on float rounding. The worker ID plays no part:
+    workers that tie here are drawn at random.
     """
     left, right = a.estimated_load * b.limit, b.estimated_load * a.limit
     if left != right:
-        return left < right
+        return -1 if left < right else 1
     if a.estimated_load != b.estimated_load:
-        return a.estimated_load < b.estimated_load
-    return a.worker_id < b.worker_id
+        return -1 if a.estimated_load < b.estimated_load else 1
+    return 0
 
 
 class Reservation:
@@ -180,7 +214,7 @@ class Reservation:
 
 
 class WorkerSelector:
-    """Reserve the least-loaded eligible worker, tracking this scheduler's in-flight calls."""
+    """Reserve the least-loaded eligible worker (random among ties), tracking this scheduler's in-flight calls."""
 
     def __init__(
         self,
@@ -188,15 +222,20 @@ class WorkerSelector:
         settings: SelectorSettings | None = None,
         *,
         clock: Callable[[], float] = time.monotonic,
+        rng: ChoiceSource | None = None,
     ) -> None:
         """Configure the selector; nothing is read until the first `reserve`.
 
-        Called by the scheduler (later) or tests with a worker source (the
-        `WorkerRegistry`), optional settings and an injectable monotonic clock.
+        Called by the scheduler (`create_scheduler`) or tests with a worker
+        source (the `WorkerRegistry`), optional settings, an injectable
+        monotonic clock and an injectable random source for ties. Without
+        `rng`, each selector gets its own `random.Random()`, seeded from the
+        operating system, so scheduler processes break ties independently.
         """
         self.source = source
         self.settings = settings or SelectorSettings()
         self._clock = clock
+        self._rng: ChoiceSource = rng if rng is not None else random.Random()
         self._snapshots: list[WorkerSnapshot] = []
         self._read_at: float | None = None
         self._in_flight: dict[str, int] = {}
@@ -246,7 +285,11 @@ class WorkerSelector:
                 if self._cache_expired():  # another caller may have refreshed meanwhile
                     await self.refresh()
         choice = choose_worker(
-            self._snapshots, self._in_flight, per_worker_limit=self.settings.per_worker_limit, exclude=excluded
+            self._snapshots,
+            self._in_flight,
+            per_worker_limit=self.settings.per_worker_limit,
+            exclude=excluded,
+            rng=self._rng,
         )
         if choice is None:
             return None

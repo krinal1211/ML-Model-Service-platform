@@ -799,8 +799,8 @@ observed, not measured capacity.
 healthy, but the selector did not spread the work between them. The explanation below
 comes from the selector code and the 8/0 outcome; the registry values each scheduler
 read at the moment it chose a worker were not captured.
-- The `WorkerSelector` ranks HEALTHY workers by load ratio, then by load, and then
-  breaks a tie **deterministically by worker ID**.
+- At the time of P6, the `WorkerSelector` ranked HEALTHY workers by load ratio, then by
+  load, and broke a tie **deterministically by worker ID**.
 - Each scheduler takes one message at a time (`prefetch=1`), so its own in-flight count
   is 0 when it chooses.
 - The workers' reported `active_jobs` come from heartbeats every 3 s, which are slower
@@ -810,9 +810,11 @@ read at the moment it chose a worker were not captured.
 - When two jobs arrived together, both schedulers picked worker 1 at the same moment,
   and its dynamic batcher combined them.
 
-So the second worker currently adds **failover capacity**: the selector moves a job to
+So in P6 the second worker added **failover capacity**: the selector moves a job to
 another worker when the first is unreachable or overloaded. This test did not show
-balanced load distribution. Changing the selector is deferred.
+balanced load distribution. M5B1 has since changed only the tie-break: ranking by load is
+unchanged, and workers that tie for the lowest load are now chosen between at random. P6
+has not been repeated with it (section 11).
 
 **Not verified by P6:**
 - balanced distribution across the two workers;
@@ -917,10 +919,12 @@ balanced load distribution. Changing the selector is deferred.
 - **One inference worker by default, two with `multi-worker`:** more workers need
   separately named services, not `--scale`. There is no autoscaling of workers or
   schedulers.
-- **Uneven worker selection:** with equal reported loads, the selector picks the worker
-  whose ID sorts first. In P6D worker 1 ran all 8 jobs and worker 2 none, so the second
-  worker serves as failover capacity, not as demonstrated load sharing (section 9).
-  Selector changes are deferred.
+- **Random, not balanced, worker selection on equal loads (M5B1):** the selector still
+  ranks workers by load and draws at random only among workers that tie for the lowest
+  load. That should spread jobs over idle workers, but the split is random (short runs on
+  one worker can happen) and schedulers see each other's calls only through heartbeats.
+  It is verified by unit tests only. P6D, with the earlier worker-ID tie-break, sent all
+  8 jobs to worker 1 (section 9).
 - **Plaintext internal gRPC and metrics:** no TLS or authentication. It is safe only
   because the gRPC and metrics ports aren't published outside the Compose network, and
   the Prometheus UI only on `127.0.0.1`.
