@@ -11,6 +11,7 @@ Commands are for PowerShell and are run from the project root.
 
 | File | Resource | What it does |
 |---|---|---|
+| `kind-cluster.yaml` | — (read by `kind`, not by `kubectl`) | Defines the local Kind cluster `ml-serving`: one control-plane node running Kubernetes v1.36.4 (image pinned by digest) and no host port mappings. Not listed in `kustomization.yaml`. See step 0. |
 | `kustomization.yaml` | — | Lists the files below, puts them all in the `ml-serving` namespace, adds the label `app.kubernetes.io/part-of=ml-serving`, and outputs them in a safe order (Namespace first). |
 | `namespace.yaml` | Namespace `ml-serving` | A separate area of the cluster for everything in this project. |
 | `config.yaml` | ConfigMap `ml-serving-config` | Non-secret connection settings for the app pods: `REDIS_HOST=redis`, `REDIS_PORT=6379`, `REDIS_DB=0`, `RABBITMQ_HOST=rabbitmq`, `RABBITMQ_PORT=5672`, `RABBITMQ_VHOST=/`. Not used by any pod yet. |
@@ -42,10 +43,41 @@ Why some settings look the way they do:
   `rabbitmq-diagnostics -q ping` once a minute for liveness, because each
   diagnostics call starts a small Erlang process inside the 512 MiB container.
 
-## Before you start
+## 0. Create the Kind cluster (once)
 
-- A Kind cluster exists and `kubectl` points at it (set up in a later M5 step).
-- `kubectl` comes with Docker Desktop; Kustomize is built into it.
+`kind-cluster.yaml` creates a one-node cluster named `ml-serving`. Its single
+control-plane node also runs our pods, which keeps memory use low. The node
+image is pinned to Kubernetes v1.36.4 by digest (Kind v0.33.0 would otherwise
+use v1.37.0), matching the `kubectl` v1.36 that comes with Docker Desktop.
+Kustomize is built into `kubectl`.
+
+Requirements: Docker Desktop running, and Kind v0.33.0 on the PATH.
+
+```powershell
+kind create cluster --config k8s/kind-cluster.yaml
+```
+
+The first run downloads the node image (about 1.3 GB on disk). The command
+also adds the `kind-ml-serving` context to `%USERPROFILE%\.kube\config` and
+makes it the current `kubectl` context.
+
+The cluster runs as one Docker container, `ml-serving-control-plane`. Only the
+Kubernetes API is published, on a random `127.0.0.1` port used by `kubectl`;
+no application ports are mapped to Windows (see step 5).
+
+Check the cluster:
+
+```powershell
+kind get clusters                  # ml-serving
+kubectl config current-context     # kind-ml-serving
+kubectl get nodes -o wide          # one node, ml-serving-control-plane: Ready, VERSION v1.36.4
+kubectl get pods -A                # kube-system and local-path-storage pods: Running
+kubectl get storageclass           # standard (default), provisioner rancher.io/local-path
+```
+
+Create the cluster only once. After Docker Desktop or Windows restarts, run
+the checks above again to confirm the node is `Ready`. Removing the cluster is
+covered in step 6.
 
 ## 1. Load the images into Kind
 
@@ -61,9 +93,8 @@ docker image inspect rabbitmq:4-management --format "{{json .Config.Env}}"
 docker tag redis:7-alpine redis:7.4.12-alpine
 docker tag rabbitmq:4-management rabbitmq:4.4.2-management
 
-# <cluster-name> is the Kind cluster's name (Kind's default is "kind")
-kind load docker-image redis:7.4.12-alpine --name <cluster-name>
-kind load docker-image rabbitmq:4.4.2-management --name <cluster-name>
+kind load docker-image redis:7.4.12-alpine --name ml-serving
+kind load docker-image rabbitmq:4.4.2-management --name ml-serving
 ```
 
 ## 2. Create the namespace and the Secret
@@ -163,7 +194,14 @@ Pick the smallest step that does what you need:
 | Stop the pods for now | `kubectl scale statefulset redis rabbitmq -n ml-serving --replicas=0` (start again with `--replicas=1`) | Kept |
 | Remove the StatefulSets | `kubectl delete statefulset redis rabbitmq -n ml-serving` | Kept: the volumes `data-redis-0` and `data-rabbitmq-0` stay and are reused by the next `kubectl apply -k k8s/` |
 | Remove everything in the project | `kubectl delete -k k8s/` | **Deleted**: this deletes the namespace, and with it the Secret and both volumes |
-| Remove the whole cluster | `kind delete cluster --name <cluster-name>` | **Deleted**: all Kubernetes data in the cluster |
+| Remove the whole cluster | `kind delete cluster --name ml-serving` | **Deleted**: all Kubernetes data in the cluster, including every namespace, Secret and volume (PVC) |
+
+Deleting the cluster is **not** part of normal development. The cluster can
+stay in place between sessions. To free the memory used by Redis and RabbitMQ,
+stop their pods with the first row instead (the node itself keeps using about
+0.5 GB). Delete the cluster only when you deliberately want to start from
+scratch, and then recreate it with step 0. The Docker Compose volumes are not
+affected.
 
 ## Storage
 

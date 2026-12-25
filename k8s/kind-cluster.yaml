@@ -1,0 +1,24 @@
+# Kind cluster for the ml-serving platform (M5).
+#
+# Create:  kind create cluster --config k8s/kind-cluster.yaml
+# Delete:  kind delete cluster --name ml-serving   (deletes ALL Kubernetes data)
+#
+# Not a Kubernetes manifest: it is read only by `kind`, and it is not listed in
+# k8s/kustomization.yaml, so `kubectl apply -k k8s/` ignores it.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+
+# Becomes the kubectl context "kind-ml-serving" and the node container
+# "ml-serving-control-plane".
+name: ml-serving
+
+nodes:
+  # A single node: it runs the Kubernetes control plane and, on Kind, also
+  # runs our pods. This keeps memory use low on the 8 GB laptop.
+  - role: control-plane
+    # Kubernetes v1.36.4, pinned by digest. Kind v0.33.0 would otherwise use
+    # its default v1.37.0 image. Image and digest are from the Kind v0.33.0
+    # release notes; kubectl v1.36.1 (Docker Desktop) matches this version.
+    image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+    # No extraPortMappings: nothing in the cluster is published to Windows.
+    # Use `kubectl port-forward` when a service is needed from the host.
