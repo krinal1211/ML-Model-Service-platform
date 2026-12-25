@@ -16,7 +16,12 @@ M5 step.
   from `POST /v1/jobs` to `COMPLETED` through a scheduler and the gRPC worker.
   See [M5B3 deployment status and
   verification](#m5b3-deployment-status-and-verification).
-- **Not done yet:** manual worker scaling (M5B3f) and autoscaling (KEDA). See
+- **Manual worker scaling (M5B3f): partially done.** Scaling from 1 to 2
+  workers started a second Ready worker, but it was scaled back to 1 after
+  about 35 seconds because Windows memory fell below the 400 MB safety limit.
+  Two-worker registration and job distribution were not verified. See
+  [M5B3f scaling attempt](#m5b3f-scaling-attempt-partially-completed).
+- **Not done yet:** autoscaling (KEDA). See
   [Current status](#current-status-m5b3).
 
 Commands are for PowerShell and are run from the project root.
@@ -31,7 +36,7 @@ Docker Compose:
 |---|---|---|
 | **api** | Deployment, 1 | FastAPI gateway. `/v1/predict` classifies in-process (it loads MobileNetV2); `/v1/jobs` saves the upload to the shared image volume, writes the job to Redis and publishes it to RabbitMQ. |
 | **scheduler** | Deployment, 3 | Each replica consumes jobs from RabbitMQ (prefetch 1), picks a worker from the Redis worker registry, reads the image, calls the worker over gRPC, stores the result in Redis, deletes the image, then ACKs. Torch-free. |
-| **inference-worker** | Deployment, 1 (scaled to 3 manually in M5B3f, by KEDA later) | Loads MobileNetV2, serves gRPC `Predict` with dynamic batching, and sends heartbeats to the WorkerManager. Needs no Redis, RabbitMQ or image volume. |
+| **inference-worker** | Deployment, 1 (a manual scale to 2 in M5B3f was rolled back because this laptop's memory could not hold it; multi-worker validation and KEDA autoscaling are pending, and running several model workers needs enough host memory) | Loads MobileNetV2, serves gRPC `Predict` with dynamic batching, and sends heartbeats to the WorkerManager. Needs no Redis, RabbitMQ or image volume. |
 | **worker-manager** | Deployment, 1 | Receives worker heartbeats over gRPC and writes the Redis worker registry. Torch-free. |
 | **maintenance** | Deployment, 1 | Recovery sweep every 60 s: republishes jobs whose RabbitMQ message is probably lost. Torch-free. |
 | **redis** | StatefulSet, 1 (`redis-0`) | Job state, results, leases and the worker registry. |
@@ -354,7 +359,9 @@ each `scheduler` 42.8–46.1 MB, `maintenance` 35.5 MB, `redis` 11.1 MB.
 Docker Desktop's WSL VM (about 3.76 GiB). At the M5B3 audits, Windows had only
 about 657–891 MiB available. Close memory-heavy Windows programs (a browser,
 local database services) before deploying the application, and scale workers
-back to one after tests.
+back to one after tests. In M5B3f a second worker took about 410 MB of Windows
+memory (775 → 364 MB available), while the node itself still had about
+1,180 MiB available: on this laptop the host, not the node, limits scaling.
 
 ## 0. Create the Kind cluster (once)
 
@@ -594,8 +601,8 @@ hand).
 | M5B3c | WorkerManager, then one inference worker; check its registration | Done |
 | M5B3d | `image-data`, three schedulers and maintenance; check the RabbitMQ consumers | Done |
 | M5B3e | API; port-forward and run an end-to-end prediction and job | Done |
-| M5B3f | Scale workers 1 → 3 → 1; check distribution and graceful draining | Not started |
-| M5B3g | Final documentation, review, commit and push | Documentation updated; commit and push pending |
+| M5B3f | Scale workers 1 → 2 → 1; check registration, distribution and graceful draining | Partially done: the second worker became Ready, then was scaled back by the memory safety rule; registration, distribution and draining not verified |
+| M5B3g | Final documentation, review, commit and push | Done |
 
 ### M5B3c — WorkerManager and one inference worker
 
@@ -750,11 +757,19 @@ does not change the cluster.
 
 ### M5B3f — manual worker scaling (without KEDA)
 
+The test scales to **2** workers rather than 3, because each worker needs
+about 400 MB more. Check memory first and keep checking it while the second
+worker starts. In the attempt below, a 400 MB Windows threshold was used and
+reached (see [M5B3f scaling attempt](#m5b3f-scaling-attempt-partially-completed)):
+
 ```powershell
-kubectl scale deployment inference-worker -n ml-serving --replicas=3
-kubectl rollout status deployment inference-worker -n ml-serving --timeout=300s
-kubectl get pods -n ml-serving -l app.kubernetes.io/name=inference-worker -o wide   # three different pod IPs
-kubectl exec -n ml-serving redis-0 -- redis-cli zrange workers:index 0 -1          # three worker IDs
+(Get-Counter '\Memory\Available MBytes').CounterSamples.CookedValue   # Windows available MB
+docker exec ml-serving-control-plane free -m                          # "available" column inside the node
+
+kubectl scale deployment inference-worker -n ml-serving --replicas=2
+kubectl rollout status deployment inference-worker -n ml-serving --timeout=240s
+kubectl get pods -n ml-serving -l app.kubernetes.io/name=inference-worker -o wide   # two different pod IPs
+kubectl exec -n ml-serving redis-0 -- redis-cli zrange workers:index 0 -1          # two worker IDs
 
 # submit several jobs (M5B3e), then see which workers served them: workers log
 # nothing for a successful Predict, so compare each worker pod's
@@ -960,14 +975,61 @@ deleted → message ACKed.
 
 Memory measurements are in [Requests and limits](#requests-and-limits).
 
+### M5B3f scaling attempt (partially completed)
+
+The planned test was 1 → 2 → 1 workers: check that both register, send 10
+jobs and compare each worker's `ml_inference_requests_total{code="OK"}`, then
+scale back and watch the removed worker drain. The safety rule was: if Windows
+available memory falls below 400 MB (or the node's below 500 MiB), or a worker
+is OOMKilled or the rollout fails, scale back to 1 at once.
+
+| Point | Workers Ready | Windows available | Node available (`free -m`) |
+|---|---|---|---|
+| Before scaling | 1/1 | 775 MB | 1,411 MiB |
+| About 12 s after `--replicas=2` | 1/2 | 771 MB | 1,326 MiB |
+| About 23 s | 1/2 | 462 MB | 1,178 MiB |
+| About 35 s | 2/2 | **364 MB** | 1,184 MiB |
+| Under a minute after scaling back to 1 | 1/1 | 554 MB (recovering) | 1,432 MiB |
+
+What happened:
+
+- The second worker pod became Ready after about 35 seconds. It had its own
+  pod IP (10.244.0.17; the original worker is 10.244.0.10). It had no
+  OOMKill and no restart; one startup probe failed while the model was still
+  loading, which is expected.
+- Windows available memory then fell to 364 MB, below the 400 MB limit, so
+  the deployment was scaled back to 1 immediately.
+- Afterwards: 1/1 worker Ready, all 9 pods Running with 0 restarts, the Redis
+  worker registry back to one active worker (capacity 16, active jobs 0), and
+  all RabbitMQ queues empty with 3 consumers on the main queue.
+
+**Not verified:**
+
+- the second worker's Redis registration (the registry was not read while two
+  workers were running);
+- job distribution across two workers (no jobs were submitted);
+- the removed worker's graceful drain in the cluster (its record was already
+  gone at the first check after scaling back).
+
+**Why it stopped:** the limit is this 8 GB host, not Kubernetes. The node
+still had about 1,180 MiB available, but the Kind node runs inside Docker
+Desktop's WSL VM, which took about 410 MB more from Windows for the second
+worker. Nothing in the attempt showed a Kubernetes or application failure.
+Multi-worker behaviour was verified earlier only in Docker Compose (P6, see
+[docs/DOCKER.md](../docs/DOCKER.md)), not in this cluster.
+
 ## Current status (M5B3)
 
 - **Done (M5B3a–e):** the application manifests are deployed with the
   infrastructure in Kind. Every component runs, and one image job was verified
   end to end, as recorded above.
+- **Partially done (M5B3f):** a second worker started and became Ready, then
+  was scaled back because of host memory (see
+  [M5B3f scaling attempt](#m5b3f-scaling-attempt-partially-completed)).
 - **Not done yet:**
-  - **Manual worker scaling (M5B3f)**: scaling to 3 workers, job distribution
-    and graceful draining in Kubernetes have not been tested.
+  - **Multi-worker behaviour in Kubernetes**: two-worker registration, job
+    distribution across workers and graceful draining have not been verified
+    in the cluster.
   - **Only the success path was tested in the cluster.** Retries, the dead
     letter queue, worker failover and the maintenance republish path were not
     exercised in Kubernetes; they are covered by the project's tests outside
