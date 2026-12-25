@@ -1,0 +1,145 @@
+# RabbitMQ for the ml-serving Kind cluster: the job queue, delay queues and
+# dead letter queue. Mirrors the "rabbitmq" service in docker-compose.yml.
+# The application declares all exchanges and queues itself at startup
+# (app/services/job_queue.py), so no queues are defined here.
+---
+# Extra server configuration, mounted as conf.d/90-ml-serving.conf on top of
+# the image's own defaults (10-defaults.conf), exactly as in Compose.
+# KEEP IN SYNC with the root rabbitmq.conf, which explains the value.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rabbitmq-config
+data:
+  90-ml-serving.conf: |
+    # Copied from the root rabbitmq.conf (Docker Compose).
+    # Memory alarm: 268435456 bytes = 256 MiB, half of the 512 MiB container
+    # limit, so RabbitMQ blocks publishers before the limit kills it.
+    vm_memory_high_watermark.absolute = 268435456
+---
+# Headless Service: gives the pod the stable name rabbitmq-0 (so the node is
+# always rabbit@rabbitmq-0) and lets other pods connect to rabbitmq:5672.
+# All ports are internal to the cluster; nothing is published to Windows.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+  labels:
+    app.kubernetes.io/name: rabbitmq
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: rabbitmq
+  ports:
+    - name: amqp
+      port: 5672
+      targetPort: amqp
+    - name: management
+      port: 15672
+      targetPort: management
+    - name: prometheus
+      port: 15692
+      targetPort: prometheus
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+  labels:
+    app.kubernetes.io/name: rabbitmq
+spec:
+  serviceName: rabbitmq
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rabbitmq
+  # Keep the data volume when the StatefulSet is deleted or scaled down.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rabbitmq
+    spec:
+      # Stop Kubernetes from injecting RABBITMQ_PORT=tcp://... style variables.
+      enableServiceLinks: false
+      # Time for RabbitMQ to shut down cleanly and flush its message store.
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: rabbitmq
+          # Exact version; the image must be loaded into Kind beforehand
+          # (k8s/README.md). Never: the cluster must not download it.
+          image: rabbitmq:4.4.2-management
+          imagePullPolicy: Never
+          env:
+            # Used by RabbitMQ only on first start with an empty volume.
+            - name: RABBITMQ_DEFAULT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: RABBITMQ_USER
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: RABBITMQ_PASSWORD
+          ports:
+            - name: amqp
+              containerPort: 5672
+            - name: management
+              containerPort: 15672
+            - name: prometheus
+              containerPort: 15692
+          # Startup: a free TCP check, allowing up to 150 s for the first boot.
+          startupProbe:
+            tcpSocket:
+              port: amqp
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+          # Readiness: the AMQP listener accepts connections. A TCP check
+          # costs nothing, unlike starting a rabbitmq-diagnostics process.
+          readinessProbe:
+            tcpSocket:
+              port: amqp
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          # Liveness: the node itself answers. Runs rarely because each call
+          # starts a small Erlang process inside the 512 MiB container.
+          livenessProbe:
+            exec:
+              command: ["rabbitmq-diagnostics", "-q", "ping"]
+            periodSeconds: 60
+            timeoutSeconds: 15
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: 256Mi
+              cpu: 100m
+            # Same limits as docker-compose.yml.
+            limits:
+              memory: 512Mi
+              cpu: "1"
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/rabbitmq
+            # subPath mounts one file, so the image's other conf.d files stay.
+            - name: config
+              mountPath: /etc/rabbitmq/conf.d/90-ml-serving.conf
+              subPath: 90-ml-serving.conf
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: rabbitmq-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        # No storageClassName: Kind's default class (local-path) is used.
+        resources:
+          requests:
+            storage: 1Gi

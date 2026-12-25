@@ -1,0 +1,122 @@
+# Redis for the ml-serving Kind cluster: job state, results, leases and the
+# worker registry. Mirrors the "redis" service in docker-compose.yml.
+---
+# Headless Service: gives the StatefulSet its stable network identity and
+# lets other pods connect to redis:6379 (DNS resolves to the pod IP).
+# It is internal to the cluster; nothing is published to Windows.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  labels:
+    app.kubernetes.io/name: redis
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  labels:
+    app.kubernetes.io/name: redis
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  # Keep the data volume when the StatefulSet is deleted or scaled down.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: redis
+    spec:
+      # Stop Kubernetes from injecting REDIS_PORT=tcp://... style variables.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: redis
+          # Exact version; the image must be loaded into Kind beforehand
+          # (k8s/README.md). Never: the cluster must not download it.
+          image: redis:7.4.12-alpine
+          imagePullPolicy: Never
+          # Same server flags as docker-compose.yml. $(REDIS_PASSWORD) is
+          # filled in by Kubernetes from the env variable below.
+          args:
+            - redis-server
+            - --port
+            - "6379"
+            - --appendonly
+            - "yes"
+            - --requirepass
+            - $(REDIS_PASSWORD)
+            - --maxmemory
+            - 128mb
+            - --maxmemory-policy
+            - noeviction
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: REDIS_PASSWORD
+            # Lets redis-cli in the probes log in without a password argument.
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: REDIS_PASSWORD
+          ports:
+            - name: redis
+              containerPort: 6379
+          # Startup: allow up to 30 s (10 checks x 3 s) for Redis to load its
+          # AOF file.
+          startupProbe:
+            exec:
+              command: ["sh", "-c", "redis-cli -p 6379 ping | grep -q PONG"]
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 10
+          # Readiness and liveness: same check and timing as the Compose
+          # healthcheck (10 s interval, 3 s timeout, 5 retries).
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "redis-cli -p 6379 ping | grep -q PONG"]
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 5
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "redis-cli -p 6379 ping | grep -q PONG"]
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 5
+          resources:
+            requests:
+              memory: 64Mi
+              cpu: 50m
+            # Same limits as docker-compose.yml.
+            limits:
+              memory: 256Mi
+              cpu: 500m
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        # No storageClassName: Kind's default class (local-path) is used.
+        resources:
+          requests:
+            storage: 1Gi

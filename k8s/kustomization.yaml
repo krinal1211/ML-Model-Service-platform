@@ -1,0 +1,25 @@
+# Entry point for `kubectl kustomize k8s/` and `kubectl apply -k k8s/`.
+# Kustomize is built into kubectl; nothing extra needs installing.
+# It outputs the Namespace first, then ConfigMaps, Services and StatefulSets.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Every resource below is placed in this namespace.
+namespace: ml-serving
+
+# A common label on every resource and on the pods they create, so they can
+# be listed together:
+#   kubectl get all -n ml-serving -l app.kubernetes.io/part-of=ml-serving
+# includeTemplates adds it to the pod templates; includeSelectors: false
+# keeps the Service and StatefulSet selectors unchanged.
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: ml-serving
+    includeSelectors: false
+    includeTemplates: true
+
+resources:
+  - namespace.yaml
+  - config.yaml
+  - redis.yaml
+  - rabbitmq.yaml

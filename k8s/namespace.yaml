@@ -1,0 +1,7 @@
+# Namespace that holds every ml-serving resource in the Kind cluster.
+# Deleting this namespace deletes everything inside it, including the
+# Redis and RabbitMQ persistent volume claims (and therefore their data).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ml-serving

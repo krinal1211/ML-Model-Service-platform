@@ -1,0 +1,23 @@
+# Non-secret connection settings for the application pods (API, scheduler,
+# workers, WorkerManager, maintenance). They are read by app/core/config.py.
+# No pod uses this ConfigMap yet; the application manifests come in M5B3.
+#
+# Credentials are NOT here. They live in the Secret "ml-serving-secrets",
+# which is created from .env at deploy time (see k8s/README.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ml-serving-config
+data:
+  # Kubernetes Service names in the same namespace (see redis.yaml and
+  # rabbitmq.yaml), the same host names that Docker Compose uses.
+  REDIS_HOST: redis
+  # Set explicitly: a Service named "redis" could otherwise make Kubernetes
+  # inject REDIS_PORT=tcp://<ip>:6379, which the app cannot parse as a
+  # number. Every pod also sets enableServiceLinks: false for the same reason.
+  REDIS_PORT: "6379"
+  REDIS_DB: "0"
+  RABBITMQ_HOST: rabbitmq
+  # Same reason as REDIS_PORT.
+  RABBITMQ_PORT: "5672"
+  RABBITMQ_VHOST: /
