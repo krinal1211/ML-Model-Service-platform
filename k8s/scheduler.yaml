@@ -1,0 +1,150 @@
+# Scheduler for the ml-serving Kind cluster: consumes jobs from RabbitMQ
+# (prefetch 1 per replica), picks a registered worker from the Redis worker
+# registry, reads the job's image, calls the worker over gRPC, stores the
+# result in Redis, deletes the image, then ACKs. Torch-free (core image).
+# Mirrors the "scheduler" service in docker-compose.yml.
+---
+# Headless Service: DNS names for the scheduler pods and, later, Prometheus
+# discovery of each replica's metrics port. Nothing connects to the
+# scheduler otherwise. Internal to the cluster; nothing is published to
+# Windows.
+apiVersion: v1
+kind: Service
+metadata:
+  name: scheduler
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: scheduler
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: scheduler
+  ports:
+    - name: metrics
+      protocol: TCP
+      port: 9101
+      targetPort: 9101
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scheduler
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: scheduler
+spec:
+  # Three independent consumers of ml.jobs.image_classification. Claims,
+  # leases and ACK-after-result make concurrent replicas safe.
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: scheduler
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: scheduler
+    spec:
+      # Stop Kubernetes from injecting REDIS_PORT=tcp://... style variables,
+      # which env_int rejects at startup.
+      enableServiceLinks: false
+      # On SIGTERM the scheduler stops taking messages and lets the current
+      # job finish for up to SCHEDULER_SHUTDOWN_GRACE_SECONDS (35 s); then it
+      # cancels it (never ACKed, so RabbitMQ redelivers it), allows 5 s for
+      # cleanup and closes its connections. 45 s matches Compose.
+      terminationGracePeriodSeconds: 45
+      # The image's non-root user "app" (uid/gid 10001, root Dockerfile).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      # No probes: the scheduler has no health endpoint (its only port is
+      # the metrics endpoint, served from a background thread). A crash ends
+      # the process and Kubernetes restarts the container. Compose has no
+      # healthcheck for it either.
+      containers:
+        - name: scheduler
+          # Built locally from the root Dockerfile (core target) and loaded
+          # into Kind beforehand. Never: the cluster must not download it.
+          image: ml-serving-core:m4
+          imagePullPolicy: Never
+          # Same as the image's default command; written out, as in Compose.
+          command: ["python", "-m", "app.workers.scheduler"]
+          env:
+            - name: REDIS_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_HOST
+            - name: REDIS_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_PORT
+            - name: REDIS_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_DB
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: REDIS_PASSWORD
+            - name: RABBITMQ_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: RABBITMQ_HOST
+            - name: RABBITMQ_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: RABBITMQ_PORT
+            - name: RABBITMQ_VHOST
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: RABBITMQ_VHOST
+            - name: RABBITMQ_USER
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: RABBITMQ_USER
+            - name: RABBITMQ_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: RABBITMQ_PASSWORD
+            # Where the API stores uploads; must be the same path in the api
+            # Deployment (image references are relative to it).
+            - name: IMAGE_STORAGE_DIR
+              value: /data/images
+            # Each replica serves its own Prometheus metrics on 9101.
+            - name: METRICS_HOST
+              value: 0.0.0.0
+            - name: SCHEDULER_METRICS_PORT
+              value: "9101"
+          ports:
+            - name: metrics
+              containerPort: 9101
+              protocol: TCP
+          resources:
+            requests:
+              memory: 96Mi
+              cpu: 50m
+            # Same limits as docker-compose.yml.
+            limits:
+              memory: 256Mi
+              cpu: 500m
+          volumeMounts:
+            # Read-write: the scheduler reads each job's image and deletes it
+            # once the job is finished or abandoned.
+            - name: image-data
+              mountPath: /data/images
+      volumes:
+        # Shared with the api Deployment. All replicas run on the single
+        # Kind node, so the ReadWriteOnce claim can be mounted by all of
+        # them (see k8s/image-data.yaml for the multi-node limitation).
+        - name: image-data
+          persistentVolumeClaim:
+            claimName: image-data

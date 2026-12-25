@@ -1,52 +1,350 @@
 # Kubernetes manifests (M5)
 
-These manifests run the platform's infrastructure — Redis and RabbitMQ — in a
-local single-node [Kind](https://kind.sigs.k8s.io/) cluster. The application
-services (API, scheduler, workers, WorkerManager, maintenance) and the
-autoscaler are added in later M5 steps.
+These manifests run the whole platform — Redis, RabbitMQ and the five
+application services — in a local single-node [Kind](https://kind.sigs.k8s.io/)
+cluster named `ml-serving`. Queue-depth autoscaling (KEDA) is added in a later
+M5 step.
 
-**Status (M5B2):** Redis and RabbitMQ are deployed and verified in the Kind
-cluster `ml-serving`; see [M5B2 deployment status and
-verification](#m5b2-deployment-status-and-verification). The application
-services and autoscaling are **not** deployed yet.
+**Status (M5B3a):**
+
+- **Infrastructure (M5B2): deployed and verified.** Redis and RabbitMQ run in
+  the cluster; see [M5B2 deployment status and
+  verification](#m5b2-deployment-status-and-verification).
+- **Application (M5B3): manifests written and rendered offline only.** The
+  API, WorkerManager, inference worker, scheduler and maintenance manifests
+  pass `kubectl kustomize k8s/`, but **none of them has been deployed**, and
+  their images had not been loaded into Kind at the time of the M5B3 audit.
+  Nothing in this README has been verified end to end in Kubernetes yet; see
+  [Current status](#current-status-m5b3a).
 
 Commands are for PowerShell and are run from the project root.
+
+## Overview
+
+Everything runs on the one Kind node (`ml-serving-control-plane`, a Docker
+container) in the namespace `ml-serving`. The services are the same as in
+Docker Compose:
+
+| Component | Kind / replicas | Role |
+|---|---|---|
+| **api** | Deployment, 1 | FastAPI gateway. `/v1/predict` classifies in-process (it loads MobileNetV2); `/v1/jobs` saves the upload to the shared image volume, writes the job to Redis and publishes it to RabbitMQ. |
+| **scheduler** | Deployment, 3 | Each replica consumes jobs from RabbitMQ (prefetch 1), picks a worker from the Redis worker registry, reads the image, calls the worker over gRPC, stores the result in Redis, deletes the image, then ACKs. Torch-free. |
+| **inference-worker** | Deployment, 1 (scaled to 3 manually in M5B3f, by KEDA later) | Loads MobileNetV2, serves gRPC `Predict` with dynamic batching, and sends heartbeats to the WorkerManager. Needs no Redis, RabbitMQ or image volume. |
+| **worker-manager** | Deployment, 1 | Receives worker heartbeats over gRPC and writes the Redis worker registry. Torch-free. |
+| **maintenance** | Deployment, 1 | Recovery sweep every 60 s: republishes jobs whose RabbitMQ message is probably lost. Torch-free. |
+| **redis** | StatefulSet, 1 (`redis-0`) | Job state, results, leases and the worker registry. |
+| **rabbitmq** | StatefulSet, 1 (`rabbitmq-0`) | Job queue, delay queues and dead letter queue. |
+
+Planned communication paths, taken from the manifests and the code (not yet
+observed in this cluster):
+
+```mermaid
+flowchart LR
+    you["You on Windows"] -->|"kubectl port-forward 8000"| api
+
+    subgraph node["Kind node ml-serving-control-plane, namespace ml-serving"]
+        api["api<br/>Deployment x1"]
+        sched["scheduler<br/>Deployment x3"]
+        worker["inference-worker<br/>Deployment x1"]
+        wm["worker-manager<br/>Deployment x1"]
+        maint["maintenance<br/>Deployment x1"]
+        redis[("redis-0<br/>StatefulSet")]
+        rabbit[("rabbitmq-0<br/>StatefulSet")]
+        img[("PVC image-data")]
+    end
+
+    api -->|"save upload"| img
+    api -->|"job record"| redis
+    api -->|"publish job"| rabbit
+    rabbit -->|"deliver job"| sched
+    sched -->|"read, then delete image"| img
+    sched -->|"job state; read worker registry"| redis
+    sched -->|"gRPC Predict to registered pod IP"| worker
+    worker -->|"gRPC Heartbeat"| wm
+    wm -->|"write worker registry"| redis
+    maint -->|"recovery sweep"| redis
+    maint -->|"republish"| rabbit
+```
 
 ## What is in this folder
 
 | File | Resource | What it does |
 |---|---|---|
 | `kind-cluster.yaml` | — (read by `kind`, not by `kubectl`) | Defines the local Kind cluster `ml-serving`: one control-plane node running Kubernetes v1.36.4 (image pinned by digest) and no host port mappings. Not listed in `kustomization.yaml`. See step 0. |
-| `kustomization.yaml` | — | Lists the files below, puts them all in the `ml-serving` namespace, adds the label `app.kubernetes.io/part-of=ml-serving`, and outputs them in a safe order (Namespace first). |
+| `kustomization.yaml` | — | Lists the files below, puts them all in the `ml-serving` namespace, adds the label `app.kubernetes.io/part-of=ml-serving` (also on the pod templates, not on selectors), and outputs them in a safe order (Namespace first). |
 | `namespace.yaml` | Namespace `ml-serving` | A separate area of the cluster for everything in this project. |
-| `config.yaml` | ConfigMap `ml-serving-config` | Non-secret connection settings for the app pods: `REDIS_HOST=redis`, `REDIS_PORT=6379`, `REDIS_DB=0`, `RABBITMQ_HOST=rabbitmq`, `RABBITMQ_PORT=5672`, `RABBITMQ_VHOST=/`. Not used by any pod yet. |
+| `config.yaml` | ConfigMap `ml-serving-config` | Non-secret Redis and RabbitMQ connection settings, referenced key by key by the application Deployments. See [Configuration and secrets](#configuration-and-secrets). |
+| `image-data.yaml` | PersistentVolumeClaim `image-data` | 1 Gi shared upload storage, mounted at `/data/images` by `api` and `scheduler`. See [Storage](#storage). |
 | `redis.yaml` | Service `redis` (headless), StatefulSet `redis` | One Redis 7.4.12 pod (`redis-0`) with AOF persistence, a 128 MB memory cap and `noeviction`, like Docker Compose. Stores its data in a 1 Gi volume. |
 | `rabbitmq.yaml` | ConfigMap `rabbitmq-config`, Service `rabbitmq` (headless), StatefulSet `rabbitmq` | One RabbitMQ 4.4.2 pod (`rabbitmq-0`) with the same 256 MiB memory alarm as the root `rabbitmq.conf`. Stores its data in a 1 Gi volume. |
+| `worker-manager.yaml` | Service `worker-manager` (ClusterIP), Deployment `worker-manager` | The WorkerManager (`python -m app.workers.worker_manager`), gRPC on 50052. |
+| `inference-worker.yaml` | Service `inference-worker` (headless), Deployment `inference-worker` | The gRPC inference worker (`python -m app.workers.inference_server`), gRPC on 50051, metrics on 9100. |
+| `scheduler.yaml` | Service `scheduler` (headless), Deployment `scheduler` | Three scheduler replicas (`python -m app.workers.scheduler`), metrics on 9101. |
+| `maintenance.yaml` | Deployment `maintenance` | The recovery sweep (`python -m app.workers.maintenance`). No ports, no Service. |
+| `api.yaml` | Service `api` (ClusterIP), Deployment `api` | The FastAPI API (`python -m uvicorn app.main:app --host 0.0.0.0 --port 8000`). |
 
 Not in this folder, on purpose:
 
 - **No Secret file.** The credentials Secret is created from `.env` (step 2).
 - **No queue definitions.** The application creates its exchanges and queues
   itself at startup (`app/services/job_queue.py`).
-- **No host ports.** Redis and RabbitMQ are reachable only inside the cluster.
-  Use `kubectl port-forward` (step 5) when you need them from Windows.
+- **No host ports.** Nothing is reachable from Windows except through
+  `kubectl port-forward` (step 6), which you start and stop yourself.
+- **No Prometheus.** In-cluster monitoring is not part of M5B3.
 
-Why some settings look the way they do:
+## Resource inventory
 
-- **StatefulSets** give each pod a fixed name (`redis-0`, `rabbitmq-0`) and its
-  own volume. RabbitMQ needs the fixed name: its node is `rabbit@rabbitmq-0`,
-  and its data folder is named after the node.
-- **`enableServiceLinks: false`** on every pod. Without it, Kubernetes would add
-  variables such as `REDIS_PORT=tcp://10.96.x.x:6379` to pods because a
-  Service is named `redis`, and the app (which reads `REDIS_PORT` as a number)
-  would fail to start. The ConfigMap also sets both ports explicitly.
-- **`imagePullPolicy: Never`**: the cluster never downloads these images. They
-  must be loaded into Kind first (step 1); otherwise the pod reports
-  `ErrImageNeverPull`.
-- **Probes**: Redis uses `redis-cli ping`, like the Compose healthcheck.
-  RabbitMQ uses a free TCP check on port 5672 for startup and readiness, and
-  `rabbitmq-diagnostics -q ping` once a minute for liveness, because each
-  diagnostics call starts a small Erlang process inside the 512 MiB container.
+`kubectl kustomize k8s/` renders **17 resources**, each exactly once, all in
+the namespace `ml-serving` (except the Namespace itself):
+
+| Kind | Count | Names |
+|---|---|---|
+| Namespace | 1 | `ml-serving` |
+| ConfigMap | 2 | `ml-serving-config`, `rabbitmq-config` |
+| Service | 6 | `api`, `worker-manager`, `inference-worker`, `scheduler`, `redis`, `rabbitmq` |
+| PersistentVolumeClaim | 1 | `image-data` |
+| Deployment | 5 | `api`, `worker-manager`, `inference-worker`, `scheduler`, `maintenance` |
+| StatefulSet | 2 | `redis`, `rabbitmq` |
+
+The volumes `data-redis-0` and `data-rabbitmq-0` are not in this list: the
+cluster creates them from the StatefulSets' volume templates.
+
+Every resource carries `app.kubernetes.io/part-of=ml-serving`. Every resource
+except the Namespace and the two ConfigMaps also carries
+`app.kubernetes.io/name=<component>`; the staged commands below use that
+label to apply one component at a time.
+
+## Networking
+
+| Service | Type | Ports | Selects | Used by |
+|---|---|---|---|---|
+| `redis` | headless | 6379 | StatefulSet `redis` | api, scheduler, worker-manager, maintenance |
+| `rabbitmq` | headless | 5672 (AMQP), 15672 (management), 15692 (Prometheus) | StatefulSet `rabbitmq` | api, scheduler, maintenance |
+| `worker-manager` | ClusterIP | 50052 (gRPC) | Deployment `worker-manager` | inference workers (heartbeats) |
+| `inference-worker` | headless | 50051 (gRPC), 9100 (metrics) | Deployment `inference-worker` | DNS and future Prometheus discovery only |
+| `scheduler` | headless | 9101 (metrics) | Deployment `scheduler` | DNS and future Prometheus discovery only |
+| `api` | ClusterIP | 8000 (HTTP) | Deployment `api` | you, through `kubectl port-forward` |
+
+- **Pods find each other by Service name** (`redis`, `rabbitmq`,
+  `worker-manager`), the same host names as in Docker Compose.
+- **Schedulers do not use the `inference-worker` Service to send jobs.** Each
+  worker pod gets its own IP through the Downward API
+  (`WORKER_ADVERTISE_HOST` = `status.podIP`) and registers
+  `<pod IP>:50051` with the WorkerManager. Schedulers read the registry from
+  Redis and dial the chosen worker's pod IP directly, so every replica is
+  addressed individually and least-loaded selection (random among equal loads)
+  works per pod.
+- **Why some Services are headless** (`clusterIP: None`):
+  - `redis` and `rabbitmq`: StatefulSets need them for stable pod names, and
+    each has one pod. The StatefulSets give each pod a fixed name (`redis-0`,
+    `rabbitmq-0`) and its own volume. RabbitMQ needs the fixed name: its node
+    is `rabbit@rabbitmq-0`, and its data folder is named after the node.
+  - `inference-worker` and `scheduler`: nothing needs a load-balanced virtual
+    IP; a headless Service gives DNS records for each pod, which Prometheus
+    can use later.
+- **`worker-manager` and `api` are ClusterIP** Services with one replica each.
+- **Nothing is exposed outside the cluster.** No Service is `NodePort` or
+  `LoadBalancer`, and the Kind cluster maps no host ports. Reach the API with:
+
+  ```powershell
+  kubectl port-forward -n ml-serving svc/api 8000:8000
+  ```
+
+## Storage
+
+### `image-data` (shared uploads)
+
+- One `ReadWriteOnce` claim of 1 Gi from the `standard` StorageClass, mounted
+  **read-write** at `/data/images` by the `api` pod and all three `scheduler`
+  pods. Both Deployments set `IMAGE_STORAGE_DIR=/data/images`; image
+  references in Redis and RabbitMQ are relative to that folder.
+- The **API writes** each upload (a temporary `.part` file, then a rename).
+  A **scheduler reads** it while processing the job and **deletes** it when the
+  job is finished or abandoned.
+- **Single-node limitation.** `ReadWriteOnce` means "mounted by one *node*", so
+  several pods can share it only because every pod runs on the one Kind node.
+  This design is **not suitable for a multi-node cluster**: pods scheduled on
+  another node could not mount the claim. That would need shared storage (a
+  `ReadWriteMany` volume such as NFS, or object storage).
+- The claim has no retention setting: it stays until it, the namespace or the
+  cluster is deleted, and then its images are deleted with it (the `standard`
+  class's reclaim policy is `Delete`).
+- The `standard` class binds a claim only when the first pod using it is
+  scheduled (`WaitForFirstConsumer`), so `image-data` shows `Pending` until
+  then. That is normal.
+
+### Redis and RabbitMQ
+
+- Each StatefulSet pod gets its own 1 Gi `ReadWriteOnce` volume from Kind's
+  default StorageClass, named `standard`, which uses the local-path
+  provisioner (`rancher.io/local-path`): `data-redis-0` at `/data` and
+  `data-rabbitmq-0` at `/var/lib/rabbitmq`. The StatefulSets set no
+  `storageClassName`, so this default is used. `kubectl get pvc -n ml-serving`
+  shows `standard` in the STORAGECLASS column.
+- Both StatefulSets keep their volumes when they are deleted or scaled down
+  (`persistentVolumeClaimRetentionPolicy: Retain`).
+
+### All Kubernetes storage
+
+- The data is stored as folders **inside the Kind node container**.
+- It survives pod restarts, re-creating the workloads and re-applying the
+  manifests. It is **deleted when the namespace or the Kind cluster is
+  deleted**.
+- **Kubernetes storage is completely separate from the Docker Compose
+  volumes** (`ml-serving_redis-data`, `ml-serving_rabbitmq-data`,
+  `ml-serving_image-data`, …). The Kubernetes Redis and RabbitMQ started empty,
+  and nothing here reads, changes or deletes the Compose data.
+
+## Configuration and secrets
+
+### ConfigMap `ml-serving-config`
+
+Non-secret settings, read by `app/core/config.py`:
+
+| Key | Value |
+|---|---|
+| `REDIS_HOST` | `redis` |
+| `REDIS_PORT` | `"6379"` |
+| `REDIS_DB` | `"0"` |
+| `RABBITMQ_HOST` | `rabbitmq` |
+| `RABBITMQ_PORT` | `"5672"` |
+| `RABBITMQ_VHOST` | `/` |
+
+Each Deployment references the keys it needs one by one (`configMapKeyRef`):
+`api`, `scheduler` and `maintenance` use all six; `worker-manager` uses the
+three `REDIS_*` keys; `inference-worker` uses none.
+
+Role-specific settings are set in each Deployment instead, because they
+differ between services. For example, `WORKER_MANAGER_HOST` is the bind
+address `0.0.0.0` in `worker-manager` but the host to connect to,
+`worker-manager`, in `inference-worker`. The same applies to
+`IMAGE_STORAGE_DIR`, `METRICS_HOST`, `TORCH_NUM_THREADS` and the ports.
+
+### Secret `ml-serving-secrets`
+
+- Holds `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD`, created from
+  your local `.env` (step 2). It is **deliberately not part of Kustomize** and
+  not stored in any file in the repository.
+- Pods read single keys with `secretKeyRef`:
+  - `REDIS_PASSWORD`: `redis`, `api`, `scheduler`, `worker-manager`,
+    `maintenance`;
+  - `RABBITMQ_USER` and `RABBITMQ_PASSWORD`: `rabbitmq`, `api`, `scheduler`,
+    `maintenance`;
+  - `inference-worker` receives **no credentials**.
+- Exact command (step 2):
+
+  ```powershell
+  kubectl create secret generic ml-serving-secrets -n ml-serving --from-env-file=.env
+  ```
+
+### `enableServiceLinks: false`
+
+Set on **every** pod. By default Kubernetes adds variables for each Service in
+the namespace, for example `REDIS_PORT=tcp://10.96.x.x:6379` for the Service
+`redis` and `WORKER_MANAGER_PORT=tcp://…:50052` for `worker-manager`. The
+application reads those names as numbers (`env_int`) and would refuse to
+start. The ports are also set explicitly in the ConfigMap and Deployments.
+
+## Images
+
+| Image | Used by | Built from |
+|---|---|---|
+| `redis:7.4.12-alpine` | `redis` | Docker Hub image, retagged locally (step 1) |
+| `rabbitmq:4.4.2-management` | `rabbitmq` | Docker Hub image, retagged locally (step 1) |
+| `ml-serving-core:m4` | `worker-manager`, `scheduler`, `maintenance` | root `Dockerfile`, target `core` (torch-free) |
+| `ml-serving-ml:m4` | `api`, `inference-worker` | root `Dockerfile`, target `ml` (CPU PyTorch, MobileNetV2 weights included) |
+
+- Every container uses **`imagePullPolicy: Never`**: the cluster never
+  downloads an image. Each image must be loaded into Kind first (step 1);
+  otherwise the pod reports `ErrImageNeverPull`.
+- Both application images run as the non-root user `app` (uid/gid 10001), and
+  every application pod sets `runAsNonRoot: true`, `runAsUser: 10001` and
+  `runAsGroup: 10001`.
+- Each application Deployment sets its own `command`, because the images'
+  default commands start the scheduler (`core`) and the API (`ml`).
+
+## Health, shutdown and resources
+
+### Probes
+
+| Workload | Startup | Readiness | Liveness |
+|---|---|---|---|
+| `api` | `GET /health` on 8000, every 5 s, timeout 3 s, 24 failures (up to 2 min) | `GET /health`, every 10 s, timeout 3 s, 3 failures | `GET /health`, every 20 s, timeout 5 s, 3 failures |
+| `inference-worker` | exec `Inference.Health` check, every 10 s, timeout 5 s, 18 failures (up to 3 min) | exec `Inference.Health` check, every 15 s, timeout 5 s, 1 failure | TCP 50051, every 20 s, timeout 3 s, 3 failures |
+| `worker-manager` | TCP 50052, every 2 s, timeout 2 s, 15 failures (up to 30 s) | TCP 50052, every 10 s, timeout 3 s, 3 failures | TCP 50052, every 20 s, timeout 3 s, 3 failures |
+| `scheduler`, `maintenance` | none | none | none |
+| `redis` | `redis-cli ping`, every 3 s, 10 failures (up to 30 s) | `redis-cli ping`, every 10 s, 5 failures | `redis-cli ping`, every 10 s, 5 failures |
+| `rabbitmq` | TCP 5672, every 5 s, 30 failures (up to 150 s) | TCP 5672, every 10 s, 3 failures | `rabbitmq-diagnostics -q ping`, every 60 s, timeout 15 s, 3 failures |
+
+- **API `/health`** returns `{"status": "ok"}`. It shows that the HTTP server
+  answers, which happens only after the model has loaded (a failed load stops
+  the process). It does **not** check Redis or RabbitMQ; those connect on
+  first use.
+- **Inference worker:** the worker implements its own gRPC method
+  `Inference.Health` (service `mlserving.inference.v1.Inference`, defined in
+  `proto/inference.proto`), not the standard `grpc.health.v1` service, so
+  Kubernetes' built-in gRPC probe cannot call it. The exec probe runs the same
+  Python one-liner as the Compose healthcheck and exits 0 only for `SERVING`.
+  The worker answers `SERVING` only after the model is loaded and the server
+  is bound, and `NOT_SERVING` once shutdown starts, so a draining worker
+  becomes NotReady. Readiness affects only the headless Service: schedulers
+  follow the Redis registry, where a draining worker reports capacity 0 and is
+  skipped. Liveness is a cheap TCP check, so a draining worker is not
+  restarted.
+- **Redis and RabbitMQ:** Redis uses `redis-cli ping`, like the Compose
+  healthcheck. RabbitMQ uses a free TCP check on port 5672 for startup and
+  readiness, and `rabbitmq-diagnostics -q ping` only once a minute for
+  liveness, because each diagnostics call starts a small Erlang process inside
+  the 512 MiB container.
+- **WorkerManager:** it has no Health method, so its probes check that the
+  gRPC port accepts connections. It also starts while Redis is down (and
+  answers heartbeats with `UNAVAILABLE`), so these probes do not check Redis.
+- **Scheduler and maintenance have no probes** because they have no health
+  endpoint. The scheduler's only port is its metrics endpoint, served from a
+  background thread, which would keep answering even if the scheduler were
+  stuck. Both keep running through Redis or RabbitMQ outages (they retry), and
+  a crash ends the process, after which Kubernetes restarts the container.
+  Compose has no healthcheck for them either.
+
+### Graceful shutdown (`terminationGracePeriodSeconds`)
+
+| Workload | Grace | What happens on SIGTERM (from the code) |
+|---|---|---|
+| `api` | 30 s | Uvicorn stops accepting connections and finishes in-flight requests; the lifespan then closes the Redis and RabbitMQ connections. |
+| `inference-worker` | 30 s | `NOT_SERVING`; one heartbeat reports capacity 0 (DRAINING); up to 10 s for in-flight calls; 1 s to stop gRPC; the batcher closes. |
+| `scheduler` | 45 s | Stops taking messages; the current job may finish for up to 35 s (result stored, then ACK); otherwise it is cancelled and **not** ACKed, so RabbitMQ redelivers it; 5 s cleanup; connections closed. |
+| `worker-manager` | 15 s | Refuses new heartbeats, waits up to 5 s for in-flight ones, stops gRPC, closes Redis. |
+| `maintenance` | 15 s | Cancels a running sweep (safe: it is retried later), closes RabbitMQ and Redis. |
+| `redis` / `rabbitmq` | 30 s / 60 s | Server shutdown. |
+
+### Requests and limits
+
+| Workload | Requests (memory / CPU) | Limits (memory / CPU) |
+|---|---|---|
+| `api` | 384Mi / 100m | 768Mi / 1 |
+| `inference-worker` (each) | 512Mi / 250m | 1Gi / 2 |
+| `scheduler` (each, ×3) | 96Mi / 50m | 256Mi / 500m |
+| `worker-manager` | 64Mi / 25m | 128Mi / 250m |
+| `maintenance` | 64Mi / 25m | 128Mi / 250m |
+| `redis` | 64Mi / 50m | 256Mi / 500m |
+| `rabbitmq` | 256Mi / 100m | 512Mi / 1 |
+
+The application limits equal those in Docker Compose. `TORCH_NUM_THREADS` is
+`2` in the worker (2-CPU limit) and `1` in the API (1-CPU limit).
+
+**Memory budget (planned, not measured in Kubernetes):** the node offers
+3,849Mi to pods. Before the application, about 610Mi was already requested
+(system pods, Redis and RabbitMQ). With the application, requests total about
+**1,922Mi with one worker (50 %)** and **2,946Mi with three workers (77 %)**,
+so all pods fit. Limits are not reserved and add up to more than the node has,
+so the pods must stay well below their limits; in Docker Compose (P6) a worker
+used about 306–410 MiB.
+
+**Host memory constraint:** this is an 8 GB laptop. The Kind node runs inside
+Docker Desktop's WSL VM (about 3.76 GiB). At the M5B3 audit, Windows had about
+94.9 % of its memory committed (about 891 MiB available). Close memory-heavy
+Windows programs before deploying the application, and scale workers back to
+one after tests.
 
 ## 0. Create the Kind cluster (once)
 
@@ -68,7 +366,7 @@ makes it the current `kubectl` context.
 
 The cluster runs as one Docker container, `ml-serving-control-plane`. Only the
 Kubernetes API is published, on a random `127.0.0.1` port used by `kubectl`;
-no application ports are mapped to Windows (see step 5).
+no application ports are mapped to Windows (see step 6).
 
 Check the cluster:
 
@@ -82,13 +380,22 @@ kubectl get storageclass           # standard (default), provisioner rancher.io/
 
 Create the cluster only once. After Docker Desktop or Windows restarts, run
 the checks above again to confirm the node is `Ready`. Removing the cluster is
-covered in step 6.
+covered in step 7.
 
 ## 1. Load the images into Kind
 
-The Kind node cannot see Docker Desktop's images, and the manifests use exact
-version tags. Give the existing local images those tags (this downloads
-nothing):
+The Kind node cannot see Docker Desktop's images. Create a folder for the
+temporary archives first (outside the project):
+
+```powershell
+$dir = "$env:TEMP\ml-serving-images"
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+```
+
+### Redis and RabbitMQ (done in M5B2)
+
+The manifests use exact version tags. Give the existing local images those
+tags (this downloads nothing):
 
 ```powershell
 # Check the versions first: expect REDIS_VERSION=7.4.12 and RABBITMQ_VERSION=4.4.2
@@ -103,9 +410,6 @@ Then copy them into the cluster. **Use `docker save --platform linux/amd64`
 and `kind load image-archive`**, not `kind load docker-image`:
 
 ```powershell
-$dir = "$env:TEMP\ml-serving-images"        # outside the project
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-
 docker save --platform linux/amd64 -o "$dir\redis.tar" redis:7.4.12-alpine
 kind load image-archive "$dir\redis.tar" --name ml-serving
 
@@ -123,6 +427,34 @@ failed because a content digest referenced by the image (for a platform that
 was never downloaded) was unavailable. Saving only the `linux/amd64` platform
 to a tar file and loading that file with `kind load image-archive` succeeded.
 The tar files are only copies; they can be deleted after loading.
+
+### Application images (M5B3b, not done yet)
+
+The two application images are built locally (`docker build --target core -t
+ml-serving-core:m4 .` and `docker build --target ml -t ml-serving-ml:m4 .`)
+and contain only `linux/amd64`, so the direct load may work. Try it first:
+
+```powershell
+kind load docker-image ml-serving-core:m4 --name ml-serving
+kind load docker-image ml-serving-ml:m4 --name ml-serving
+```
+
+If either fails like the Redis/RabbitMQ load did, use the archive method that
+worked in M5B2 (the `ml` image is the large one):
+
+```powershell
+docker save --platform linux/amd64 -o "$dir\core.tar" ml-serving-core:m4
+kind load image-archive "$dir\core.tar" --name ml-serving
+
+docker save --platform linux/amd64 -o "$dir\ml.tar" ml-serving-ml:m4
+kind load image-archive "$dir\ml.tar" --name ml-serving
+```
+
+Confirm both are inside the node:
+
+```powershell
+docker exec ml-serving-control-plane crictl images | Select-String "ml-serving"
+```
 
 ## 2. Create the namespace and the Secret
 
@@ -147,7 +479,7 @@ Notes:
 - To change the Secret, delete it and create it again. RabbitMQ uses
   `RABBITMQ_USER` and `RABBITMQ_PASSWORD` **only on its first start with an
   empty volume**, so a changed Secret does not change an existing RabbitMQ
-  login.
+  login. Running pods read the Secret only when they start.
 - Never commit `.env` or a Secret file. `.env` is ignored by Git.
 
 ## 3. Validate the manifests (offline)
@@ -155,14 +487,33 @@ Notes:
 These need no cluster:
 
 ```powershell
-kubectl kustomize k8s/          # prints the final YAML; fails on errors
+kubectl kustomize k8s/          # prints all 17 resources; fails on errors
 ```
 
-## 4. Apply and inspect
+## 4. Apply the infrastructure
+
+`kustomization.yaml` now lists the application too, so **plain
+`kubectl apply -k k8s/` would deploy everything at once**. Until the staged
+rollout (step 5) is complete, apply only the infrastructure with a label
+selector. The Namespace and both ConfigMaps have no `app.kubernetes.io/name`
+label, and `notin` also matches objects without the label, so this selects
+exactly the Namespace, both ConfigMaps, and the Redis and RabbitMQ Services
+and StatefulSets:
 
 ```powershell
-kubectl apply -k k8s/
+$infra = "app.kubernetes.io/name notin (image-data,worker-manager,inference-worker,scheduler,maintenance,api)"
 
+kubectl apply -k k8s/ -l $infra --dry-run=client -o name   # preview: 7 objects, no application
+kubectl apply -k k8s/ -l $infra
+```
+
+(In M5B2, before the application files existed, this was a plain
+`kubectl apply -k k8s/`. The selector form is planned and has not been run
+against this cluster yet; check the preview first.)
+
+Inspect:
+
+```powershell
 kubectl get pods -n ml-serving -w          # wait until redis-0 and rabbitmq-0 are Running and READY 1/1
 kubectl get statefulset,svc,pvc,configmap -n ml-serving
 kubectl describe pod rabbitmq-0 -n ml-serving   # events: image, probes, volume problems
@@ -192,7 +543,7 @@ container, so after changing it (in `rabbitmq.yaml`, keeping the root
 new file:
 
 ```powershell
-kubectl apply -k k8s/
+kubectl apply -k k8s/ -l $infra      # once the whole application is deployed: kubectl apply -k k8s/
 kubectl rollout restart statefulset rabbitmq -n ml-serving
 kubectl rollout status statefulset rabbitmq -n ml-serving   # waits until rabbitmq-0 is ready again
 ```
@@ -201,50 +552,186 @@ The restart replaces the pod but keeps its volume, so the application's
 durable queues and persistent messages remain. App pods connected to RabbitMQ
 lose their connection while it restarts.
 
-## 5. Reach the services from Windows (optional)
+## 5. Deploy the application step by step (M5B3)
 
-Nothing is published to Windows. Forward a local port only while you need it
-(press Ctrl+C to stop). The local ports below differ from Compose's, so they
-also work while the Compose Redis and RabbitMQ are running:
+The application is rolled out one stage at a time, and each stage is checked
+before the next. None of these stages has been run yet. Each stage applies
+only the objects with the given `app.kubernetes.io/name` labels, using the
+same Kustomize output (namespace and labels) that the final
+`kubectl apply -k k8s/` will use, so the later full apply does not change
+them (apart from resetting replica counts changed by hand). Filtering
+`-k` output with `-l` is standard `kubectl` behaviour but has not been run
+against this cluster yet: run the `--dry-run=client -o name` preview first
+each time and check that it lists only the expected objects.
+
+| Stage | What | Status |
+|---|---|---|
+| M5B3a | Write the manifests; validate offline (`kubectl kustomize k8s/`) | Done |
+| M5B3b | Load `ml-serving-core:m4` and `ml-serving-ml:m4` into Kind (step 1) | Not started |
+| M5B3c | WorkerManager, then one inference worker; check its registration | Not started |
+| M5B3d | `image-data`, three schedulers and maintenance; check the RabbitMQ consumers | Not started |
+| M5B3e | API; port-forward and run an end-to-end prediction and job | Not started |
+| M5B3f | Scale workers 1 → 3 → 1; check distribution and graceful draining | Not started |
+| M5B3g | Final documentation, review, commit and push | Not started |
+
+### M5B3c — WorkerManager and one inference worker
 
 ```powershell
-kubectl port-forward -n ml-serving pod/rabbitmq-0 15673:15672   # management UI at http://127.0.0.1:15673
+kubectl apply -k k8s/ -l app.kubernetes.io/name=worker-manager --dry-run=client -o name   # service/worker-manager, deployment.apps/worker-manager
+kubectl apply -k k8s/ -l app.kubernetes.io/name=worker-manager
+kubectl rollout status deployment worker-manager -n ml-serving
+
+kubectl apply -k k8s/ -l app.kubernetes.io/name=inference-worker --dry-run=client -o name
+kubectl apply -k k8s/ -l app.kubernetes.io/name=inference-worker
+kubectl rollout status deployment inference-worker -n ml-serving --timeout=240s   # model load: up to 3 min
+```
+
+Check that the worker registered with **its pod IP**:
+
+```powershell
+kubectl get pods -n ml-serving -l app.kubernetes.io/name=inference-worker -o wide   # note the IP column
+kubectl exec -n ml-serving redis-0 -- redis-cli zrange workers:index 0 -1          # worker IDs
+kubectl exec -n ml-serving redis-0 -- redis-cli hgetall worker:<worker_id>         # address should be <pod IP>:50051
+kubectl logs -n ml-serving deployment/worker-manager --tail=20
+kubectl logs -n ml-serving deployment/inference-worker --tail=20
+```
+
+(`redis-cli` inside `redis-0` logs in through `REDISCLI_AUTH`, so no password
+is typed. A worker ID has the form `<pod name>-<pid>-<random>`.)
+
+### M5B3d — image storage, three schedulers and maintenance
+
+```powershell
+$stage = "app.kubernetes.io/name in (image-data,scheduler,maintenance)"
+kubectl apply -k k8s/ -l $stage --dry-run=client -o name   # PVC, Service and Deployment scheduler, Deployment maintenance
+kubectl apply -k k8s/ -l $stage
+kubectl rollout status deployment scheduler -n ml-serving
+kubectl rollout status deployment maintenance -n ml-serving
+kubectl get pvc image-data -n ml-serving                    # Bound once a scheduler pod is scheduled
+```
+
+Check the consumers (each scheduler replica is one consumer):
+
+```powershell
+kubectl exec -n ml-serving rabbitmq-0 -- rabbitmqctl -q list_queues name messages consumers   # ml.jobs.image_classification: 3 consumers
+kubectl logs -n ml-serving deployment/scheduler --tail=20      # logs of one replica
+kubectl logs -n ml-serving deployment/maintenance --tail=20
+```
+
+### M5B3e — API and an end-to-end test
+
+```powershell
+kubectl apply -k k8s/ -l app.kubernetes.io/name=api --dry-run=client -o name   # service/api, deployment.apps/api
+kubectl apply -k k8s/ -l app.kubernetes.io/name=api
+kubectl rollout status deployment api -n ml-serving --timeout=180s
+```
+
+In a second terminal (Ctrl+C stops it; port 8000 must be free, so the Compose
+API must not be running):
+
+```powershell
+kubectl port-forward -n ml-serving svc/api 8000:8000
+```
+
+Then:
+
+```powershell
+curl.exe http://127.0.0.1:8000/health
+curl.exe -F "file=@C:/path/to/image.jpg;type=image/jpeg" http://127.0.0.1:8000/v1/predict
+curl.exe -F "file=@C:/path/to/image.jpg;type=image/jpeg" http://127.0.0.1:8000/v1/jobs   # returns a job_id
+curl.exe http://127.0.0.1:8000/v1/jobs/<job_id>                                         # repeat until COMPLETED
+```
+
+### M5B3f — manual worker scaling (without KEDA)
+
+```powershell
+kubectl scale deployment inference-worker -n ml-serving --replicas=3
+kubectl rollout status deployment inference-worker -n ml-serving --timeout=300s
+kubectl get pods -n ml-serving -l app.kubernetes.io/name=inference-worker -o wide   # three different pod IPs
+kubectl exec -n ml-serving redis-0 -- redis-cli zrange workers:index 0 -1          # three worker IDs
+
+# submit several jobs (M5B3e), then see which workers served them
+kubectl logs -n ml-serving -l app.kubernetes.io/name=inference-worker --prefix --tail=30
+
+kubectl scale deployment inference-worker -n ml-serving --replicas=1
+kubectl get pods -n ml-serving -l app.kubernetes.io/name=inference-worker -w        # removed pods: Terminating, then gone
+```
+
+Watch `kubectl get pods`, as above, to see the removed workers drain. In the
+registry their records report capacity 0 (DRAINING) and then expire. Note
+that re-applying the manifests resets the worker count to the manifest's
+`replicas: 1`.
+
+### After all stages
+
+Once every component is deployed, `kubectl apply -k k8s/` applies all 17
+resources and is the normal way to apply later changes. Its preview is
+`kubectl diff -k k8s/`.
+
+## 6. Reach the services from Windows (optional)
+
+Nothing is published to Windows. Forward a local port only while you need it
+(press Ctrl+C to stop). The Redis and RabbitMQ ports below differ from
+Compose's, so they also work while the Compose Redis and RabbitMQ are running:
+
+```powershell
+kubectl port-forward -n ml-serving svc/api 8000:8000              # API at http://127.0.0.1:8000
+kubectl port-forward -n ml-serving pod/rabbitmq-0 15673:15672     # management UI at http://127.0.0.1:15673
 kubectl port-forward -n ml-serving pod/redis-0 16379:6379
 ```
 
-## 6. Remove resources safely
+## 7. Remove resources safely
 
-Pick the smallest step that does what you need:
+Pick the smallest step that does what you need. All of these **change the
+cluster**:
 
 | Goal | Command | Data |
 |---|---|---|
-| Stop the pods for now | `kubectl scale statefulset redis rabbitmq -n ml-serving --replicas=0` (start again with `--replicas=1`) | Kept |
-| Remove the StatefulSets | `kubectl delete statefulset redis rabbitmq -n ml-serving` | Kept: the volumes `data-redis-0` and `data-rabbitmq-0` stay and are reused by the next `kubectl apply -k k8s/` |
-| Remove everything in the project | `kubectl delete -k k8s/` | **Deleted**: this deletes the namespace, and with it the Secret and both volumes |
+| Stop the application pods for now | `kubectl scale deployment api scheduler maintenance inference-worker worker-manager -n ml-serving --replicas=0` (start again with `--replicas=1`, and `--replicas=3` for `scheduler`) | Kept |
+| Stop Redis and RabbitMQ for now (after the application) | `kubectl scale statefulset redis rabbitmq -n ml-serving --replicas=0` (start again with `--replicas=1`) | Kept |
+| Remove the application only | `kubectl delete -k k8s/ -l "app.kubernetes.io/name in (worker-manager,inference-worker,scheduler,maintenance,api)"` | Kept: Redis, RabbitMQ and the `image-data` claim stay |
+| Remove the StatefulSets | `kubectl delete statefulset redis rabbitmq -n ml-serving` | Kept: the volumes `data-redis-0` and `data-rabbitmq-0` stay and are reused when step 4 is applied again |
+| Remove everything in the project | `kubectl delete -k k8s/` | **Deleted**: this deletes the namespace, and with it the Secret and all volumes, including `image-data` |
 | Remove the whole cluster | `kind delete cluster --name ml-serving` | **Deleted**: all Kubernetes data in the cluster, including every namespace, Secret and volume (PVC) |
 
 Deleting the cluster is **not** part of normal development. The cluster can
-stay in place between sessions. To free the memory used by Redis and RabbitMQ,
-stop their pods with the first row instead (the node itself keeps using about
-0.5 GB). Delete the cluster only when you deliberately want to start from
-scratch, and then recreate it with step 0. The Docker Compose volumes are not
-affected.
+stay in place between sessions. To free memory, stop the pods with the first
+two rows instead (the node itself keeps using about 0.5 GB). Delete the
+cluster only when you deliberately want to start from scratch, and then
+recreate it with step 0. The Docker Compose volumes are not affected.
 
-## Storage
+## Checks and troubleshooting
 
-- Each pod gets a 1 Gi `ReadWriteOnce` volume from Kind's default
-  StorageClass, named `standard`, which uses the local-path provisioner
-  (`rancher.io/local-path`). The manifests set no `storageClassName`, so this
-  default is used. `kubectl get pvc -n ml-serving` shows `standard` in the
-  STORAGECLASS column. The data is stored as a folder **inside the Kind node
-  container**.
-- It survives pod restarts, StatefulSet re-creation and re-applying the
-  manifests. It is **deleted when the namespace or the Kind cluster is
-  deleted**.
-- **Kubernetes storage is completely separate from the Docker Compose
-  volumes** (`ml-serving_redis-data`, `ml-serving_rabbitmq-data`, …). The
-  Kubernetes Redis and RabbitMQ start empty, and nothing here reads, changes
-  or deletes the Compose data.
+**Read-only** (these only inspect the cluster):
+
+```powershell
+kubectl get pods -n ml-serving -o wide                       # status, restarts, pod IPs
+kubectl get deployment,statefulset -n ml-serving             # READY counts
+kubectl get svc,endpointslices -n ml-serving                 # Services and the pod IPs behind them
+kubectl get pvc -n ml-serving                                # Bound / Pending
+kubectl get events -n ml-serving --sort-by=.lastTimestamp    # recent events, including probe failures
+kubectl get events -n ml-serving --field-selector type=Warning
+kubectl describe pod <pod-name> -n ml-serving                # probes, last state (e.g. OOMKilled), events
+kubectl logs -n ml-serving <pod-name>                        # add --previous after a restart
+kubectl logs -n ml-serving -l app.kubernetes.io/name=scheduler --prefix --tail=20   # all scheduler replicas
+kubectl get all -n ml-serving -l app.kubernetes.io/part-of=ml-serving
+kubectl kustomize k8s/                                       # offline render
+docker stats --no-stream ml-serving-control-plane            # node memory and CPU
+```
+
+**Changes the cluster:** `kubectl apply`, `kubectl create`, `kubectl scale`,
+`kubectl rollout restart`, `kubectl delete` and `kind load …`. Each is listed in
+the steps above together with its effect.
+
+| Symptom | Likely cause | What to check |
+|---|---|---|
+| `ErrImageNeverPull` | The image is not loaded into Kind | `crictl images` in the node (step 1) |
+| `CreateContainerConfigError` | `ml-serving-secrets` is missing or lacks a key | `kubectl describe secret ml-serving-secrets -n ml-serving` (key names only) |
+| `CrashLoopBackOff` with a setting error at startup | A setting has an invalid value | `kubectl logs --previous`; check `enableServiceLinks: false` is present |
+| `image-data` stays `Pending` | No pod using it has been scheduled yet (`WaitForFirstConsumer`) | Normal until `api` or `scheduler` runs |
+| Worker not Ready for minutes | Model loading is slow or failing | `kubectl describe pod` (startup probe events) and the worker log |
+| `OOMKilled` in `describe pod` | The container hit its memory limit | Node memory with `docker stats`; reduce worker replicas |
+| Jobs stay `QUEUED` | No HEALTHY worker in the registry, or no scheduler consumers | `zrange workers:index`, `list_queues … consumers`, scheduler logs |
 
 ## M5B2 deployment status and verification
 
@@ -305,13 +792,22 @@ kubectl get events -n ml-serving --field-selector type=Warning
 docker stats --no-stream ml-serving-control-plane
 ```
 
-### Not done yet
+## Current status (M5B3a)
 
-- **No application services in Kubernetes**: the API, scheduler, inference
-  workers, WorkerManager and maintenance are not deployed, and their images
-  (`ml-serving-core:m4`, `ml-serving-ml:m4`) are not loaded into Kind.
-- **No autoscaling**: KEDA and queue-depth scaling are not installed or tested.
-- **No in-cluster monitoring**: Prometheus is not deployed in Kubernetes.
-- **No end-to-end jobs** have run through the Kubernetes deployment.
+- **Done:** the six application manifests (`image-data.yaml`,
+  `worker-manager.yaml`, `inference-worker.yaml`, `scheduler.yaml`,
+  `maintenance.yaml`, `api.yaml`) are written, listed in `kustomization.yaml`,
+  and render cleanly with `kubectl kustomize k8s/` (17 resources). The
+  rendered selectors, ports, ConfigMap and Secret key names, and volume claims
+  were checked offline.
+- **Not done yet:**
+  - **No application workloads are deployed**, and the images
+    `ml-serving-core:m4` and `ml-serving-ml:m4` had not been loaded into Kind
+    at the M5B3 audit. Nothing about the application has been verified in the
+    cluster: not the probes, the worker registration at its pod IP, the
+    shared volume permissions, or any end-to-end job.
+  - **No autoscaling**: KEDA and queue-depth scaling are not installed or
+    tested.
+  - **No in-cluster monitoring**: Prometheus is not deployed in Kubernetes.
 - The Docker Compose stack is separate and stays stopped; its volumes,
   including the existing dead letter queue message, are untouched.

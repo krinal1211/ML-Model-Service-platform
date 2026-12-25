@@ -1,0 +1,106 @@
+# Maintenance for the ml-serving Kind cluster: runs the job recovery sweep
+# (M3.4) at startup and then every JOB_RECOVERY_INTERVAL_SECONDS (60 s
+# default), republishing jobs whose Redis record says QUEUED/PROCESSING but
+# whose RabbitMQ message is probably gone. Torch-free (core image); needs
+# Redis and RabbitMQ only. It passes image references, never image files, so
+# it mounts no volume. Mirrors the "maintenance" service in
+# docker-compose.yml.
+#
+# No Service and no ports: nothing connects to it and it serves no metrics.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maintenance
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: maintenance
+spec:
+  # One is enough. Several could run safely (an atomic Redis mark lets only
+  # one republish a given job), but they would only repeat the same work.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: maintenance
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maintenance
+    spec:
+      # Stop Kubernetes from injecting REDIS_PORT=tcp://... style variables,
+      # which env_int rejects at startup.
+      enableServiceLinks: false
+      # On SIGTERM a running sweep is cancelled (safe: each recovery mark is
+      # an atomic Redis step and an interrupted publish is retried by a
+      # later sweep), then the RabbitMQ and Redis connections are closed.
+      # Compose allows 10 s; 15 s adds margin.
+      terminationGracePeriodSeconds: 15
+      # The image's non-root user "app" (uid/gid 10001, root Dockerfile).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      # No probes: the process has no health endpoint. Redis or RabbitMQ
+      # outages never stop it (that sweep ends early and the next retries);
+      # a crash ends the process and Kubernetes restarts the container.
+      containers:
+        - name: maintenance
+          # Built locally from the root Dockerfile (core target) and loaded
+          # into Kind beforehand. Never: the cluster must not download it.
+          image: ml-serving-core:m4
+          imagePullPolicy: Never
+          # The image's default command is the scheduler; override it.
+          command: ["python", "-m", "app.workers.maintenance"]
+          env:
+            - name: REDIS_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_HOST
+            - name: REDIS_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_PORT
+            - name: REDIS_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_DB
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: REDIS_PASSWORD
+            - name: RABBITMQ_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: RABBITMQ_HOST
+            - name: RABBITMQ_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: RABBITMQ_PORT
+            - name: RABBITMQ_VHOST
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: RABBITMQ_VHOST
+            - name: RABBITMQ_USER
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: RABBITMQ_USER
+            - name: RABBITMQ_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: RABBITMQ_PASSWORD
+          resources:
+            requests:
+              memory: 64Mi
+              cpu: 25m
+            # Same limits as docker-compose.yml.
+            limits:
+              memory: 128Mi
+              cpu: 250m

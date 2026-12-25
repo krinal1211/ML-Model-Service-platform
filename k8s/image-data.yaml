@@ -1,0 +1,33 @@
+# Shared storage for uploaded images in the ml-serving Kind cluster.
+# The API writes each uploaded image here; a scheduler reads it while
+# processing the job and deletes it after the result is stored. Mirrors the
+# "image-data" volume in docker-compose.yml. Every pod that uses it mounts it
+# at /data/images (IMAGE_STORAGE_DIR).
+#
+# Planned users (later M5B3 steps): the api Deployment and the three
+# scheduler replicas. Inference workers, the worker-manager and maintenance
+# do not need it.
+#
+# Single-node limitation: ReadWriteOnce means "mounted by one node", not "one
+# pod", so several pods on the same node can share this volume. That works
+# here only because the Kind cluster has a single node. In a multi-node
+# cluster, pods on other nodes could not mount it; that would need shared
+# storage instead (a ReadWriteMany volume such as NFS, or object storage).
+#
+# Deleting this claim, the ml-serving namespace or the Kind cluster deletes
+# the stored images (the standard class's reclaim policy is Delete). It is
+# separate from the Docker Compose image-data volume.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: image-data
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: image-data
+spec:
+  # Kind's default class (rancher.io/local-path provisioner).
+  storageClassName: standard
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi

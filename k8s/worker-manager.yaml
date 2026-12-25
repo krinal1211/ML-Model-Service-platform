@@ -1,0 +1,125 @@
+# WorkerManager for the ml-serving Kind cluster: receives gRPC heartbeats
+# from the inference workers and writes them to the Redis worker registry.
+# Torch-free (core image); needs only Redis. Mirrors the "worker-manager"
+# service in docker-compose.yml.
+---
+# ClusterIP Service: inference workers send heartbeats to
+# worker-manager:50052. Internal to the cluster; nothing is published to
+# Windows. Plaintext gRPC, as in Compose.
+apiVersion: v1
+kind: Service
+metadata:
+  name: worker-manager
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: worker-manager
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: worker-manager
+  ports:
+    - name: grpc
+      protocol: TCP
+      port: 50052
+      targetPort: 50052
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-manager
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: worker-manager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-manager
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker-manager
+    spec:
+      # Essential: a Service named worker-manager would otherwise inject
+      # WORKER_MANAGER_PORT=tcp://..., which env_int rejects at startup.
+      enableServiceLinks: false
+      # WORKER_MANAGER_SHUTDOWN_GRACE_SECONDS (5 s default) plus margin.
+      terminationGracePeriodSeconds: 15
+      # The image's non-root user "app" (uid/gid 10001, root Dockerfile).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: worker-manager
+          # Built locally from the root Dockerfile (core target) and loaded
+          # into Kind beforehand. Never: the cluster must not download it.
+          image: ml-serving-core:m4
+          imagePullPolicy: Never
+          # The image's default command is the scheduler; override it.
+          command: ["python", "-m", "app.workers.worker_manager"]
+          env:
+            # Bind address here. Inference workers use the same variable as
+            # the host to connect to (worker-manager), so it stays in each
+            # Deployment, not in the shared ConfigMap.
+            - name: WORKER_MANAGER_HOST
+              value: 0.0.0.0
+            - name: WORKER_MANAGER_PORT
+              value: "50052"
+            - name: REDIS_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_HOST
+            - name: REDIS_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_PORT
+            - name: REDIS_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_DB
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: REDIS_PASSWORD
+          ports:
+            - name: grpc
+              containerPort: 50052
+              protocol: TCP
+          # The manager has no Health RPC, so all probes check that the gRPC
+          # port accepts TCP connections. The manager starts even while
+          # Redis is down (it answers UNAVAILABLE), so these probes do not
+          # check Redis.
+          # Startup: allow up to 30 s (15 checks x 2 s).
+          startupProbe:
+            tcpSocket:
+              port: 50052
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 15
+          # Readiness: same timing as the Compose healthcheck (10 s interval,
+          # 3 retries).
+          readinessProbe:
+            tcpSocket:
+              port: 50052
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: 50052
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: 64Mi
+              cpu: 25m
+            # Same limits as docker-compose.yml.
+            limits:
+              memory: 128Mi
+              cpu: 250m

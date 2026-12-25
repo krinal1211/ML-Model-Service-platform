@@ -1,0 +1,153 @@
+# gRPC inference worker for the ml-serving Kind cluster: loads MobileNetV2,
+# serves Predict with dynamic batching and sends heartbeats to the
+# WorkerManager. Mirrors the "inference-worker" service in
+# docker-compose.yml. Receives image bytes over gRPC, so it needs no image
+# volume and no Redis/RabbitMQ credentials.
+---
+# Headless Service: DNS names for the worker pods and, later, Prometheus
+# discovery of their metrics port. Not used for job dispatch: schedulers
+# dial each worker's pod IP taken from the Redis worker registry.
+# Internal to the cluster; nothing is published to Windows.
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference-worker
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: inference-worker
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: inference-worker
+  ports:
+    - name: grpc
+      protocol: TCP
+      port: 50051
+      targetPort: 50051
+    - name: metrics
+      protocol: TCP
+      port: 9100
+      targetPort: 9100
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference-worker
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: inference-worker
+spec:
+  # Start with one worker; scaling to 3 is tested manually in M5B3f and
+  # automated by KEDA in M5B4.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: inference-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: inference-worker
+    spec:
+      # Essential: Services named worker-manager and inference-worker would
+      # otherwise inject WORKER_MANAGER_PORT=tcp://... style variables, which
+      # env_int rejects at startup.
+      enableServiceLinks: false
+      # Shutdown: NOT_SERVING, one draining heartbeat (capacity 0), up to
+      # WORKER_SHUTDOWN_GRACE_SECONDS (10 s) for in-flight calls, 1 s to stop
+      # gRPC, then the batcher closes. 30 s leaves margin (Compose: 20 s).
+      terminationGracePeriodSeconds: 30
+      # The image's non-root user "app" (uid/gid 10001, root Dockerfile).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: inference-worker
+          # Built locally from the root Dockerfile (ml target, model weights
+          # included) and loaded into Kind beforehand. Never: the cluster
+          # must not download it.
+          image: ml-serving-ml:m4
+          imagePullPolicy: Never
+          # The image's default command is the API; override it.
+          command: ["python", "-m", "app.workers.inference_server"]
+          env:
+            - name: WORKER_GRPC_HOST
+              value: 0.0.0.0
+            - name: WORKER_GRPC_PORT
+              value: "50051"
+            # Host to connect to here (the worker-manager Service). The
+            # WorkerManager uses the same variable as its bind address, so it
+            # stays in each Deployment, not in the shared ConfigMap.
+            - name: WORKER_MANAGER_HOST
+              value: worker-manager
+            - name: WORKER_MANAGER_PORT
+              value: "50052"
+            # The address registered for schedulers to dial: this pod's own
+            # IP (0.0.0.0 is refused). Each replica advertises its own IP.
+            - name: WORKER_ADVERTISE_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # Matches the 2-CPU limit below, so PyTorch does not
+            # oversubscribe.
+            - name: TORCH_NUM_THREADS
+              value: "2"
+            - name: METRICS_HOST
+              value: 0.0.0.0
+            - name: METRICS_PORT
+              value: "9100"
+          ports:
+            - name: grpc
+              containerPort: 50051
+              protocol: TCP
+            - name: metrics
+              containerPort: 9100
+              protocol: TCP
+          # Startup and readiness call the worker's own Inference.Health RPC
+          # (not grpc.health.v1, so Kubernetes' built-in grpc probe cannot be
+          # used). Same command as the Compose healthcheck: exit 0 only for
+          # SERVING. Health answers SERVING only after the model is loaded
+          # and the server is bound, and NOT_SERVING once shutdown starts.
+          # The RPC deadline (3 s) is below the probe timeout (5 s).
+          # Startup: allow up to 3 minutes (18 checks x 10 s) for the torch
+          # import and model load on 2 CPUs.
+          startupProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import grpc, sys; from app.generated import inference_pb2 as pb, inference_pb2_grpc as rpc; r = rpc.InferenceStub(grpc.insecure_channel('127.0.0.1:50051')).Health(pb.HealthRequest(), timeout=3); sys.exit(0 if r.status == pb.SERVING else 1)"
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 18
+          # Readiness: one failed check marks the pod NotReady, so a draining
+          # worker (NOT_SERVING) becomes NotReady within about 15 s, inside
+          # the 30 s grace period. Readiness only affects the headless
+          # Service; dispatch follows the registry (DRAINING workers are
+          # skipped), so a brief false NotReady has no effect on jobs.
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import grpc, sys; from app.generated import inference_pb2 as pb, inference_pb2_grpc as rpc; r = rpc.InferenceStub(grpc.insecure_channel('127.0.0.1:50051')).Health(pb.HealthRequest(), timeout=3); sys.exit(0 if r.status == pb.SERVING else 1)"
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 1
+          # Liveness: the gRPC port still accepts TCP connections. Kept
+          # cheap (no Python process) and independent of SERVING, so a
+          # draining worker is not restarted.
+          livenessProbe:
+            tcpSocket:
+              port: 50051
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: 512Mi
+              cpu: 250m
+            # Same limits as docker-compose.yml.
+            limits:
+              memory: 1Gi
+              cpu: "2"

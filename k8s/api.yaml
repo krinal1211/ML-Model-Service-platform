@@ -1,0 +1,169 @@
+# FastAPI API gateway for the ml-serving Kind cluster: synchronous
+# /v1/predict (MobileNetV2 loaded in this process) and asynchronous job
+# submission (saves the upload to the shared image volume, writes the job to
+# Redis, publishes it to RabbitMQ). Mirrors the "api" service in
+# docker-compose.yml.
+---
+# ClusterIP Service: internal to the cluster. Reach it from Windows with
+#   kubectl port-forward -n ml-serving svc/api 8000:8000
+# (Compose published 127.0.0.1:8000; here nothing is published.)
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: api
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: api
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api
+    spec:
+      # Stop Kubernetes from injecting REDIS_PORT=tcp://... style variables,
+      # which env_int rejects at startup.
+      enableServiceLinks: false
+      # On SIGTERM uvicorn stops accepting connections, lets in-flight
+      # requests finish, then the lifespan closes the job service's Redis
+      # and RabbitMQ connections (Compose: 15 s).
+      terminationGracePeriodSeconds: 30
+      # The image's non-root user "app" (uid/gid 10001, root Dockerfile).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: api
+          # Built locally from the root Dockerfile (ml target, model weights
+          # included) and loaded into Kind beforehand. Never: the cluster
+          # must not download it.
+          image: ml-serving-ml:m4
+          imagePullPolicy: Never
+          # Same as the image's default command; written out, as in Compose.
+          command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+          env:
+            - name: REDIS_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_HOST
+            - name: REDIS_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_PORT
+            - name: REDIS_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: REDIS_DB
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: REDIS_PASSWORD
+            - name: RABBITMQ_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: RABBITMQ_HOST
+            - name: RABBITMQ_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: RABBITMQ_PORT
+            - name: RABBITMQ_VHOST
+              valueFrom:
+                configMapKeyRef:
+                  name: ml-serving-config
+                  key: RABBITMQ_VHOST
+            - name: RABBITMQ_USER
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: RABBITMQ_USER
+            - name: RABBITMQ_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ml-serving-secrets
+                  key: RABBITMQ_PASSWORD
+            # Where uploads are saved; must be the same path in the scheduler
+            # Deployment (image references are relative to it).
+            - name: IMAGE_STORAGE_DIR
+              value: /data/images
+            # Matches the 1-CPU limit below; /v1/predict is the API's only
+            # inference.
+            - name: TORCH_NUM_THREADS
+              value: "1"
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          # GET /health returns {"status": "ok"}: it shows that the process
+          # serves HTTP. Uvicorn serves it only after the lifespan has loaded
+          # MobileNetV2 (a failed load stops the process). It does not check
+          # Redis or RabbitMQ, which connect on first use.
+          # Startup: allow up to 2 minutes (24 checks x 5 s) for the torch
+          # import and model load on 1 CPU.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: 384Mi
+              cpu: 100m
+            # Same limits as docker-compose.yml.
+            limits:
+              memory: 768Mi
+              cpu: "1"
+          volumeMounts:
+            # Read-write: the API saves each upload here (temporary file,
+            # then rename); the scheduler reads and deletes it.
+            - name: image-data
+              mountPath: /data/images
+      volumes:
+        # The same claim as the scheduler Deployment. All pods run on the
+        # single Kind node, so the ReadWriteOnce claim can be shared (see
+        # k8s/image-data.yaml for the multi-node limitation).
+        - name: image-data
+          persistentVolumeClaim:
+            claimName: image-data

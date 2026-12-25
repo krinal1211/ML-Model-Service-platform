@@ -1,6 +1,8 @@
-# Non-secret connection settings for the application pods (API, scheduler,
-# workers, WorkerManager, maintenance). They are read by app/core/config.py.
-# No pod uses this ConfigMap yet; the application manifests come in M5B3.
+# Non-secret Redis and RabbitMQ connection settings for the application
+# pods. They are read by app/core/config.py. Each Deployment references
+# the keys it needs one by one (configMapKeyRef): api, scheduler and
+# maintenance use all six; worker-manager uses the three REDIS_* keys;
+# inference-worker uses none (it needs no Redis or RabbitMQ).
 #
 # Credentials are NOT here. They live in the Secret "ml-serving-secrets",
 # which is created from .env at deploy time (see k8s/README.md).
