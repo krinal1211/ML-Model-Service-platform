@@ -2,10 +2,11 @@
 
 These manifests run the whole platform — Redis, RabbitMQ and the five
 application services — in a local single-node [Kind](https://kind.sigs.k8s.io/)
-cluster named `ml-serving`. Queue-depth autoscaling (KEDA) is added in a later
-M5 step.
+cluster named `ml-serving`. Since M5B4, [KEDA](https://keda.sh/) can scale the
+inference workers between 1 and 2 on RabbitMQ queue depth (see
+[step 8](#8-autoscale-the-inference-workers-with-keda-m5b4)).
 
-**Status (M5B3):**
+**Status (M5B3 and M5B4):**
 
 - **Infrastructure (M5B2): deployed and verified.** Redis and RabbitMQ run in
   the cluster; see [M5B2 deployment status and
@@ -21,8 +22,16 @@ M5 step.
   about 35 seconds because Windows memory fell below the 400 MB safety limit.
   Two-worker registration and job distribution were not verified. See
   [M5B3f scaling attempt](#m5b3f-scaling-attempt-partially-completed).
-- **Not done yet:** autoscaling (KEDA). See
-  [Current status](#current-status-m5b3).
+- **Worker autoscaling (M5B4a–c): configured and activated, scaling not yet
+  demonstrated.** KEDA v2.21.2 is installed, the inference-worker
+  ScaledObject (1–2 workers, 5 ready messages per worker) is applied, and
+  with an empty queue KEDA created its HPA, read the queue metric (0) and
+  kept 1 worker. See [M5B4 autoscaling status and
+  verification](#m5b4-autoscaling-status-and-verification).
+- **M5B4d (controlled backlog test): PREPARED / NOT EXECUTED.** Windows
+  available memory stayed below the 1,100 MB needed to start it, so an
+  automatic scale-up to 2 workers and back to 1 has **not** been shown.
+- **Not done yet:** see [Current status](#current-status-m5b3-and-m5b4).
 
 Commands are for PowerShell and are run from the project root.
 
@@ -36,7 +45,7 @@ Docker Compose:
 |---|---|---|
 | **api** | Deployment, 1 | FastAPI gateway. `/v1/predict` classifies in-process (it loads MobileNetV2); `/v1/jobs` saves the upload to the shared image volume, writes the job to Redis and publishes it to RabbitMQ. |
 | **scheduler** | Deployment, 3 | Each replica consumes jobs from RabbitMQ (prefetch 1), picks a worker from the Redis worker registry, reads the image, calls the worker over gRPC, stores the result in Redis, deletes the image, then ACKs. Torch-free. |
-| **inference-worker** | Deployment, 1 (a manual scale to 2 in M5B3f was rolled back because this laptop's memory could not hold it; multi-worker validation and KEDA autoscaling are pending, and running several model workers needs enough host memory) | Loads MobileNetV2, serves gRPC `Predict` with dynamic batching, and sends heartbeats to the WorkerManager. Needs no Redis, RabbitMQ or image volume. |
+| **inference-worker** | Deployment, 1 to 2 (starts at 1; when the KEDA ScaledObject in `autoscaling/` is active, its HPA sets the count between 1 and 2 from the queue depth. A manual scale to 2 in M5B3f was rolled back because this laptop's memory could not hold it; a working multi-worker scale-up has not been shown in this cluster, and running several model workers needs enough host memory) | Loads MobileNetV2, serves gRPC `Predict` with dynamic batching, and sends heartbeats to the WorkerManager. Needs no Redis, RabbitMQ or image volume. |
 | **worker-manager** | Deployment, 1 | Receives worker heartbeats over gRPC and writes the Redis worker registry. Torch-free. |
 | **maintenance** | Deployment, 1 | Recovery sweep every 60 s: republishes jobs whose RabbitMQ message is probably lost. Torch-free. |
 | **redis** | StatefulSet, 1 (`redis-0`) | Job state, results, leases and the worker registry. |
@@ -90,6 +99,8 @@ flowchart LR
 | `scheduler.yaml` | Service `scheduler` (headless), Deployment `scheduler` | Three scheduler replicas (`python -m app.workers.scheduler`), metrics on 9101. |
 | `maintenance.yaml` | Deployment `maintenance` | The recovery sweep (`python -m app.workers.maintenance`). No ports, no Service. |
 | `api.yaml` | Service `api` (ClusterIP), Deployment `api` | The FastAPI API (`python -m uvicorn app.main:app --host 0.0.0.0 --port 8000`). |
+| `autoscaling/kustomization.yaml` | — | A separate Kustomization (namespace `ml-serving`, same common label) for the KEDA objects. It is **not** listed in `kustomization.yaml`, because KEDA's resource kinds exist only after KEDA is installed. Applied with `kubectl apply -k k8s/autoscaling/` (step 8). |
+| `autoscaling/inference-worker-scaler.yaml` | TriggerAuthentication `rabbitmq-auth`, ScaledObject `inference-worker` | Scales the `inference-worker` Deployment between 1 and 2 on the RabbitMQ queue depth. The ScaledObject is **paused at 1 replica** in the file. See step 8. |
 
 Not in this folder, on purpose:
 
@@ -99,6 +110,9 @@ Not in this folder, on purpose:
 - **No host ports.** Nothing is reachable from Windows except through
   `kubectl port-forward` (step 6), which you start and stop yourself.
 - **No Prometheus.** In-cluster monitoring is not part of M5B3.
+- **No KEDA installation file.** KEDA itself is installed from the official
+  release file, pinned by version and SHA-256 in step 8; it is downloaded
+  outside the project and not committed.
 
 ## Resource inventory
 
@@ -116,6 +130,11 @@ the namespace `ml-serving` (except the Namespace itself):
 
 The volumes `data-redis-0` and `data-rabbitmq-0` are not in this list: the
 cluster creates them from the StatefulSets' volume templates.
+
+`kubectl kustomize k8s/autoscaling/` renders **2 more resources**, the KEDA
+TriggerAuthentication `rabbitmq-auth` and ScaledObject `inference-worker`.
+They need KEDA in the cluster (step 8). When the ScaledObject is active, KEDA
+also creates the HPA `keda-hpa-inference-worker`; that HPA is not in any file.
 
 Every resource carries `app.kubernetes.io/part-of=ml-serving`. Every resource
 except the Namespace and the two ConfigMaps also carries
@@ -757,6 +776,11 @@ does not change the cluster.
 
 ### M5B3f — manual worker scaling (without KEDA)
 
+These commands are from before KEDA. While the KEDA objects from step 8
+exist, the HPA (or, when paused, KEDA itself) owns the worker count and
+can override a manual `kubectl scale`. To scale by hand again, first remove
+the autoscaling objects with `kubectl delete -k k8s/autoscaling/` (step 7).
+
 The test scales to **2** workers rather than 3, because each worker needs
 about 400 MB more. Check memory first and keep checking it while the second
 worker starts. In the attempt below, a 400 MB Windows threshold was used and
@@ -789,7 +813,9 @@ that re-applying the manifests resets the worker count to the manifest's
 
 Once every component is deployed, `kubectl apply -k k8s/` applies all 17
 resources and is the normal way to apply later changes. Its preview is
-`kubectl diff -k k8s/`.
+`kubectl diff -k k8s/`. It sets the `inference-worker` count back to the
+manifest's `replicas: 1`; if the KEDA ScaledObject is active (step 8), its HPA
+then adjusts the count again on its next check.
 
 ## 6. Reach the services from Windows (optional)
 
@@ -810,7 +836,10 @@ cluster**:
 
 | Goal | Command | Data |
 |---|---|---|
-| Stop the application pods for now | `kubectl scale deployment api scheduler maintenance inference-worker worker-manager -n ml-serving --replicas=0` (start again with `--replicas=1`, and `--replicas=3` for `scheduler`) | Kept |
+| Pause worker autoscaling (keep 1 worker) | `kubectl annotate scaledobject inference-worker -n ml-serving autoscaling.keda.sh/paused-replicas="1" --overwrite` (step 8.3) | Kept |
+| Remove the autoscaling objects | `kubectl delete -k k8s/autoscaling/` (removes the ScaledObject, its HPA and the TriggerAuthentication; the worker keeps its current count) | Kept |
+| Uninstall KEDA (after the row above) | `kubectl delete -f $manifest` with the same file used to install it (step 8.1) | KEDA's namespace `keda` and its CRDs are deleted; nothing in `ml-serving` |
+| Stop the application pods for now | `kubectl scale deployment api scheduler maintenance inference-worker worker-manager -n ml-serving --replicas=0` (start again with `--replicas=1`, and `--replicas=3` for `scheduler`). If the autoscaling objects exist, remove them first (second row), otherwise KEDA can set the worker count back to 1 | Kept |
 | Stop Redis and RabbitMQ for now (after the application) | `kubectl scale statefulset redis rabbitmq -n ml-serving --replicas=0` (start again with `--replicas=1`) | Kept |
 | Remove the application only | `kubectl delete -k k8s/ -l "app.kubernetes.io/name in (worker-manager,inference-worker,scheduler,maintenance,api)"` | Kept: Redis, RabbitMQ and the `image-data` claim stay |
 | Remove the StatefulSets | `kubectl delete statefulset redis rabbitmq -n ml-serving` | Kept: the volumes `data-redis-0` and `data-rabbitmq-0` stay and are reused when step 4 is applied again |
@@ -822,6 +851,208 @@ stay in place between sessions. To free memory, stop the pods with the first
 two rows instead (the node itself keeps using about 0.5 GB). Delete the
 cluster only when you deliberately want to start from scratch, and then
 recreate it with step 0. The Docker Compose volumes are not affected.
+
+## 8. Autoscale the inference workers with KEDA (M5B4)
+
+[KEDA](https://keda.sh/) (Kubernetes Event-driven Autoscaling) adds the
+missing link between the job queue and the worker count. Only the
+**inference workers** are autoscaled; the schedulers stay at a fixed 3.
+
+```mermaid
+flowchart LR
+    rabbit[("rabbitmq-0<br/>ml.jobs.image_classification")] -->|"AMQP: ready message count, every 5 s"| op["keda-operator<br/>(namespace keda)"]
+    op -->|"external metric"| ms["keda-metrics-apiserver"]
+    ms -->|"external.metrics.k8s.io"| hpa["HPA keda-hpa-inference-worker<br/>(created by KEDA)"]
+    hpa -->|"replicas 1 to 2"| dep["Deployment inference-worker"]
+```
+
+1. The **KEDA operator** connects to RabbitMQ over AMQP, with the user name
+   and password from the existing Secret `ml-serving-secrets` (through the
+   TriggerAuthentication `rabbitmq-auth`), and reads how many messages are
+   **ready** (waiting) in `ml.jobs.image_classification`. Messages that the
+   three schedulers have taken but not yet ACKed (at most 3, prefetch 1) are
+   not counted.
+2. The **KEDA metrics server** offers this number to Kubernetes as the
+   external metric `s0-rabbitmq-ml-jobs-image_classification`.
+3. The **HPA** `keda-hpa-inference-worker`, created and owned by KEDA, sets
+   the Deployment's replica count to `ceil(ready messages / 5)`, kept between
+   1 and 2: up to 5 waiting messages keep 1 worker, 6 or more ask for 2.
+4. New workers register through their heartbeats as usual, and the
+   schedulers' worker selection (Redis registry) starts using them. KEDA does
+   not talk to the workers, the schedulers or Redis.
+
+| Setting (`autoscaling/inference-worker-scaler.yaml`) | Value | Why |
+|---|---|---|
+| `minReplicaCount` | 1 | Never zero: a new worker needs about 35 s to load the model |
+| `maxReplicaCount` | 2 | The most this 8 GB laptop can hold (M5B3f); a host-memory limit, not a Kubernetes one |
+| `pollingInterval` | 5 s | KEDA checks the queue every 5 s (default 30 s) |
+| Trigger | `rabbitmq`, `protocol: amqp`, `mode: QueueLength`, `value: "5"` | Target of 5 ready messages per worker |
+| Queue / host | `ml.jobs.image_classification` at `amqp://rabbitmq.ml-serving.svc.cluster.local:5672/` (vhost `/`) | No credentials in the URL; they come from `rabbitmq-auth` |
+| Scale-down `stabilizationWindowSeconds` | 60 s | The HPA scales down only after its recommendation has stayed low for 60 s (HPA default 300 s). This is a minimum wait, not an exact removal time (see below) |
+| Annotation `autoscaling.keda.sh/paused-replicas` | `"1"` | The file is **paused** at 1 worker; see 8.3 |
+
+Rules while the autoscaling objects exist:
+
+- **The HPA owns the `inference-worker` replica count.** Do not use
+  `kubectl scale` on it; KEDA's HPA would undo it. Pause the ScaledObject
+  (8.3) to hold it at 1, or remove the autoscaling objects (step 7) to scale
+  by hand.
+- **Re-applying `k8s/autoscaling/` pauses autoscaling again**, because the
+  file contains the pause annotation. Apply it only when you want the
+  paused state.
+- **`kubectl apply -k k8s/`** sets the worker back to the manifest's
+  `replicas: 1`; an active HPA then adjusts it again.
+- Running 2 workers needs about 400 MB more host memory (M5B3f). KEDA can
+  ask for a second worker, but it cannot create the memory for it.
+- **Scale-down timing is not exact.** The 60 s window does not mean the
+  second worker disappears exactly 60 s after the queue empties. The
+  recommendation falls to 1 as soon as 5 or fewer messages are ready, which
+  can be before the queue is empty. The HPA then needs 60 s of low
+  recommendations, and acts only at its next periodic check. After that the
+  worker pod shuts down gracefully (up to its 30 s termination grace period;
+  see [Health, shutdown and resources](#health-shutdown-and-resources)),
+  and its registry record drains and then expires. Expect the removal some
+  time after the 60 s, not at a fixed moment.
+
+### 8.1 Install KEDA (once)
+
+KEDA **v2.21.2**, "core" variant (no admission webhooks), from the official
+release file. KEDA 2.21 supports Kubernetes 1.34–1.36; this cluster runs
+v1.36.4. Download it to a folder outside the project and check its SHA-256
+before applying:
+
+```powershell
+$kedaDir  = "$env:TEMP\keda-2.21.2"
+New-Item -ItemType Directory -Force -Path $kedaDir | Out-Null
+$manifest = "$kedaDir\keda-2.21.2-core.yaml"
+curl.exe -fsSL -o $manifest https://github.com/kedacore/keda/releases/download/v2.21.2/keda-2.21.2-core.yaml
+(Get-FileHash -Algorithm SHA256 -Path $manifest).Hash.ToLower()
+# must be exactly: b012c7786cf7800800de03aacd4b76615ca8c3bd08e12ba7d0f52040982ae57c
+
+kubectl apply --server-side --dry-run=client -f $manifest -o name   # preview
+kubectl apply --server-side -f $manifest                             # changes the cluster
+kubectl get pods -n keda -w            # wait until keda-operator and keda-metrics-apiserver are 1/1
+```
+
+`--server-side` is needed because KEDA's CRDs are too large for a normal
+`kubectl apply`. The file creates the namespace `keda`, 6 CRDs (including
+`scaledobjects.keda.sh` and `triggerauthentications.keda.sh`), the
+Deployments `keda-operator` and `keda-metrics-apiserver`, and the APIService
+`v1beta1.external.metrics.k8s.io`. The node pulls the images
+`ghcr.io/kedacore/keda:2.21.2` and `ghcr.io/kedacore/keda-metrics-apiserver:2.21.2`
+from the internet. They use `imagePullPolicy: Always`, so a restarted KEDA
+pod needs internet access again.
+
+Check it (read-only):
+
+```powershell
+kubectl get deploy -n keda                                   # both 1/1
+kubectl get crd | Select-String "keda"                       # 6 CRDs
+kubectl get apiservice v1beta1.external.metrics.k8s.io       # AVAILABLE True
+kubectl get --raw /apis/external.metrics.k8s.io/v1beta1      # JSON with "groupVersion":"external.metrics.k8s.io/v1beta1"
+```
+
+KEDA's operator needs to read the Secret `ml-serving-secrets`. Its built-in
+permissions allow that (`kubectl auth can-i get secrets -n ml-serving
+--as=system:serviceaccount:keda:keda-operator` answers `yes`). The RabbitMQ
+password must contain no special characters for KEDA's AMQP connection
+string; the current one passes this check.
+
+### 8.2 Apply the autoscaling objects (paused)
+
+```powershell
+kubectl kustomize k8s/autoscaling/                               # offline: 2 objects
+kubectl apply -k k8s/autoscaling/ --dry-run=server -o name       # preview, checked by the cluster
+kubectl apply -k k8s/autoscaling/                                # changes the cluster
+kubectl get scaledobject,triggerauthentication -n ml-serving
+kubectl get hpa -n ml-serving                                    # paused: No resources found
+```
+
+Because of the pause annotation, the ScaledObject reports `Paused=True`
+(reason `ScaledObjectPaused`), the worker stays at 1, **no HPA is created**
+and KEDA does not connect to RabbitMQ.
+
+### 8.3 Unpause and pause again
+
+Unpause (start autoscaling):
+
+```powershell
+kubectl annotate scaledobject inference-worker -n ml-serving autoscaling.keda.sh/paused-replicas-
+```
+
+Pause again at 1 worker (also the emergency brake, for example when memory
+runs low):
+
+```powershell
+kubectl annotate scaledobject inference-worker -n ml-serving autoscaling.keda.sh/paused-replicas="1" --overwrite
+```
+
+Check the state (read-only):
+
+```powershell
+kubectl get scaledobject inference-worker -n ml-serving          # READY, ACTIVE, PAUSED columns
+kubectl get hpa -n ml-serving                                    # active: keda-hpa-inference-worker, TARGETS 0/5 (avg) on an empty queue
+kubectl get --raw "/apis/external.metrics.k8s.io/v1beta1/namespaces/ml-serving/s0-rabbitmq-ml-jobs-image_classification?labelSelector=scaledobject.keda.sh%2Fname%3Dinference-worker"
+kubectl exec -n ml-serving rabbitmq-0 -- rabbitmqctl -q list_queues name messages_ready messages_unacknowledged consumers
+kubectl exec -n ml-serving rabbitmq-0 -- rabbitmqctl -q list_connections peer_host state   # active: one extra connection from the keda-operator pod IP
+kubectl get deployment inference-worker -n ml-serving
+```
+
+`kubectl diff -k k8s/autoscaling/` shows whether the live ScaledObject differs
+from the file; while unpaused, it shows only the pause annotation being added.
+Do not apply it unless you want to pause.
+
+### 8.4 Controlled backlog test (M5B4d) — PREPARED / NOT EXECUTED
+
+This test is written and reviewed but **has not been run**: Windows available
+memory stayed between about 750 and 900 MB, below the start gate. It is
+recorded here so that it can be run later on the same cluster.
+
+**Start gates:** Windows available ≥ **1,100 MB** and node available ≥
+**1,000 MiB**; all 9 application pods Running; the ScaledObject unpaused with
+its HPA at 1 worker and metric 0.
+
+**Safety rule during the test:** if Windows available memory falls below
+400 MB or the node's below 500 MiB, pause the ScaledObject at 1 (8.3) and
+scale the schedulers back to 3 at once.
+
+Planned sequence:
+
+1. Record the baseline: each worker's `ml_inference_requests_total{code="OK"}`
+   (port 9100), the queues, the worker registry and memory.
+2. Scale the **schedulers** (not the workers) to 0, so that the jobs wait in
+   the queue as ready messages:
+   `kubectl scale deployment scheduler -n ml-serving --replicas=0`.
+3. Submit **20** jobs through the API port-forward. 20 ready messages is
+   above 5, so the HPA should ask for 2 workers.
+4. Wait (up to about 150 s) until 2 workers are Ready and both appear as
+   `active` in the Redis worker registry.
+5. Scale the schedulers back to 3:
+   `kubectl scale deployment scheduler -n ml-serving --replicas=3`. Keep the
+   pause in steps 2–5 well under 300 s, because maintenance treats a job
+   that stays `QUEUED` for 300 s as stale and republishes it.
+6. Expected results: all 20 jobs `COMPLETED` with `attempts` 1; the main,
+   delay and dead letter queues empty; the job images deleted from
+   `/data/images`; the per-worker counter increases show how the jobs were
+   split (reported as measured, even if uneven).
+7. Watch the scale-down: once the queue stays low, the HPA should return to
+   1 worker some time after its 60 s window (not exactly 60 s after the
+   queue empties: HPA checks and the worker's graceful shutdown add time,
+   see the rules above), and the removed worker's registry record should
+   drain (capacity 0) and expire. Record the observed timing.
+8. Submit one more job and check it completes with 1 worker.
+9. **Pause the ScaledObject at 1 again** (8.3) and check that
+   `kubectl diff -k k8s/autoscaling/` is empty, so the cluster matches the
+   committed file.
+
+### 8.5 Remove autoscaling or KEDA
+
+See step 7. The order matters: **first** remove the autoscaling objects
+(`kubectl delete -k k8s/autoscaling/`), **then** uninstall KEDA
+(`kubectl delete -f $manifest`, the same file as in 8.1). The ScaledObject
+has a finalizer that the KEDA operator removes; if KEDA is deleted first,
+deleting the ScaledObject can hang. Neither step deletes anything in Redis,
+RabbitMQ or the volumes.
 
 ## Checks and troubleshooting
 
@@ -844,8 +1075,8 @@ docker stats --no-stream ml-serving-control-plane            # node memory and C
 ```
 
 **Changes the cluster:** `kubectl apply`, `kubectl create`, `kubectl scale`,
-`kubectl rollout restart`, `kubectl delete` and `kind load …`. Each is listed in
-the steps above together with its effect.
+`kubectl rollout restart`, `kubectl delete`, `kubectl annotate` and
+`kind load …`. Each is listed in the steps above together with its effect.
 
 | Symptom | Likely cause | What to check |
 |---|---|---|
@@ -860,6 +1091,9 @@ the steps above together with its effect.
 | Worker not Ready for minutes | Model loading is slow or failing | `kubectl describe pod` (startup probe events) and the worker log |
 | `OOMKilled` in `describe pod` | The container hit its memory limit | Node memory with `docker stats`; reduce worker replicas |
 | Jobs stay `QUEUED` | No HEALTHY worker in the registry, or no scheduler consumers | `zrange workers:index`, `list_queues … consumers`, scheduler logs |
+| A manual `kubectl scale deployment inference-worker` is undone | The KEDA ScaledObject owns the worker count (step 8) | `kubectl get scaledobject,hpa -n ml-serving`; pause it or remove `k8s/autoscaling/` first (step 7) |
+| No HPA after applying `k8s/autoscaling/` | The ScaledObject is paused (the file contains the pause annotation) | `kubectl get scaledobject inference-worker -n ml-serving` (PAUSED column); unpause with step 8.3 |
+| `no matches for kind "ScaledObject"` | KEDA is not installed | Install it first (step 8.1) |
 
 ## M5B2 deployment status and verification
 
@@ -1018,7 +1252,86 @@ worker. Nothing in the attempt showed a Kubernetes or application failure.
 Multi-worker behaviour was verified earlier only in Docker Compose (P6, see
 [docs/DOCKER.md](../docs/DOCKER.md)), not in this cluster.
 
-## Current status (M5B3)
+## M5B4 autoscaling status and verification
+
+Recorded on 2026-12-25 in the same cluster, with step 8. Memory readings are
+single points in time.
+
+| Stage | What was done | Status |
+|---|---|---|
+| M5B4a | Install KEDA v2.21.2 core (8.1) | Done |
+| M5B4b | Apply `k8s/autoscaling/` paused (8.2) | Done |
+| M5B4c | Unpause with an empty queue; check the RabbitMQ connection, HPA and metric (8.3) | Done |
+| M5B4d | Controlled backlog test: scale 1 → 2 → 1 automatically (8.4) | **PREPARED / NOT EXECUTED** (memory gate not met) |
+| M5B4e | Documentation, review, commit and push | In progress |
+
+### M5B4a — KEDA installation
+
+| Check | Result |
+|---|---|
+| Release file | SHA-256 matched `b012c7786cf7800800de03aacd4b76615ca8c3bd08e12ba7d0f52040982ae57c` before applying |
+| `kubectl apply --server-side` | Succeeded; 23 objects |
+| Image pulls by the node | `keda` about 31 s, `keda-metrics-apiserver` about 62 s |
+| Deployments | `keda-operator` and `keda-metrics-apiserver` 1/1, about 3 minutes after the apply |
+| CRDs / APIService | All 6 KEDA CRDs present; `v1beta1.external.metrics.k8s.io` Available; the raw external metrics API answered |
+| Memory used by KEDA | About 63 MB in total (operator about 30 MB, metrics server about 33 MB) |
+| Memory during the install | Windows 752–866 MB, node 1,352–1,432 MiB; no safety limit reached |
+
+`keda-operator` **restarted twice during the installation** and not again
+afterwards (a later read-only stability check still showed 2). The previous
+container's log for the second restart shows that it lost its leader-election
+lease (`context deadline exceeded`) while the node was still pulling the
+metrics server image; its probes timed out at the same time. The cause of the
+first restart was not captured. `keda-metrics-apiserver` had 0 restarts. The
+log message `Webhook "keda-admission" not found` is expected for the core
+variant, which has no admission webhooks.
+
+### M5B4b — autoscaling objects applied, paused
+
+| Check | Result |
+|---|---|
+| Preview / apply | Exactly 2 objects: `triggerauthentication.keda.sh/rabbitmq-auth` and `scaledobject.keda.sh/inference-worker`, both created |
+| ScaledObject | `Paused=True` (`ScaledObjectPaused`), `Ready=True`, paused replica count 1 |
+| HPA | None (expected while paused) |
+| RabbitMQ | No connection from KEDA; only the three schedulers and the API were connected |
+| Worker | `inference-worker` 1/1 |
+| Memory | Windows 803 MB, node 1,372 MiB |
+
+### M5B4c — activation with an empty queue
+
+The pause annotation was removed with the command in 8.3, with the main queue
+empty (0 ready, 0 unacknowledged):
+
+| Check | Result |
+|---|---|
+| HPA | `keda-hpa-inference-worker` appeared about 3 s later, first `<unknown>/5`, then `0/5 (avg)` within about 24 s; min 1, max 2; scale-down window 60 s |
+| HPA conditions | `AbleToScale` True; `ScalingActive` True (`ValidMetricFound`); `ScalingLimited` True (`TooFewReplicas`: already at the minimum) |
+| ScaledObject | `Ready=True`, `Active=False` (`ScalerNotActive`: empty queue), `Paused=False`, HPA name `keda-hpa-inference-worker` |
+| External metric | `s0-rabbitmq-ml-jobs-image_classification` = `0` |
+| RabbitMQ authentication | A new AMQP connection from the KEDA operator pod, state `running`; no authentication errors; event `KEDAScalersStarted` |
+| Worker | Stayed 1/1 (no scale-up, as expected with 0 messages) |
+| Application | All 9 pods Running and healthy; `keda-operator` still at 2 restarts |
+| Memory | Windows 787–882 MB during a 90 s watch, 840 MB at the end; node 1,332–1,411 MiB, 1,404 MiB at the end |
+
+After M5B4c the ScaledObject was **left unpaused** (active). The committed
+file still contains the pause annotation (decision for M5B4: the file stays
+paused by default, and unpausing is a separate, deliberate command), so
+`kubectl diff -k k8s/autoscaling/` shows only that annotation.
+
+### M5B4d — not executed
+
+The controlled backlog test (8.4) needs Windows available memory of at least
+1,100 MB at the start, because a second worker took about 410 MB of Windows
+memory in M5B3f. The readings stayed between about 750 and 900 MB, so the
+test was **not started**. As a result, these are **not verified**:
+
+- an automatic scale-up from 1 to 2 workers on a queue backlog;
+- registration of the second worker and job distribution across 2 workers;
+- the automatic scale-down to 1 (some time after the 60 s window; the
+  actual timing is unmeasured) and the removed worker's drain;
+- the final re-pause at 1 after the test.
+
+## Current status (M5B3 and M5B4)
 
 - **Done (M5B3a–e):** the application manifests are deployed with the
   infrastructure in Kind. Every component runs, and one image job was verified
@@ -1026,6 +1339,13 @@ Multi-worker behaviour was verified earlier only in Docker Compose (P6, see
 - **Partially done (M5B3f):** a second worker started and became Ready, then
   was scaled back because of host memory (see
   [M5B3f scaling attempt](#m5b3f-scaling-attempt-partially-completed)).
+- **Done (M5B4a–c):** KEDA v2.21.2 installed; the inference-worker
+  ScaledObject and TriggerAuthentication applied and activated; with an
+  empty queue the HPA read the queue metric and kept 1 worker (see
+  [M5B4 autoscaling status and
+  verification](#m5b4-autoscaling-status-and-verification)).
+- **PREPARED / NOT EXECUTED (M5B4d):** the controlled backlog scaling test
+  (step 8.4).
 - **Not done yet:**
   - **Multi-worker behaviour in Kubernetes**: two-worker registration, job
     distribution across workers and graceful draining have not been verified
@@ -1034,8 +1354,11 @@ Multi-worker behaviour was verified earlier only in Docker Compose (P6, see
     letter queue, worker failover and the maintenance republish path were not
     exercised in Kubernetes; they are covered by the project's tests outside
     the cluster.
-  - **No autoscaling**: KEDA and queue-depth scaling are not installed or
-    tested.
+  - **Automatic worker scaling not demonstrated**: KEDA is installed and
+    the inference-worker ScaledObject is configured and active (M5B4a–c),
+    but an actual scale-up to 2 workers and back to 1 has not been shown;
+    the M5B4d test is PREPARED / NOT EXECUTED because of Windows memory.
+    The schedulers are not autoscaled (fixed at 3).
   - **No in-cluster monitoring**: Prometheus is not deployed in Kubernetes
     (the worker's metrics endpoint was read directly with `kubectl exec`).
   - **Single node only**: the shared `image-data` volume works only because

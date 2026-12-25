@@ -1,0 +1,22 @@
+# KEDA autoscaling for the inference workers (M5B4).
+#
+# Kept apart from k8s/kustomization.yaml on purpose: ScaledObject and
+# TriggerAuthentication are KEDA custom resources, so applying them fails on
+# a cluster without KEDA ("no matches for kind"). The base platform stays
+# deployable with `kubectl apply -k k8s/`; apply this directory only after
+# KEDA is installed (see k8s/README.md):
+#   kubectl apply -k k8s/autoscaling/
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Same namespace as the inference-worker Deployment and the Secret.
+namespace: ml-serving
+
+# Same common label as the base (see k8s/kustomization.yaml).
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: ml-serving
+    includeSelectors: false
+
+resources:
+  - inference-worker-scaler.yaml

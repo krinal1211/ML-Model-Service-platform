@@ -421,7 +421,12 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
     - a third worker container (each one needs its own named service);
     - checking on the real stack that the random tie-break (M5B1) spreads jobs across workers, and load balancing that accounts for other schedulers' live calls (section 14.11);
     - metrics for the API, the WorkerManager and maintenance, and alerting.
-- Not yet implemented: rate limiter, recovery exhaustion, orphaned-image cleanup, dashboards and alerting, autoscaling, multi-node Kubernetes, production deployment. A single-node Kind deployment of all services exists since M5B3 and was verified end to end there (`k8s/README.md`).
+- The PDF's M5 queue-depth autoscaling is **configured for the inference workers only, and not yet demonstrated** (M5B4, Kind only, `k8s/autoscaling/`):
+  - **How it fits together:** KEDA v2.21.2 (core) runs in its own namespace `keda`. Its operator connects to RabbitMQ over AMQP, with the credentials from the existing Secret `ml-serving-secrets` (TriggerAuthentication `rabbitmq-auth`), and reads the number of **ready** messages in `ml.jobs.image_classification`; messages already taken by a scheduler (unacknowledged) are not counted. KEDA's metrics server publishes that number as an external metric, and the HPA `keda-hpa-inference-worker`, which KEDA creates for the ScaledObject `inference-worker`, sets the `inference-worker` Deployment to `ceil(ready / 5)` replicas, between 1 and 2 (polling every 5 s; a 60 s scale-down stabilization window, which is a minimum wait, not an exact removal time: the actual removal also depends on the HPA's periodic reconciliation and the worker's graceful shutdown). New workers join through their usual heartbeats and the Redis registry, so the scheduler, `WorkerSelector` and the application code are unchanged; KEDA never talks to the workers or Redis.
+  - **Verified (M5B4a–c):** KEDA installed; the ScaledObject applied paused, then activated with an empty queue: KEDA connected to RabbitMQ, the HPA read the metric 0 and kept 1 worker.
+  - **Pending:** a live scale-up to 2 workers on a backlog, job distribution across them, and the scale-down to 1 (M5B4d). The test is prepared but not executed, because this 8 GB laptop's free memory stayed below the 1,100 MB it needs (a second worker took about 410 MB in M5B3f). KEDA changes the replica count; it cannot add host memory.
+  - The committed ScaledObject is paused at 1 worker by default (`autoscaling.keda.sh/paused-replicas: "1"`); unpausing is a separate command (`k8s/README.md`, step 8). The schedulers are not autoscaled.
+- Not yet implemented: rate limiter, recovery exhaustion, orphaned-image cleanup, dashboards and alerting, autoscaling of the schedulers, multi-node Kubernetes, production deployment. A single-node Kind deployment of all services exists since M5B3 and was verified end to end there (`k8s/README.md`).
 
 ## 8. Known limitations
 
@@ -691,7 +696,7 @@ On Windows, a connection to a closed local port takes about 2 s to be refused, a
 - Verified as separate processes with the real model (M4.5e, section 14.10): API, scheduler, WorkerManager and a real MobileNetV2 gRPC worker as four OS processes, in an isolated RabbitMQ vhost and Redis DB 15.
 - `python -m app.workers.inference_worker` still builds the local path (`LocalClassifier` around its own model); run either it or the scheduler against a job queue.
 - Monitoring is partial (M4): the gRPC inference workers and the scheduler export Prometheus metrics, scraped by the optional Prometheus container (section 6); there is no alerting or dashboard, and the API, WorkerManager and maintenance have no metrics.
-- Not implemented: environment settings for the selector and the client (code defaults), automatic scaling of schedulers or workers, production deployment. Since M5B3 the scheduler also runs as three replicas in a single-node Kind cluster (`k8s/README.md`).
+- Not implemented: environment settings for the selector and the client (code defaults), automatic scaling of the schedulers, production deployment. Since M5B3 the scheduler also runs as three replicas in a single-node Kind cluster (`k8s/README.md`). Since M5B4, KEDA is configured there to scale the inference workers between 1 and 2 on queue depth (section 7); a live scale-up and scale-down has not been demonstrated yet.
 
 ### 14.2 Request-to-result flow
 

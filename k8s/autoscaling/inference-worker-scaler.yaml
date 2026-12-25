@@ -1,0 +1,75 @@
+# Scales the inference-worker Deployment on RabbitMQ queue depth (M5B4).
+# KEDA reads the number of ready messages in ml.jobs.image_classification
+# and creates an HPA (keda-hpa-inference-worker) that keeps about 5 waiting
+# messages per worker, between 1 and 2 workers. 2 is the most this 8 GB
+# laptop can hold (M5B3f); KEDA changes the replica count, not the memory
+# available.
+---
+# Credentials for KEDA's RabbitMQ connection, read by the KEDA operator from
+# the existing Secret "ml-serving-secrets" (created from .env, never
+# committed). No credential is written in this file.
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: rabbitmq-auth
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: inference-worker
+spec:
+  secretTargetRef:
+    - parameter: username
+      name: ml-serving-secrets
+      key: RABBITMQ_USER
+    - parameter: password
+      name: ml-serving-secrets
+      key: RABBITMQ_PASSWORD
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: inference-worker
+  namespace: ml-serving
+  labels:
+    app.kubernetes.io/name: inference-worker
+  annotations:
+    # Paused at 1 replica: KEDA keeps the worker at exactly 1 and does not
+    # autoscale. Remove this annotation (M5B4c) to start autoscaling. Setting
+    # it again is also the emergency brake: a manual `kubectl scale` would be
+    # overridden by the HPA.
+    autoscaling.keda.sh/paused-replicas: "1"
+spec:
+  scaleTargetRef:
+    # The Deployment in k8s/inference-worker.yaml (its `replicas: 1` is the
+    # starting value; the HPA owns the count while this object exists).
+    name: inference-worker
+  # Never below 1: a new worker needs about 35 s to load the model.
+  minReplicaCount: 1
+  # Host-memory limit of this laptop (M5B3f), not a Kubernetes limit.
+  maxReplicaCount: 2
+  # Check the queue every 5 s (default 30 s), so a short backlog is seen.
+  pollingInterval: 5
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          # Wait at least 60 s of low queue depth before removing a worker (HPA default 300 s); actual removal is later.
+          stabilizationWindowSeconds: 60
+  triggers:
+    - type: rabbitmq
+      authenticationRef:
+        name: rabbitmq-auth
+      metadata:
+        # AMQP counts only ready messages: the up to 3 jobs that schedulers
+        # have taken but not yet ACKed (prefetch 1 x 3 replicas) are not
+        # counted, because they are already being processed.
+        protocol: amqp
+        # Service DNS name and AMQP port from k8s/rabbitmq.yaml. No
+        # credentials here (they come from rabbitmq-auth). The trailing slash
+        # selects the default vhost "/", which the application uses
+        # (RABBITMQ_VHOST in k8s/config.yaml).
+        host: amqp://rabbitmq.ml-serving.svc.cluster.local:5672/
+        queueName: ml.jobs.image_classification
+        mode: QueueLength
+        # Target ready messages per worker: up to 5 waiting messages keep 1
+        # worker, 6 or more ask for 2 (the maximum).
+        value: "5"

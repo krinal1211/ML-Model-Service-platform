@@ -37,8 +37,9 @@ metadata:
   labels:
     app.kubernetes.io/name: inference-worker
 spec:
-  # Start with one worker; scaling to 3 is tested manually in M5B3f and
-  # automated by KEDA in M5B4.
+  # Start with one worker. A manual scale to 2 (M5B3f) was rolled back
+  # because of host memory. While k8s/autoscaling/ is applied, KEDA owns this
+  # count (1 to 2 workers, see k8s/README.md step 8).
   replicas: 1
   selector:
     matchLabels:
