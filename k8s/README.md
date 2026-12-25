@@ -5,6 +5,11 @@ local single-node [Kind](https://kind.sigs.k8s.io/) cluster. The application
 services (API, scheduler, workers, WorkerManager, maintenance) and the
 autoscaler are added in later M5 steps.
 
+**Status (M5B2):** Redis and RabbitMQ are deployed and verified in the Kind
+cluster `ml-serving`; see [M5B2 deployment status and
+verification](#m5b2-deployment-status-and-verification). The application
+services and autoscaling are **not** deployed yet.
+
 Commands are for PowerShell and are run from the project root.
 
 ## What is in this folder
@@ -83,7 +88,7 @@ covered in step 6.
 
 The Kind node cannot see Docker Desktop's images, and the manifests use exact
 version tags. Give the existing local images those tags (this downloads
-nothing), then copy them into the cluster:
+nothing):
 
 ```powershell
 # Check the versions first: expect REDIS_VERSION=7.4.12 and RABBITMQ_VERSION=4.4.2
@@ -92,10 +97,32 @@ docker image inspect rabbitmq:4-management --format "{{json .Config.Env}}"
 
 docker tag redis:7-alpine redis:7.4.12-alpine
 docker tag rabbitmq:4-management rabbitmq:4.4.2-management
-
-kind load docker-image redis:7.4.12-alpine --name ml-serving
-kind load docker-image rabbitmq:4.4.2-management --name ml-serving
 ```
+
+Then copy them into the cluster. **Use `docker save --platform linux/amd64`
+and `kind load image-archive`**, not `kind load docker-image`:
+
+```powershell
+$dir = "$env:TEMP\ml-serving-images"        # outside the project
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+docker save --platform linux/amd64 -o "$dir\redis.tar" redis:7.4.12-alpine
+kind load image-archive "$dir\redis.tar" --name ml-serving
+
+docker save --platform linux/amd64 -o "$dir\rabbitmq.tar" rabbitmq:4.4.2-management
+kind load image-archive "$dir\rabbitmq.tar" --name ml-serving
+
+# Confirm both are inside the node
+docker exec ml-serving-control-plane crictl images | Select-String "redis|rabbitmq"
+```
+
+Why: Docker Desktop stores images in its containerd image store. The Redis and
+RabbitMQ images from Docker Hub are multi-platform, but only their
+`linux/amd64` part is downloaded locally. During M5B2, `kind load docker-image`
+failed because a content digest referenced by the image (for a platform that
+was never downloaded) was unavailable. Saving only the `linux/amd64` platform
+to a tar file and loading that file with `kind load image-archive` succeeded.
+The tar files are only copies; they can be deleted after loading.
 
 ## 2. Create the namespace and the Secret
 
@@ -218,3 +245,73 @@ affected.
   volumes** (`ml-serving_redis-data`, `ml-serving_rabbitmq-data`, …). The
   Kubernetes Redis and RabbitMQ start empty, and nothing here reads, changes
   or deletes the Compose data.
+
+## M5B2 deployment status and verification
+
+Recorded on 2026-12-25. This covers the **infrastructure only** (Redis and
+RabbitMQ). The application has not been deployed to Kubernetes.
+
+### What was deployed
+
+| Item | Result |
+|---|---|
+| Cluster | Kind cluster `ml-serving`, Kubernetes v1.36.4, one control-plane node `ml-serving-control-plane` |
+| Images | `redis:7.4.12-alpine` and `rabbitmq:4.4.2-management`, loaded with `kind load image-archive` (step 1) |
+| Workloads | StatefulSets `redis` and `rabbitmq`; pods `redis-0` and `rabbitmq-0` both `1/1` Ready, Running, 0 restarts |
+| Volumes | PVCs `data-redis-0` and `data-rabbitmq-0`: `Bound`, 1Gi each, StorageClass `standard` |
+| Services | `redis` (6379) and `rabbitmq` (5672, 15672, 15692): headless, internal to the cluster; nothing published to Windows |
+| Secret | `ml-serving-secrets`, created from `.env` (step 2), with the keys `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` |
+| ConfigMaps | `ml-serving-config` and `rabbitmq-config` |
+
+### Health checks
+
+| Check | Result |
+|---|---|
+| Redis `redis-cli ping` (authenticated through `REDISCLI_AUTH` from the Secret) | `PONG` |
+| RabbitMQ `rabbitmq-diagnostics -q check_port_connectivity` | Passed on ports 5672, 15672, 15692 and 25672 |
+| RabbitMQ `rabbitmqctl -q list_queues name messages` | Empty, as expected: the application declares its queues when it first connects, and it is not deployed yet |
+| Final status | Both pods Running and Ready, no container restarts |
+
+One `Warning` event was recorded for `rabbitmq-0` during its first start:
+`Startup probe failed: ... connection refused` on port 5672. RabbitMQ was still
+booting; the startup probe allows up to 150 s for this. The pod then became
+Ready and passed the connectivity check. It is a historical startup event, not
+an ongoing problem.
+
+### Resource observation
+
+Point-in-time measurements taken after the deployment. They are observations,
+not guaranteed resource requirements:
+
+| Measurement | Value |
+|---|---|
+| Kind node container (`docker stats`) | 957.3 MiB of 3.759 GiB |
+| Node available memory | 2.3 GiB |
+| Kind node CPU | 53.16% at the moment of measurement |
+
+### Repeat the checks
+
+```powershell
+kubectl get statefulset,pods -n ml-serving            # 1/1 READY, 0 RESTARTS
+kubectl get pvc -n ml-serving                         # Bound, 1Gi, standard
+kubectl get svc,configmap -n ml-serving
+kubectl describe secret ml-serving-secrets -n ml-serving   # key names and sizes only, never values
+
+kubectl exec -n ml-serving redis-0 -- redis-cli ping                                    # PONG
+kubectl exec -n ml-serving rabbitmq-0 -- rabbitmq-diagnostics -q check_port_connectivity
+kubectl exec -n ml-serving rabbitmq-0 -- rabbitmqctl -q list_queues name messages
+
+kubectl get events -n ml-serving --field-selector type=Warning
+docker stats --no-stream ml-serving-control-plane
+```
+
+### Not done yet
+
+- **No application services in Kubernetes**: the API, scheduler, inference
+  workers, WorkerManager and maintenance are not deployed, and their images
+  (`ml-serving-core:m4`, `ml-serving-ml:m4`) are not loaded into Kind.
+- **No autoscaling**: KEDA and queue-depth scaling are not installed or tested.
+- **No in-cluster monitoring**: Prometheus is not deployed in Kubernetes.
+- **No end-to-end jobs** have run through the Kubernetes deployment.
+- The Docker Compose stack is separate and stays stopped; its volumes,
+  including the existing dead letter queue message, are untouched.
