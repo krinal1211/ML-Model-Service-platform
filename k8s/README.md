@@ -5,17 +5,19 @@ application services — in a local single-node [Kind](https://kind.sigs.k8s.io/
 cluster named `ml-serving`. Queue-depth autoscaling (KEDA) is added in a later
 M5 step.
 
-**Status (M5B3a):**
+**Status (M5B3):**
 
 - **Infrastructure (M5B2): deployed and verified.** Redis and RabbitMQ run in
   the cluster; see [M5B2 deployment status and
   verification](#m5b2-deployment-status-and-verification).
-- **Application (M5B3): manifests written and rendered offline only.** The
-  API, WorkerManager, inference worker, scheduler and maintenance manifests
-  pass `kubectl kustomize k8s/`, but **none of them has been deployed**, and
-  their images had not been loaded into Kind at the time of the M5B3 audit.
-  Nothing in this README has been verified end to end in Kubernetes yet; see
-  [Current status](#current-status-m5b3a).
+- **Application (M5B3a–e): deployed and verified end to end.** The API,
+  WorkerManager, one inference worker, three schedulers and maintenance run in
+  the cluster; all 9 pods were Running with 0 restarts, and an image job went
+  from `POST /v1/jobs` to `COMPLETED` through a scheduler and the gRPC worker.
+  See [M5B3 deployment status and
+  verification](#m5b3-deployment-status-and-verification).
+- **Not done yet:** manual worker scaling (M5B3f) and autoscaling (KEDA). See
+  [Current status](#current-status-m5b3).
 
 Commands are for PowerShell and are run from the project root.
 
@@ -35,8 +37,9 @@ Docker Compose:
 | **redis** | StatefulSet, 1 (`redis-0`) | Job state, results, leases and the worker registry. |
 | **rabbitmq** | StatefulSet, 1 (`rabbitmq-0`) | Job queue, delay queues and dead letter queue. |
 
-Planned communication paths, taken from the manifests and the code (not yet
-observed in this cluster):
+Communication paths, taken from the manifests and the code. All of them were
+observed in this cluster during M5B3 except the maintenance **republish**
+path: its sweeps ran, but there was no lost job to republish.
 
 ```mermaid
 flowchart LR
@@ -340,11 +343,18 @@ so all pods fit. Limits are not reserved and add up to more than the node has,
 so the pods must stay well below their limits; in Docker Compose (P6) a worker
 used about 306–410 MiB.
 
+**Measured in M5B3** (one point in time, after the end-to-end test, with all
+9 pods running; observations, not guaranteed requirements): Kind node
+container 2.162 GiB of 3.759 GiB (`docker stats`), 1,466 MiB available inside
+the node. Per container (`crictl stats` in the node): `api` 448.9 MB,
+`inference-worker` 405.3 MB, `rabbitmq` 122.8 MB, `worker-manager` 74.5 MB,
+each `scheduler` 42.8–46.1 MB, `maintenance` 35.5 MB, `redis` 11.1 MB.
+
 **Host memory constraint:** this is an 8 GB laptop. The Kind node runs inside
-Docker Desktop's WSL VM (about 3.76 GiB). At the M5B3 audit, Windows had about
-94.9 % of its memory committed (about 891 MiB available). Close memory-heavy
-Windows programs before deploying the application, and scale workers back to
-one after tests.
+Docker Desktop's WSL VM (about 3.76 GiB). At the M5B3 audits, Windows had only
+about 657–891 MiB available. Close memory-heavy Windows programs (a browser,
+local database services) before deploying the application, and scale workers
+back to one after tests.
 
 ## 0. Create the Kind cluster (once)
 
@@ -428,11 +438,14 @@ was never downloaded) was unavailable. Saving only the `linux/amd64` platform
 to a tar file and loading that file with `kind load image-archive` succeeded.
 The tar files are only copies; they can be deleted after loading.
 
-### Application images (M5B3b, not done yet)
+### Application images (done in M5B3b)
 
 The two application images are built locally (`docker build --target core -t
 ml-serving-core:m4 .` and `docker build --target ml -t ml-serving-ml:m4 .`)
-and contain only `linux/amd64`, so the direct load may work. Try it first:
+and contain only `linux/amd64`, so the direct load may work. Both were loaded
+and confirmed in the node in M5B3b (`crictl images` lists
+`docker.io/library/ml-serving-core:m4`, 71.4MB, and
+`docker.io/library/ml-serving-ml:m4`, 368MB). Try the direct load first:
 
 ```powershell
 kind load docker-image ml-serving-core:m4 --name ml-serving
@@ -508,8 +521,9 @@ kubectl apply -k k8s/ -l $infra
 ```
 
 (In M5B2, before the application files existed, this was a plain
-`kubectl apply -k k8s/`. The selector form is planned and has not been run
-against this cluster yet; check the preview first.)
+`kubectl apply -k k8s/`. Filtering `-k` output with `-l` was used for every
+M5B3 stage, but this particular `notin` selector has not been run against
+this cluster; check the preview first.)
 
 Inspect:
 
@@ -555,92 +569,184 @@ lose their connection while it restarts.
 ## 5. Deploy the application step by step (M5B3)
 
 The application is rolled out one stage at a time, and each stage is checked
-before the next. None of these stages has been run yet. Each stage applies
-only the objects with the given `app.kubernetes.io/name` labels, using the
-same Kustomize output (namespace and labels) that the final
-`kubectl apply -k k8s/` will use, so the later full apply does not change
-them (apart from resetting replica counts changed by hand). Filtering
-`-k` output with `-l` is standard `kubectl` behaviour but has not been run
-against this cluster yet: run the `--dry-run=client -o name` preview first
-each time and check that it lists only the expected objects.
+before the next. Each stage applies only the objects with the given
+`app.kubernetes.io/name` labels, using the same Kustomize output (namespace
+and labels) that the final `kubectl apply -k k8s/` will use, so the later full
+apply does not change them (apart from resetting replica counts changed by
+hand).
+
+- **A label selector applies only what it names.** Run the
+  `--dry-run=client -o name` preview first each time and check that it lists
+  exactly the expected objects. In M5B3d the shared `image-data` PVC and the
+  `maintenance` Deployment were missed this way (see
+  [Checks and troubleshooting](#checks-and-troubleshooting)).
+- **Replace placeholders with variables.** In PowerShell, `<` is a reserved
+  operator, so a command containing a literal placeholder such as `<job_id>`
+  fails with "The '<' operator is reserved for future use." The commands
+  below store values in variables (`$wid`, `$jobId`) instead.
+- Run every command from the project root, after adding Kind and Docker
+  Desktop's `kubectl` to the `PATH` if they are not on it already.
 
 | Stage | What | Status |
 |---|---|---|
 | M5B3a | Write the manifests; validate offline (`kubectl kustomize k8s/`) | Done |
-| M5B3b | Load `ml-serving-core:m4` and `ml-serving-ml:m4` into Kind (step 1) | Not started |
-| M5B3c | WorkerManager, then one inference worker; check its registration | Not started |
-| M5B3d | `image-data`, three schedulers and maintenance; check the RabbitMQ consumers | Not started |
-| M5B3e | API; port-forward and run an end-to-end prediction and job | Not started |
+| M5B3b | Load `ml-serving-core:m4` and `ml-serving-ml:m4` into Kind (step 1) | Done |
+| M5B3c | WorkerManager, then one inference worker; check its registration | Done |
+| M5B3d | `image-data`, three schedulers and maintenance; check the RabbitMQ consumers | Done |
+| M5B3e | API; port-forward and run an end-to-end prediction and job | Done |
 | M5B3f | Scale workers 1 → 3 → 1; check distribution and graceful draining | Not started |
-| M5B3g | Final documentation, review, commit and push | Not started |
+| M5B3g | Final documentation, review, commit and push | Documentation updated; commit and push pending |
 
 ### M5B3c — WorkerManager and one inference worker
 
 ```powershell
 kubectl apply -k k8s/ -l app.kubernetes.io/name=worker-manager --dry-run=client -o name   # service/worker-manager, deployment.apps/worker-manager
 kubectl apply -k k8s/ -l app.kubernetes.io/name=worker-manager
-kubectl rollout status deployment worker-manager -n ml-serving
+kubectl rollout status deployment/worker-manager -n ml-serving --timeout=90s
 
-kubectl apply -k k8s/ -l app.kubernetes.io/name=inference-worker --dry-run=client -o name
+kubectl apply -k k8s/ -l app.kubernetes.io/name=inference-worker --dry-run=client -o name   # service/inference-worker, deployment.apps/inference-worker
 kubectl apply -k k8s/ -l app.kubernetes.io/name=inference-worker
-kubectl rollout status deployment inference-worker -n ml-serving --timeout=240s   # model load: up to 3 min
+kubectl rollout status deployment/inference-worker -n ml-serving --timeout=240s   # model load: up to 3 min
 ```
 
-Check that the worker registered with **its pod IP**:
+Check that the worker registered with **its pod IP** (with one worker,
+`$wid` holds its single ID):
 
 ```powershell
-kubectl get pods -n ml-serving -l app.kubernetes.io/name=inference-worker -o wide   # note the IP column
-kubectl exec -n ml-serving redis-0 -- redis-cli zrange workers:index 0 -1          # worker IDs
-kubectl exec -n ml-serving redis-0 -- redis-cli hgetall worker:<worker_id>         # address should be <pod IP>:50051
+$podIp = kubectl get pods -n ml-serving -l app.kubernetes.io/name=inference-worker -o jsonpath="{.items[0].status.podIP}"
+$podIp
+$wid = kubectl exec -n ml-serving redis-0 -- redis-cli zrange workers:index 0 -1
+$wid
+kubectl exec -n ml-serving redis-0 -- redis-cli hgetall "worker:$wid"   # address = "$podIp:50051", capacity 16, active_jobs 0, state active
 kubectl logs -n ml-serving deployment/worker-manager --tail=20
 kubectl logs -n ml-serving deployment/inference-worker --tail=20
 ```
 
-(`redis-cli` inside `redis-0` logs in through `REDISCLI_AUTH`, so no password
-is typed. A worker ID has the form `<pod name>-<pid>-<random>`.)
+`redis-cli` inside `redis-0` logs in through `REDISCLI_AUTH`, so no password
+is typed. A worker ID has the form `<pod name>-<pid>-<random>`; in M5B3 the
+worker process ran as PID 1, for example
+`inference-worker-7bdfdf667f-t6q9j-1-10742444`, registered at
+`10.244.0.10:50051`, its pod IP.
 
 ### M5B3d — image storage, three schedulers and maintenance
 
+This stage needs **three** components in one selector:
+
+- the PVC `image-data` (its label is `app.kubernetes.io/name=image-data`, not
+  `scheduler`), which the scheduler pods mount;
+- the schedulers;
+- maintenance.
+
 ```powershell
 $stage = "app.kubernetes.io/name in (image-data,scheduler,maintenance)"
-kubectl apply -k k8s/ -l $stage --dry-run=client -o name   # PVC, Service and Deployment scheduler, Deployment maintenance
+kubectl apply -k k8s/ -l $stage --dry-run=client -o name   # exactly 4: service/scheduler, persistentvolumeclaim/image-data, deployment.apps/maintenance, deployment.apps/scheduler
 kubectl apply -k k8s/ -l $stage
-kubectl rollout status deployment scheduler -n ml-serving
-kubectl rollout status deployment maintenance -n ml-serving
+kubectl rollout status deployment/scheduler -n ml-serving --timeout=180s
+kubectl rollout status deployment/maintenance -n ml-serving --timeout=90s
 kubectl get pvc image-data -n ml-serving                    # Bound once a scheduler pod is scheduled
 ```
 
-Check the consumers (each scheduler replica is one consumer):
+If a component was missed, apply it on its own from the same Kustomize
+output. This creates only the named object and leaves the Redis and RabbitMQ
+volumes alone. In M5B3 the missed PVC and maintenance were added separately
+in this way; both carry the Kustomize labels.
+
+```powershell
+kubectl apply -k k8s/ -l app.kubernetes.io/name=image-data --dry-run=client -o name    # persistentvolumeclaim/image-data
+kubectl apply -k k8s/ -l app.kubernetes.io/name=image-data
+kubectl apply -k k8s/ -l app.kubernetes.io/name=maintenance --dry-run=client -o name   # deployment.apps/maintenance
+kubectl apply -k k8s/ -l app.kubernetes.io/name=maintenance
+```
+
+Pending scheduler pods need no restart: once the PVC exists, Kubernetes
+schedules them, the volume is created and bound, and they start.
+
+Check the consumers (each scheduler replica is one consumer), the shared
+volume and maintenance:
 
 ```powershell
 kubectl exec -n ml-serving rabbitmq-0 -- rabbitmqctl -q list_queues name messages consumers   # ml.jobs.image_classification: 3 consumers
-kubectl logs -n ml-serving deployment/scheduler --tail=20      # logs of one replica
-kubectl logs -n ml-serving deployment/maintenance --tail=20
+kubectl logs -n ml-serving -l app.kubernetes.io/name=scheduler --prefix --tail=5   # each: "Worker consuming from 'ml.jobs.image_classification' (prefetch=1)."
+kubectl exec -n ml-serving deploy/scheduler -- sh -c 'id; ls -ldn /data/images'   # uid=10001; drwxrwxrwx
+kubectl logs -n ml-serving deployment/maintenance --tail=5   # "Recovery sweep: scanned ..." about once a minute
 ```
 
+In M5B3, `/data/images` (created by the local-path provisioner) was owned by
+root with mode `drwxrwxrwx`, so the pods' user (uid 10001) could write to it;
+no permission change was needed.
+
 ### M5B3e — API and an end-to-end test
+
+**1. Deploy the API** (terminal 1):
 
 ```powershell
 kubectl apply -k k8s/ -l app.kubernetes.io/name=api --dry-run=client -o name   # service/api, deployment.apps/api
 kubectl apply -k k8s/ -l app.kubernetes.io/name=api
-kubectl rollout status deployment api -n ml-serving --timeout=180s
+kubectl rollout status deployment/api -n ml-serving --timeout=180s
+kubectl logs -n ml-serving deployment/api | Select-String "Uvicorn running"
 ```
 
-In a second terminal (Ctrl+C stops it; port 8000 must be free, so the Compose
-API must not be running):
+**2. Start the port-forward in a second terminal and leave it running.**
+Every `curl.exe` call below goes through it. If that terminal is closed or
+Ctrl+C is pressed, the calls fail with "Failed to connect to 127.0.0.1 port
+8000". Port 8000 must be free, so the Compose API must not be running.
 
 ```powershell
-kubectl port-forward -n ml-serving svc/api 8000:8000
+kubectl port-forward -n ml-serving svc/api 8000:8000   # prints "Forwarding from 127.0.0.1:8000 -> 8000"
 ```
 
-Then:
+**3. Test the API** (back in terminal 1). Use any JPEG under the 10 MiB upload
+limit; the path below is an example:
 
 ```powershell
-curl.exe http://127.0.0.1:8000/health
-curl.exe -F "file=@C:/path/to/image.jpg;type=image/jpeg" http://127.0.0.1:8000/v1/predict
-curl.exe -F "file=@C:/path/to/image.jpg;type=image/jpeg" http://127.0.0.1:8000/v1/jobs   # returns a job_id
-curl.exe http://127.0.0.1:8000/v1/jobs/<job_id>                                         # repeat until COMPLETED
+$img = "C:/path/to/image.jpg"
+
+curl.exe -s -w "`nHTTP %{http_code}`n" http://127.0.0.1:8000/health                                    # {"status":"ok"}, HTTP 200
+curl.exe -s -w "`nHTTP %{http_code}`n" -F "file=@k8s/README.md;type=image/jpeg" http://127.0.0.1:8000/v1/jobs   # HTTP 400: not a valid image
+curl.exe -s -w "`nHTTP %{http_code}`n" -F "file=@k8s/README.md;type=text/plain" http://127.0.0.1:8000/v1/jobs   # HTTP 415: unsupported type
+curl.exe -s -w "`nHTTP %{http_code}`n" -F "file=@$img;type=image/jpeg" http://127.0.0.1:8000/v1/predict        # HTTP 200, five predictions
 ```
+
+The two rejected uploads are refused before anything is stored: no image
+file, Redis record or RabbitMQ message is created.
+
+**4. Submit a job and poll it until it finishes** (for up to about 30 s):
+
+```powershell
+$resp = curl.exe -s -F "file=@$img;type=image/jpeg" http://127.0.0.1:8000/v1/jobs
+$resp                                   # {"job_id":"...","status":"QUEUED","status_url":"/v1/jobs/..."} (HTTP 202)
+$jobId = ($resp | ConvertFrom-Json).job_id
+$jobId
+
+for ($i = 0; $i -lt 15; $i++) {
+    $s = curl.exe -s "http://127.0.0.1:8000/v1/jobs/$jobId" | ConvertFrom-Json
+    "$i $($s.status)"
+    if ($s.status -in 'COMPLETED', 'FAILED') { break }
+    Start-Sleep -Seconds 2
+}
+curl.exe -s "http://127.0.0.1:8000/v1/jobs/$jobId"   # status COMPLETED, five predictions, error null
+```
+
+**5. Verify the job inside the cluster** (read-only):
+
+```powershell
+kubectl exec -n ml-serving redis-0 -- redis-cli hgetall "job:$jobId"                          # status COMPLETED, attempts 1
+kubectl exec -n ml-serving rabbitmq-0 -- rabbitmqctl -q list_queues name messages consumers   # 0 messages everywhere; main queue: 3 consumers
+kubectl logs -n ml-serving -l app.kubernetes.io/name=scheduler --prefix --tail=50 | Select-String $jobId   # "attempt 1/3 started", then "completed"
+kubectl exec -n ml-serving deploy/inference-worker -- python -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/metrics').read().decode())" | Select-String "ml_inference_requests_total"   # {code="OK"} counts successful Predict calls
+$wid = kubectl exec -n ml-serving redis-0 -- redis-cli zrange workers:index 0 -1
+kubectl exec -n ml-serving redis-0 -- redis-cli hmget "worker:$wid" active_jobs state        # 0, active
+kubectl exec -n ml-serving deploy/api -- ls -la /data/images                                  # the job's <job_id>.jpg is gone
+kubectl get pods -n ml-serving                                                                # all Running, 0 restarts
+```
+
+The inference worker logs nothing for a successful `Predict`, so the
+`ml_inference_requests_total` metric shows that it served the call. Its
+counter covers every `Predict` since the worker started, so note the value
+before a test and compare it afterwards.
+
+**6. Stop the port-forward** with Ctrl+C in terminal 2 when you are done. This
+does not change the cluster.
 
 ### M5B3f — manual worker scaling (without KEDA)
 
@@ -650,8 +756,10 @@ kubectl rollout status deployment inference-worker -n ml-serving --timeout=300s
 kubectl get pods -n ml-serving -l app.kubernetes.io/name=inference-worker -o wide   # three different pod IPs
 kubectl exec -n ml-serving redis-0 -- redis-cli zrange workers:index 0 -1          # three worker IDs
 
-# submit several jobs (M5B3e), then see which workers served them
-kubectl logs -n ml-serving -l app.kubernetes.io/name=inference-worker --prefix --tail=30
+# submit several jobs (M5B3e), then see which workers served them: workers log
+# nothing for a successful Predict, so compare each worker pod's
+# ml_inference_requests_total{code="OK"} metric (M5B3e step 5) before and after
+kubectl logs -n ml-serving -l app.kubernetes.io/name=inference-worker --prefix --tail=30   # startup, heartbeat and error messages only
 
 kubectl scale deployment inference-worker -n ml-serving --replicas=1
 kubectl get pods -n ml-serving -l app.kubernetes.io/name=inference-worker -w        # removed pods: Terminating, then gone
@@ -711,8 +819,9 @@ kubectl get svc,endpointslices -n ml-serving                 # Services and the 
 kubectl get pvc -n ml-serving                                # Bound / Pending
 kubectl get events -n ml-serving --sort-by=.lastTimestamp    # recent events, including probe failures
 kubectl get events -n ml-serving --field-selector type=Warning
-kubectl describe pod <pod-name> -n ml-serving                # probes, last state (e.g. OOMKilled), events
-kubectl logs -n ml-serving <pod-name>                        # add --previous after a restart
+$pod = "api-869947d6df-jwxdd"                                # a NAME from kubectl get pods
+kubectl describe pod $pod -n ml-serving                      # probes, last state (e.g. OOMKilled), events
+kubectl logs -n ml-serving $pod                              # add --previous after a restart
 kubectl logs -n ml-serving -l app.kubernetes.io/name=scheduler --prefix --tail=20   # all scheduler replicas
 kubectl get all -n ml-serving -l app.kubernetes.io/part-of=ml-serving
 kubectl kustomize k8s/                                       # offline render
@@ -727,6 +836,10 @@ the steps above together with its effect.
 |---|---|---|
 | `ErrImageNeverPull` | The image is not loaded into Kind | `crictl images` in the node (step 1) |
 | `CreateContainerConfigError` | `ml-serving-secrets` is missing or lacks a key | `kubectl describe secret ml-serving-secrets -n ml-serving` (key names only) |
+| **Scheduler pods `Pending`**, event `persistentvolumeclaim "image-data" not found` (seen in M5B3d) | The PVC was not applied: the label selector did not include the PVC. | `kubectl get pvc -n ml-serving`; apply only the PVC with `kubectl apply -k k8s/ -l app.kubernetes.io/name=image-data` (M5B3d). The pods then start on their own; Redis and RabbitMQ volumes are not affected |
+| **No `maintenance` Deployment** after M5B3d (seen in M5B3e audit) | Same cause: the selector did not include `maintenance` | `kubectl get deployment -n ml-serving`; apply it with `-l app.kubernetes.io/name=maintenance` (M5B3d). Without it, jobs still run, but lost jobs are not recovered |
+| `The '<' operator is reserved for future use.` | A placeholder such as `<job_id>` was typed literally in PowerShell | Use the variables in step 5 (`$wid`, `$jobId`) |
+| `curl: (7) Failed to connect to 127.0.0.1 port 8000` (with `-s`, `curl.exe` prints nothing and `HTTP 000`) | The port-forward is not running (terminal closed or Ctrl+C) | Start `kubectl port-forward -n ml-serving svc/api 8000:8000` again in a separate terminal and leave it open |
 | `CrashLoopBackOff` with a setting error at startup | A setting has an invalid value | `kubectl logs --previous`; check `enableServiceLinks: false` is present |
 | `image-data` stays `Pending` | No pod using it has been scheduled yet (`WaitForFirstConsumer`) | Normal until `api` or `scheduler` runs |
 | Worker not Ready for minutes | Model loading is slow or failing | `kubectl describe pod` (startup probe events) and the worker log |
@@ -736,7 +849,9 @@ the steps above together with its effect.
 ## M5B2 deployment status and verification
 
 Recorded on 2026-12-25. This covers the **infrastructure only** (Redis and
-RabbitMQ). The application has not been deployed to Kubernetes.
+RabbitMQ), before the application was deployed; for the application see
+[M5B3 deployment status and
+verification](#m5b3-deployment-status-and-verification).
 
 ### What was deployed
 
@@ -792,22 +907,76 @@ kubectl get events -n ml-serving --field-selector type=Warning
 docker stats --no-stream ml-serving-control-plane
 ```
 
-## Current status (M5B3a)
+## M5B3 deployment status and verification
 
-- **Done:** the six application manifests (`image-data.yaml`,
-  `worker-manager.yaml`, `inference-worker.yaml`, `scheduler.yaml`,
-  `maintenance.yaml`, `api.yaml`) are written, listed in `kustomization.yaml`,
-  and render cleanly with `kubectl kustomize k8s/` (17 resources). The
-  rendered selectors, ports, ConfigMap and Secret key names, and volume claims
-  were checked offline.
+Recorded on 2026-12-25, in the Kind cluster `ml-serving`, namespace
+`ml-serving`, with the staged rollout of step 5 (M5B3b–e).
+
+### What was deployed
+
+| Workload | Ready | Notes |
+|---|---|---|
+| `redis` (StatefulSet) | 1/1 | From M5B2 |
+| `rabbitmq` (StatefulSet) | 1/1 | From M5B2 |
+| `worker-manager` | 1/1 | |
+| `inference-worker` | 1/1 | Registered in the Redis registry at its pod IP, port 50051 |
+| `scheduler` | 3/3 | Three consumers on `ml.jobs.image_classification` |
+| `maintenance` | 1/1 | Deployed separately after M5B3d (see step 5); recovery sweeps logged about once a minute |
+| `api` | 1/1 | |
+| PVC `image-data` | Bound | 1Gi, RWO, `standard`; mounted at `/data/images` by `api` and the schedulers |
+
+All 9 pods were Running with **0 restarts**. The PVCs `data-redis-0` and
+`data-rabbitmq-0` stayed Bound.
+
+### End-to-end results (M5B3e)
+
+| Check | Result |
+|---|---|
+| `GET /health` | HTTP 200 |
+| `POST /v1/jobs` with invalid image content | HTTP 400 |
+| `POST /v1/jobs` with an unsupported media type | HTTP 415 |
+| `POST /v1/predict` (synchronous, in the API pod) | HTTP 200, five predictions |
+| `POST /v1/jobs` | HTTP 202; the job reached `COMPLETED` |
+| Redis record `job:<job_id>` | `COMPLETED`, `attempts` 1 |
+| RabbitMQ | Queues drained; the main queue had 3 consumers |
+| Scheduler logs | The job's start and completion were logged |
+| Inference worker metric | `ml_inference_requests_total{code="OK"} 1.0` |
+| Worker registry after the job | `active_jobs` 0, `state` active |
+| Shared image | The job's file in `/data/images` was deleted after processing |
+
+This confirms the whole path: API → shared volume, Redis and RabbitMQ →
+scheduler → gRPC `Predict` on the worker's pod IP → result in Redis → image
+deleted → message ACKed.
+
+### Problems found during the rollout
+
+- **M5B3d:** the scheduler pods stayed `Pending` with
+  `persistentvolumeclaim "image-data" not found`. The selector that was
+  applied did not include the PVC. Applying only the PVC fixed it, and the
+  pods then started without a restart.
+- **M5B3d:** `maintenance` was likewise not deployed (found in the M5B3e
+  audit) and was applied separately.
+- See [Checks and troubleshooting](#checks-and-troubleshooting) for both.
+
+Memory measurements are in [Requests and limits](#requests-and-limits).
+
+## Current status (M5B3)
+
+- **Done (M5B3a–e):** the application manifests are deployed with the
+  infrastructure in Kind. Every component runs, and one image job was verified
+  end to end, as recorded above.
 - **Not done yet:**
-  - **No application workloads are deployed**, and the images
-    `ml-serving-core:m4` and `ml-serving-ml:m4` had not been loaded into Kind
-    at the M5B3 audit. Nothing about the application has been verified in the
-    cluster: not the probes, the worker registration at its pod IP, the
-    shared volume permissions, or any end-to-end job.
+  - **Manual worker scaling (M5B3f)**: scaling to 3 workers, job distribution
+    and graceful draining in Kubernetes have not been tested.
+  - **Only the success path was tested in the cluster.** Retries, the dead
+    letter queue, worker failover and the maintenance republish path were not
+    exercised in Kubernetes; they are covered by the project's tests outside
+    the cluster.
   - **No autoscaling**: KEDA and queue-depth scaling are not installed or
     tested.
-  - **No in-cluster monitoring**: Prometheus is not deployed in Kubernetes.
+  - **No in-cluster monitoring**: Prometheus is not deployed in Kubernetes
+    (the worker's metrics endpoint was read directly with `kubectl exec`).
+  - **Single node only**: the shared `image-data` volume works only because
+    every pod runs on the one node (see [Storage](#storage)).
 - The Docker Compose stack is separate and stays stopped; its volumes,
   including the existing dead letter queue message, are untouched.

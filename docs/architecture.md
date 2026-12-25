@@ -421,7 +421,7 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
     - a third worker container (each one needs its own named service);
     - checking on the real stack that the random tie-break (M5B1) spreads jobs across workers, and load balancing that accounts for other schedulers' live calls (section 14.11);
     - metrics for the API, the WorkerManager and maintenance, and alerting.
-- Not yet implemented: rate limiter, recovery exhaustion, orphaned-image cleanup, dashboards and alerting, autoscaling, Kubernetes, production deployment.
+- Not yet implemented: rate limiter, recovery exhaustion, orphaned-image cleanup, dashboards and alerting, autoscaling, multi-node Kubernetes, production deployment. A single-node Kind deployment of all services exists since M5B3 and was verified end to end there (`k8s/README.md`).
 
 ## 8. Known limitations
 
@@ -691,7 +691,7 @@ On Windows, a connection to a closed local port takes about 2 s to be refused, a
 - Verified as separate processes with the real model (M4.5e, section 14.10): API, scheduler, WorkerManager and a real MobileNetV2 gRPC worker as four OS processes, in an isolated RabbitMQ vhost and Redis DB 15.
 - `python -m app.workers.inference_worker` still builds the local path (`LocalClassifier` around its own model); run either it or the scheduler against a job queue.
 - Monitoring is partial (M4): the gRPC inference workers and the scheduler export Prometheus metrics, scraped by the optional Prometheus container (section 6); there is no alerting or dashboard, and the API, WorkerManager and maintenance have no metrics.
-- Not implemented: environment settings for the selector and the client (code defaults), automatic scaling of schedulers or workers, Kubernetes, production deployment.
+- Not implemented: environment settings for the selector and the client (code defaults), automatic scaling of schedulers or workers, production deployment. Since M5B3 the scheduler also runs as three replicas in a single-node Kind cluster (`k8s/README.md`).
 
 ### 14.2 Request-to-result flow
 

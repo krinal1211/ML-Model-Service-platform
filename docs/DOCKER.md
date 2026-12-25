@@ -933,7 +933,8 @@ has not been repeated with it (section 11).
   - no alerting rules, Alertmanager or dashboards (Grafana);
   - history only for 2 days or 256 MB;
   - per-queue RabbitMQ metrics only for vhost `/`.
-- **Local images only:** there is no registry, Kubernetes or production deployment.
+- **Local images only:** there is no registry or production deployment. The same `:m4`
+  images also run in the local Kind cluster (M5B3, see `k8s/README.md`).
   Images are tagged `:m4` locally and must be rebuilt after code changes.
 - **API health is liveness only:** `/health` doesn't check Redis or RabbitMQ.
 - **The broker-restart path is unverified:** see section 8.
