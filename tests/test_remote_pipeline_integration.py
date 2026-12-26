@@ -8,7 +8,11 @@ Redis -> ACK. Only the model is fake: the batcher's predictor returns fixed
 predictions, so no weights are loaded. The M4.5e tests at the end run the
 same path through the real scheduler: `run_scheduler` with the components
 built by the production `create_scheduler` factory (only the registry key
-prefix is a test value).
+prefix is a test value). The four M3 tests at the end cover a worker that
+dies during an active call (failover inside the same attempt, its late
+result ignored), a consumer that crashes holding a job (redelivery to a
+second consumer, which reclaims it after the lease), and dead-lettering of
+a malformed message and of a job whose image is missing.
 
 Isolation (nothing real is touched):
 
@@ -27,8 +31,10 @@ kill gRPC's poller thread. Tests skip when Redis or RabbitMQ is unreachable.
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 import faulthandler
+import json
 import logging
 from pathlib import Path
 import sys
@@ -43,13 +49,16 @@ from _pytest.faulthandler import fault_handler_stderr_fd_key
 from fastapi.testclient import TestClient
 
 import app.main as main_module
+from app.core.clock import utc_now
 from app.core.config import Settings, settings
 from app.models.image_classification_model import BatchItemResult, ClassPrediction
+from app.schemas.job import JobMessage
+from app.schemas.prediction import PredictionItem
 from app.services.image_storage import LocalImageStorage
-from app.services.job_queue import JobPublisher, JobTopology
+from app.services.job_queue import JobPublisher, JobTopology, declare_job_topology
 from app.services.job_service import JobService
 from app.services.inference_client import DEFAULT_TIMEOUT_SECONDS
-from app.services.job_store import JobStore, create_redis_client, job_key
+from app.services.job_store import JobStore, TransitionOutcome, create_redis_client, job_key
 from app.services.remote_classifier import DEFAULT_MAX_WORKER_TRIES, InferenceClientPool, RemoteClassifier
 from app.services.worker_registry import RegistrySettings, WorkerHealth, WorkerRegistry
 from app.services.worker_selector import SelectorSettings, WorkerSelector
@@ -63,7 +72,7 @@ from app.workers.inference_server import (
 from app.workers import job_consumer
 from app.workers.inference_worker import consume
 from app.workers.worker_heartbeat import HeartbeatSenderSettings, create_heartbeat_sender
-from app.workers.job_processor import JobProcessor
+from app.workers.job_processor import ERROR_IMAGE_MISSING, JobProcessor
 from app.workers.scheduler import SchedulerComponents, create_scheduler, run_scheduler
 from app.workers.worker_manager import ManagerServerSettings, start_worker_manager, stop_worker_manager
 from job_fakes import make_png_bytes
@@ -1600,3 +1609,715 @@ def test_scheduler_stop_during_a_remote_call_lets_the_job_finish_and_ack_before_
 async def _logged(caplog, text: str) -> bool:
     """Return True once `text` appears in the captured log (async so `wait_until` can poll it)."""
     return text in caplog.text
+
+
+# --- M3: a worker dies during an active call -> failover inside one attempt ---------
+
+
+async def kill_worker(env: PipelineEnv, running: RunningWorkerServer) -> None:
+    """Stop a worker's gRPC server abruptly, like a crash, while its batcher may still be busy.
+
+    Called by the mid-call failure test. Unlike `PipelineEnv.stop_worker`
+    there is no NOT_SERVING phase, no drain and no draining heartbeat:
+    `server.stop(None)` cancels every in-flight call at once, so the client
+    sees the connection fail (UNAVAILABLE) and the registry record is left
+    untouched. The worker is removed from `env.workers` (so the normal stop
+    cleanup skips it) and closing its batcher is registered as a cleanup; the
+    caller must release any gated predictor before that cleanup runs
+    (`gate_released_on_exit` does).
+    """
+    env.workers.remove(running)
+    env.add_cleanup(
+        f"close killed worker's batcher (port {running.port})", lambda: running.batcher.close(timeout=2.0)
+    )
+    await running.server.stop(None)
+
+
+@asynccontextmanager
+async def gate_released_on_exit(predictor: GatedPredictor):
+    """Release a gated predictor when the block exits, normally or by an exception.
+
+    Used as the inner manager in `async with env, gate_released_on_exit(...)`,
+    so it exits before `PipelineEnv` cleanup: a held inference thread is
+    always freed before any worker or batcher is closed, and a failing
+    assertion cannot make cleanup wait for the gate's timeout.
+    """
+    try:
+        yield
+    finally:
+        predictor.release.set()
+
+
+def test_worker_dying_during_an_active_call_fails_over_and_its_stale_result_is_ignored(
+    require_services, tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """M3: worker A dies while it holds the job's Predict call; worker B finishes the job on attempt 1.
+
+    Worker A is chosen first (0 vs 1 reported active jobs, same capacity) and
+    its gated predictor holds the batch, so the call is provably in progress
+    on A. A is then killed (`kill_worker`: gRPC stopped at once, registry
+    record still HEALTHY). Asserts: the client fails over to B within the same
+    attempt (one claim, one OK completion, attempts 1); B's result is the only
+    one stored; after A's held inference is released and finishes, the Redis
+    record is unchanged and the API still returns B's result; no reservation,
+    call, image, message or key is left. The gate is always released in a
+    `finally`, so a failing assertion cannot leave a thread blocked.
+    """
+    env = PipelineEnv(tmp_path)
+    job_id = uuid4()  # pre-chosen, so cleanup knows the key even if the POST fails
+    env.job_ids.append(job_id)
+    install_api(monkeypatch, env, job_id)
+    predictor_a = GatedPredictor("worker-a")
+    predictor_b = FakeBatchPredictor("worker-b")
+    expected = [{"label": "worker-b", "score": 0.75}, {"label": "runner-up", "score": 0.25}]
+    caplog.set_level(logging.INFO, logger="app.services.remote_classifier")
+
+    async def scenario(client: TestClient):
+        """Run the flow on the shared loop; A's gate is released before env cleanup and again in `finally`."""
+        try:
+            async with env, gate_released_on_exit(predictor_a):
+                worker_a = await env.start_worker(predictor_a)
+                worker_b = await env.start_worker(predictor_b)
+                await env.register("worker-a", worker_a, active_jobs=0)
+                await env.register("worker-b", worker_b, active_jobs=1)
+                assert_production_redis_timeout(env.store.redis)
+                assert_production_redis_timeout(env.registry.redis)
+
+                slots, claims, completions = [], [], []
+                real_acquire, real_claim, real_complete = env.classifier.acquire, env.store.claim, env.store.complete
+
+                async def recording_acquire():
+                    """Call the real `acquire` unchanged and keep the slot it returns."""
+                    slot = await real_acquire()
+                    slots.append(slot)
+                    return slot
+
+                async def recording_claim(claim_job_id: UUID, **kwargs):
+                    """Record the claimed job ID, then claim unchanged."""
+                    claims.append(claim_job_id)
+                    return await real_claim(claim_job_id, **kwargs)
+
+                async def recording_complete(complete_job_id: UUID, **kwargs):
+                    """Complete unchanged and record the outcome Redis returned."""
+                    outcome = await real_complete(complete_job_id, **kwargs)
+                    completions.append(outcome.value)
+                    return outcome
+
+                monkeypatch.setattr(env.classifier, "acquire", recording_acquire)
+                monkeypatch.setattr(env.store, "claim", recording_claim)
+                monkeypatch.setattr(env.store, "complete", recording_complete)
+
+                image_path = await submit_job(env, client, job_id)  # checks the message is queued first
+                env.start_consumer()
+
+                async def call_held_by_a() -> bool:
+                    """True once worker A is holding the job's call inside its predictor."""
+                    return predictor_a.started.is_set() and worker_a.servicer.in_flight == 1
+
+                await wait_until(call_held_by_a, "worker A to receive and hold the job's call")
+                record = await env.read_job(job_id)
+                assert record["status"] == "PROCESSING" and record["attempts"] == "1"
+                assert len(slots) == 1 and slots[0].worker_id == "worker-a"
+                assert worker_b.servicer.in_flight == 0 and predictor_b.batches == []
+
+                await kill_worker(env, worker_a)  # mid-call: no drain, no draining heartbeat
+
+                await wait_until(lambda: job_status_is(env, job_id, "COMPLETED"), "worker B to complete the job")
+
+                async def settled() -> bool:
+                    """True once B's call has ended, the image is gone and the reservation is released."""
+                    return (
+                        worker_b.servicer.in_flight == 0
+                        and not image_path.exists()
+                        and env.selector.total_in_flight == 0
+                    )
+
+                await wait_until(settled, "worker B's call to end and the job to be cleaned up")
+
+                assert worker_a.servicer.in_flight == 0  # the killed call was cancelled on A
+                assert predictor_a.batches == []  # A's inference is still held: B's result came first
+                assert predictor_b.batches == [1]
+                assert slots[0].tried_worker_ids == ["worker-a", "worker-b"]
+                failovers = [r.getMessage() for r in caplog.records if "failing over to worker" in r.getMessage()]
+                assert failovers == [
+                    f"Job {job_id}: worker {env.address_of(worker_a)} failed (WorkerUnavailableError); "
+                    "failing over to worker worker-b."
+                ]
+                after_a = await env.registry.get("worker-a")
+                assert after_a.health is WorkerHealth.HEALTHY  # only the failed call revealed the death
+
+                assert claims == [job_id]  # one attempt, never re-claimed
+                assert completions == ["OK"]  # exactly one completion was written
+                completed = await env.read_job(job_id)
+                assert completed["status"] == "COMPLETED" and completed["attempts"] == "1"
+                assert json.loads(completed["result"]) == expected
+                assert not {"error", "last_error", "lease_token", "lease_expires_at"} & completed.keys()
+
+                # Let A's stale inference finish, and close A's batcher so its batch task has ended.
+                predictor_a.release.set()
+                await worker_a.batcher.close(timeout=2.0)  # returns once the stale batch task has ended
+                assert predictor_a.batches == [1]  # A really produced a (stale) answer
+                assert await env.read_job(job_id) == completed  # ...which changed nothing in Redis
+                assert completions == ["OK"]
+
+                api = await asyncio.to_thread(client.get, f"/v1/jobs/{job_id}")
+                assert api.status_code == 200, api.text
+                assert api.json()["status"] == "COMPLETED" and api.json()["predictions"] == expected
+
+                await env.stop_consumer()  # an un-ACKed message would return to the queue here
+                assert await env.queue_counts() == QueueCounts(main=0, dead=0, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+                names = [env.topology.queue, env.topology.dead_letter_queue, *map(env.topology.delay_queue_name, env.topology.delays_ms)]
+            return names
+        finally:
+            predictor_a.release.set()
+
+    with TestClient(main_module.app) as client:
+        queue_names = run_in_loop(scenario(client))
+
+    registry_keys, job_keys, queues = run_in_loop(leftover_state(env.config, env.registry_prefix, env.job_ids, queue_names))
+    assert registry_keys == [] and job_keys == [] and queues == []
+
+
+# --- M3: a consumer crashes holding an unACKed job -> a second consumer recovers it ----
+
+KEEP_REGISTERED_SECONDS = 2.0  # re-register well inside the 10 s healthy timeout
+
+
+def keep_worker_registered(env: PipelineEnv, worker_id: str, running: RunningWorkerServer) -> asyncio.Task:
+    """Re-register a worker every 2 s in a background task, standing in for its heartbeat sender.
+
+    Called by the consumer-crash test, whose lease wait (30 s) is longer than
+    one heartbeat stays fresh (10 s). The task is cancelled and awaited by a
+    registered cleanup step, before the worker itself is stopped.
+    """
+    async def loop() -> None:
+        """Record a fresh heartbeat, then wait; repeat until cancelled."""
+        while True:
+            await env.register(worker_id, running)
+            await asyncio.sleep(KEEP_REGISTERED_SECONDS)
+
+    task = asyncio.create_task(loop(), name=f"keep-registered-{worker_id}")
+    env.add_cleanup(f"stop re-registering {worker_id}", lambda: cancel_task(task))
+    return task
+
+
+async def cancel_task(task: asyncio.Task) -> None:
+    """Cancel a background test task and wait for it; its cancellation is swallowed, a crash is raised.
+
+    Called by cleanup steps of the consumer-crash test.
+    """
+    if not task.done():
+        task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+@dataclass
+class SecondConsumer:
+    """Consumer B of the consumer-crash test: its own store handle, selector, pool and processor."""
+
+    store: JobStore
+    selector: WorkerSelector
+    processor: JobProcessor
+    task: asyncio.Task | None = None
+
+
+def build_second_consumer(env: PipelineEnv) -> SecondConsumer:
+    """Build a second, independent processing stack on the same Redis, registry and test topology.
+
+    Called by the consumer-crash test, like a second scheduler process would
+    be configured: same settings and lease timing as `env.processor`, but its
+    own `JobStore` object, `WorkerSelector` (so its reservations are counted
+    separately) and client pool (closed by a registered cleanup step).
+    """
+    store = JobStore(env.redis, env.config.job_ttl_seconds)
+    selector = WorkerSelector(env.registry, SelectorSettings(registry_cache_seconds=0))
+    pool = InferenceClientPool.from_settings(env.config, timeout_seconds=10.0)
+    env.add_cleanup("close consumer B's client pool", pool.close)
+    processor = JobProcessor(
+        store=store,
+        storage=env.storage,
+        classifier=RemoteClassifier(selector, pool),
+        max_attempts=env.config.job_max_attempts,
+        lease_seconds=env.config.job_lease_seconds,
+        renew_interval_seconds=env.config.job_lease_renew_interval_seconds,
+        max_processing_seconds=env.config.job_max_processing_seconds,
+        retry_delays_ms=env.config.job_retry_delays_ms,
+        busy_delay_ms=env.config.job_busy_delay_ms,
+    )
+    return SecondConsumer(store=store, selector=selector, processor=processor)
+
+
+def start_second_consumer(env: PipelineEnv, second: SecondConsumer) -> asyncio.Task:
+    """Run the real `consume()` loop for consumer B as a background task; cancelled during cleanup.
+
+    Called by the consumer-crash test once consumer A holds the job, so B can
+    only ever receive it as a redelivery.
+    """
+    second.task = asyncio.create_task(consume(env.config, second.processor), name=f"consumer-b-{env.suffix}")
+    env.add_cleanup("stop consumer B", lambda: cancel_task(second.task))
+    return second.task
+
+
+async def redis_time(env: PipelineEnv) -> float:
+    """Return Redis' own clock (`TIME`) in seconds, the clock leases are compared with."""
+    seconds, microseconds = await env.inspect_redis.time()
+    return seconds + microseconds / 1_000_000
+
+
+def test_consumer_crash_redelivers_the_job_to_a_second_consumer_that_reclaims_it_after_the_lease(
+    require_services, tmp_path: Path, monkeypatch
+) -> None:
+    """M3: consumer A crashes holding an unACKed, claimed job; consumer B recovers it on attempt 2.
+
+    A claims the job (attempt 1) and its remote call is held by a gated
+    predictor, so the message stays unACKed. B is started only then. A is
+    crashed by cancelling its consumer mid-call (its lease heartbeat stops,
+    nothing is written, its connection closes). Asserts: RabbitMQ redelivers
+    the message to B (`redelivered` set); B's claims are BUSY while A's
+    unrenewed lease is active and B reclaims only after it expired (Redis
+    clock), with the production 30 s lease; the job is COMPLETED on attempt 2
+    with B's single result; writes with A's old lease token are refused and
+    change nothing; no reservation, call, image, message, queue or key is
+    left. The gate is released before env cleanup, even on failure.
+    """
+    env = PipelineEnv(tmp_path)
+    job_id = uuid4()
+    env.job_ids.append(job_id)
+    install_api(monkeypatch, env, job_id)
+    predictor = GatedPredictor("recovered-tabby")
+    expected = [{"label": "recovered-tabby", "score": 0.75}, {"label": "runner-up", "score": 0.25}]
+
+    async def scenario(client: TestClient):
+        """Run the flow on the shared loop; the gate is released before env cleanup and again in `finally`."""
+        try:
+            async with env, gate_released_on_exit(predictor):
+                lease_seconds = env.config.job_lease_seconds
+                assert lease_seconds == settings.job_lease_seconds and env.processor.lease_seconds == lease_seconds
+                worker = await env.start_worker(predictor)
+                await env.register("worker-only", worker)
+                keep_worker_registered(env, "worker-only", worker)
+                second = build_second_consumer(env)
+
+                deliveries: list[tuple[str, bool]] = []  # (consumer, redelivered flag)
+                a_claims: list[tuple[str, int, str]] = []  # (outcome, attempts, token)
+                a_completes: list[str] = []
+                b_claims: list[dict] = []  # outcome, attempts, Redis time after, lease seen before
+                b_completes: list[str] = []
+                real_handle = job_consumer.handle_delivery
+                real_claim_a, real_complete_a = env.store.claim, env.store.complete
+                real_claim_b, real_complete_b = second.store.claim, second.store.complete
+
+                async def recording_handle(delivery, processor, *args, **kwargs):
+                    """Note which consumer got the delivery and its `redelivered` flag, then handle it unchanged."""
+                    deliveries.append(("B" if processor is second.processor else "A", bool(delivery.redelivered)))
+                    return await real_handle(delivery, processor, *args, **kwargs)
+
+                async def claim_a(claim_job_id: UUID, **kwargs):
+                    """Claim unchanged for consumer A and record the outcome and token."""
+                    result = await real_claim_a(claim_job_id, **kwargs)
+                    a_claims.append((result.outcome.value, result.attempts, kwargs["token"]))
+                    return result
+
+                async def complete_a(complete_job_id: UUID, **kwargs):
+                    """Record that consumer A tried to complete (it must never get that far), then complete."""
+                    a_completes.append("called")
+                    return await real_complete_a(complete_job_id, **kwargs)
+
+                async def claim_b(claim_job_id: UUID, **kwargs):
+                    """Snapshot the lease, claim unchanged for consumer B, and record the outcome with Redis time."""
+                    before = await env.read_job(claim_job_id)
+                    result = await real_claim_b(claim_job_id, **kwargs)
+                    b_claims.append({
+                        "outcome": result.outcome.value,
+                        "attempts": result.attempts,
+                        "time_after": await redis_time(env),
+                        "lease_before": (before.get("lease_token"), before.get("lease_expires_at")),
+                    })
+                    return result
+
+                async def complete_b(complete_job_id: UUID, **kwargs):
+                    """Complete unchanged for consumer B and record the outcome Redis returned."""
+                    outcome = await real_complete_b(complete_job_id, **kwargs)
+                    b_completes.append(outcome.value)
+                    return outcome
+
+                monkeypatch.setattr(job_consumer, "handle_delivery", recording_handle)
+                monkeypatch.setattr(env.store, "claim", claim_a)
+                monkeypatch.setattr(env.store, "complete", complete_a)
+                monkeypatch.setattr(second.store, "claim", claim_b)
+                monkeypatch.setattr(second.store, "complete", complete_b)
+
+                image_path = await submit_job(env, client, job_id)  # checks the message is queued first
+                env.start_consumer()  # consumer A
+
+                async def a_holds_the_job() -> bool:
+                    """True once A has claimed attempt 1 and the worker is holding A's call."""
+                    return bool(a_claims) and predictor.started.is_set() and worker.servicer.in_flight == 1
+
+                await wait_until(a_holds_the_job, "consumer A to claim the job and hold its remote call")
+                assert [claim[:2] for claim in a_claims] == [("CLAIMED", 1)]
+                a_token = a_claims[0][2]
+                held = await env.read_job(job_id)
+                assert held["status"] == "PROCESSING" and held["attempts"] == "1" and held["lease_token"] == a_token
+                a_lease_expires_at = float(held["lease_expires_at"])
+                assert (await env.queue_counts()).main == 0  # A holds the only message, unACKed
+
+                start_second_consumer(env, second)
+
+                async def two_consumers() -> bool:
+                    """True once both A and B consume from the main queue."""
+                    return await main_queue_consumers(env) == 2
+
+                await wait_until(two_consumers, "consumer B to start consuming next to A")
+                assert [d[0] for d in deliveries] == ["A"]  # B had nothing to receive yet
+
+                await env.stop_consumer()  # A crashes mid-call: heartbeat stops, connection closes, nothing written
+                assert env.consumer_task.done()
+                crashed = await env.read_job(job_id)
+                assert crashed["status"] == "PROCESSING" and crashed["lease_token"] == a_token
+                assert float(crashed["lease_expires_at"]) == a_lease_expires_at  # A wrote nothing on the way out
+                predictor.release.set()  # free the worker (A's call is gone; its batch result is dropped)
+
+                async def b_tried_once() -> bool:
+                    """True once B has received the redelivered message and tried to claim it."""
+                    return bool(b_claims)
+
+                await wait_until(b_tried_once, "RabbitMQ to redeliver the job to consumer B")
+                assert deliveries[:2] == [("A", False), ("B", True)]  # the original message, redelivered to B
+                first = b_claims[0]
+                assert first["outcome"] == "BUSY" and first["time_after"] < a_lease_expires_at  # lease still active
+
+                await wait_until(
+                    lambda: job_status_is(env, job_id, "COMPLETED"),
+                    "consumer B to reclaim the job after A's lease expired and complete it",
+                    timeout=lease_seconds + WAIT_TIMEOUT_SECONDS,
+                )
+
+                async def settled() -> bool:
+                    """True once B's call has ended, the image is gone and no reservation is held."""
+                    return (
+                        worker.servicer.in_flight == 0
+                        and not image_path.exists()
+                        and env.selector.total_in_flight == 0
+                        and second.selector.total_in_flight == 0
+                    )
+
+                await wait_until(settled, "the job to be cleaned up after completion")
+
+                # B: BUSY while A's lease lived (never renewed after the crash), then one claim of attempt 2.
+                outcomes = [claim["outcome"] for claim in b_claims]
+                assert outcomes[-1] == "CLAIMED" and set(outcomes[:-1]) == {"BUSY"} and len(outcomes) >= 2
+                assert b_claims[-1]["attempts"] == 2
+                assert b_claims[-1]["time_after"] >= a_lease_expires_at  # reclaimed only after expiry (Redis clock)
+                assert all(claim["lease_before"] == (a_token, held["lease_expires_at"]) for claim in b_claims)
+                b_deliveries = [flag for consumer, flag in deliveries if consumer == "B"]
+                assert b_deliveries[0] is True and not any(b_deliveries[1:])  # later ones are B's delayed copies
+                assert len(b_deliveries) == len(b_claims) and [d for d in deliveries if d[0] == "A"] == [("A", False)]
+
+                # Exactly one final result, written by B.
+                assert a_completes == [] and b_completes == ["OK"]
+                assert predictor.batches == [1, 1]  # A's dropped batch, then B's
+                completed = await env.read_job(job_id)
+                assert completed["status"] == "COMPLETED" and completed["attempts"] == "2"
+                assert json.loads(completed["result"]) == expected
+                assert not {"error", "last_error", "lease_token", "lease_expires_at"} & completed.keys()
+
+                # A stale writer with A's old token (a crashed process that wakes up late) changes nothing.
+                now = utc_now()
+                stale = [PredictionItem(label="stale-from-a", score=1.0)]
+                assert await real_complete_a(job_id, token=a_token, predictions=stale, now=now) is TransitionOutcome.ALREADY_FINISHED
+                assert await env.store.fail(job_id, token=a_token, error="stale", now=now) is TransitionOutcome.ALREADY_FINISHED
+                assert await env.store.release_for_retry(job_id, token=a_token, error="stale", now=now) is TransitionOutcome.ALREADY_FINISHED
+                renewed = await env.store.renew_lease(job_id, token=a_token, lease_seconds=lease_seconds)
+                assert renewed.outcome is TransitionOutcome.ALREADY_FINISHED
+                assert await env.read_job(job_id) == completed
+
+                api = await asyncio.to_thread(client.get, f"/v1/jobs/{job_id}")
+                assert api.status_code == 200, api.text
+                assert api.json()["status"] == "COMPLETED" and api.json()["predictions"] == expected
+
+                await cancel_task(second.task)  # an un-ACKed message would return to the queue here
+                assert await env.queue_counts() == QueueCounts(main=0, dead=0, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+                assert await main_queue_consumers(env) == 0
+                names = [env.topology.queue, env.topology.dead_letter_queue, *map(env.topology.delay_queue_name, env.topology.delays_ms)]
+            return names
+        finally:
+            predictor.release.set()
+
+    with TestClient(main_module.app) as client:
+        queue_names = run_in_loop(scenario(client))
+
+    registry_keys, job_keys, queues = run_in_loop(leftover_state(env.config, env.registry_prefix, env.job_ids, queue_names))
+    assert registry_keys == [] and job_keys == [] and queues == []
+
+
+# --- M3: dead-letter handling through the real consumer ------------------------------
+# These tests use the isolated test topology, declared by the production
+# `declare_job_topology` with the production queue arguments (asserted below).
+# The real `ml.jobs.dead` is only counted with a passive declare, before and
+# after, to prove its existing messages are never consumed, deleted or added to.
+
+
+async def production_dead_letter_count(env: PipelineEnv) -> int:
+    """Return the message count of the real dead-letter queue (`settings.job_dead_letter_queue`); changes nothing.
+
+    Called by the DLQ tests before and after the scenario. Uses a passive
+    declare on a fresh admin channel: it reads the count and never consumes,
+    creates, modifies or deletes anything.
+    """
+    channel = await env.admin.channel()
+    try:
+        queue = await channel.declare_queue(settings.job_dead_letter_queue, passive=True)
+        return queue.declaration_result.message_count
+    finally:
+        await channel.close()
+
+
+def assert_production_queue_arguments(env: PipelineEnv) -> None:
+    """Check the test topology's DLQ and main-queue dead-lettering use the production arguments.
+
+    Called by the DLQ tests: only names differ from the real topology, so what
+    the test DLQ receives is what `ml.jobs.dead` would receive.
+    """
+    production = JobTopology.from_settings(settings)
+    assert env.topology.dead_letter_queue_arguments() == production.dead_letter_queue_arguments()
+    main, production_main = env.topology.main_queue_arguments(), production.main_queue_arguments()
+    assert main.keys() == production_main.keys() and main["x-queue-type"] == production_main["x-queue-type"]
+    assert main["x-dead-letter-exchange"] == env.topology.dead_letter_exchange
+
+
+def record_delivery_actions(monkeypatch, actions: list[str]) -> None:
+    """Record the action `handle_delivery` carried out for every delivery of this test, in order.
+
+    Called by the DLQ tests before the consumer starts. Wraps the module
+    function the real `consume()` calls (restored by `monkeypatch`); each
+    delivery is still handled unchanged, then its returned `Action` is noted.
+    """
+    real_handle = job_consumer.handle_delivery
+
+    async def recording_handle(delivery, processor, *args, **kwargs):
+        """Handle the delivery unchanged and note the action that was performed."""
+        action = await real_handle(delivery, processor, *args, **kwargs)
+        actions.append(action.value)
+        return action
+
+    monkeypatch.setattr(job_consumer, "handle_delivery", recording_handle)
+
+
+async def take_test_dead_letters(env: PipelineEnv) -> list[aio_pika.abc.AbstractIncomingMessage]:
+    """Remove and return every message in this test's own DLQ (never the real `ml.jobs.dead`).
+
+    Called by the DLQ tests once the consumer has stopped, to inspect the
+    dead letters; taking them also leaves the test DLQ empty before cleanup.
+    """
+    channel = await env.admin.channel()
+    try:
+        queue = await channel.get_queue(env.topology.dead_letter_queue)
+        assert queue.name != settings.job_dead_letter_queue
+        messages = []
+        while (message := await queue.get(no_ack=True, fail=False)) is not None:
+            messages.append(message)
+        return messages
+    finally:
+        await channel.close()
+
+
+def assert_rejected_once_from_main_queue(env: PipelineEnv, dead: aio_pika.abc.AbstractIncomingMessage) -> None:
+    """Check a dead letter's `x-death` metadata: rejected once from the test's main job queue.
+
+    Called by the DLQ tests for the single message found in the test DLQ.
+    """
+    deaths = dead.headers["x-death"]
+    assert len(deaths) == 1, deaths
+    death = deaths[0]
+    assert death["queue"] == env.topology.queue
+    assert death["reason"] == "rejected"
+    assert death["count"] == 1
+    assert death["exchange"] == env.topology.exchange
+    assert list(death["routing-keys"]) == [env.topology.routing_key]
+    assert dead.headers["x-first-death-queue"] == env.topology.queue
+    assert dead.headers["x-first-death-reason"] == "rejected"
+    assert dead.delivery_mode == aio_pika.DeliveryMode.PERSISTENT
+
+
+def test_malformed_message_is_rejected_by_the_real_consumer_into_the_dead_letter_queue(
+    require_services, tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """M3: a malformed job message published to the job queue is dead-lettered once by the real consumer.
+
+    The body is JSON with a valid `job_id` but without the other required
+    fields, published persistently to the test job exchange like a real job.
+    Asserts: the real `consume()` performs REJECT (logged as malformed); the
+    test DLQ (production arguments) then holds exactly that one message, with
+    the same body and message ID and `x-death` naming the main queue, reason
+    "rejected", count 1; nothing reached Redis, the image folder, a worker or
+    a delay queue; the real `ml.jobs.dead` count is unchanged; cleanup leaves
+    no queue or key behind.
+    """
+    caplog.set_level(logging.INFO, logger="app.workers.job_processor")
+    env = PipelineEnv(tmp_path)
+    job_id = uuid4()
+    env.job_ids.append(job_id)  # never created; listed so cleanup and the leftover check cover it
+    body = json.dumps({"schema_version": 1, "job_id": str(job_id)}).encode("utf-8")
+    message_id = f"malformed-{env.suffix}"
+    actions: list[str] = []
+    record_delivery_actions(monkeypatch, actions)
+
+    async def scenario():
+        """Run the flow on the shared loop; `PipelineEnv` cleans up even if an assertion fails."""
+        async with env:
+            assert_production_queue_arguments(env)
+            production_before = await production_dead_letter_count(env)
+            channel = await env.admin.channel(publisher_confirms=True)
+            try:
+                # The same idempotent declaration the API and the consumer make.
+                exchange = await declare_job_topology(channel, env.topology)
+                await exchange.publish(
+                    aio_pika.Message(
+                        body=body,
+                        content_type="application/json",
+                        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                        message_id=message_id,
+                    ),
+                    routing_key=env.topology.routing_key,
+                    mandatory=True,
+                )
+            finally:
+                await channel.close()
+            assert (await env.queue_counts()).main == 1  # queued before any consumer runs
+            env.start_consumer()
+
+            async def rejected() -> bool:
+                """True once the consumer has handled the delivery."""
+                return bool(actions)
+
+            await wait_until(rejected, "the real consumer to handle the malformed message")
+            await wait_until(lambda: _dead_count_is(env, 1), "the malformed message to reach the test DLQ")
+            await env.stop_consumer()  # nothing un-ACKed may come back now
+
+            assert actions == ["REJECT"]
+            assert await env.queue_counts() == QueueCounts(main=0, dead=1, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+            dead_letters = await take_test_dead_letters(env)
+            assert len(dead_letters) == 1
+            dead = dead_letters[0]
+            assert dead.body == body and dead.message_id == message_id
+            assert_rejected_once_from_main_queue(env, dead)
+            assert caplog.text.count(f"Rejecting malformed job message ({len(body)} bytes).") == 1
+
+            assert await env.read_job(job_id) is None  # never claimed or created
+            assert env.selector.total_in_flight == 0  # no worker was reserved
+            assert list(env.image_dir.iterdir()) == []
+            assert await env.queue_counts() == QueueCounts(main=0, dead=0, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+            assert await production_dead_letter_count(env) == production_before
+            names = [env.topology.queue, env.topology.dead_letter_queue, *map(env.topology.delay_queue_name, env.topology.delays_ms)]
+        return names
+
+    queue_names = run_in_loop(scenario())
+
+    registry_keys, job_keys, queues = run_in_loop(leftover_state(env.config, env.registry_prefix, env.job_ids, queue_names))
+    assert registry_keys == [] and job_keys == [] and queues == []
+
+
+def test_job_whose_image_is_missing_is_failed_once_and_dead_lettered_without_retry(
+    require_services, tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """M3: a job submitted through the API whose image disappears is FAILED and dead-lettered once, never retried.
+
+    The job goes through the normal `POST /v1/jobs` path (record QUEUED,
+    image stored, confirmed publish); the stored image is then deleted before
+    the real consumer starts. A healthy worker is registered (reserve-before-
+    claim needs one) but must never be called. Asserts: one claim (attempt 1)
+    and REJECT; Redis shows FAILED with the "image missing" message and no
+    lease, retry or result fields; the test DLQ (production arguments) holds
+    exactly the original job message with `x-death` rejected once; no delay
+    queue received a retry copy; the API reports FAILED with the error; no
+    reservation, call, image, queue or key is left; the real `ml.jobs.dead`
+    count is unchanged.
+    """
+    for name in ("app.workers.job_processor", "app.workers.job_consumer"):
+        caplog.set_level(logging.INFO, logger=name)
+    env = PipelineEnv(tmp_path)
+    job_id = uuid4()
+    env.job_ids.append(job_id)
+    install_api(monkeypatch, env, job_id)
+    predictor = FakeBatchPredictor("never-called")
+    actions: list[str] = []
+    record_delivery_actions(monkeypatch, actions)
+
+    async def scenario(client: TestClient):
+        """Run the flow on the shared loop; `PipelineEnv` cleans up even if an assertion fails."""
+        async with env:
+            assert_production_queue_arguments(env)
+            production_before = await production_dead_letter_count(env)
+            worker = await env.start_worker(predictor)
+            await env.register("worker-unused", worker)
+
+            claims: list[tuple[str, int]] = []
+            real_claim = env.store.claim
+
+            async def recording_claim(claim_job_id: UUID, **kwargs):
+                """Claim unchanged and record the outcome and attempt number."""
+                result = await real_claim(claim_job_id, **kwargs)
+                claims.append((result.outcome.value, result.attempts))
+                return result
+
+            monkeypatch.setattr(env.store, "claim", recording_claim)
+
+            image_path = await submit_job(env, client, job_id)  # checks the message is queued first
+            image_path.unlink()  # the image disappears before any consumer runs
+            queued = await env.read_job(job_id)
+            assert queued["status"] == "QUEUED" and queued["attempts"] == "0"
+            env.start_consumer()
+
+            async def handled() -> bool:
+                """True once the consumer has handled the job's delivery."""
+                return bool(actions)
+
+            await wait_until(handled, "the real consumer to handle the job")
+            await wait_until(lambda: _dead_count_is(env, 1), "the job message to reach the test DLQ")
+            await env.stop_consumer()  # nothing un-ACKed may come back now
+
+            assert actions == ["REJECT"]
+            assert claims == [("CLAIMED", 1)]  # one attempt, never retried
+            failed = await env.read_job(job_id)
+            assert failed["status"] == "FAILED" and failed["attempts"] == "1"
+            assert failed["error"] == ERROR_IMAGE_MISSING
+            assert not {"lease_token", "lease_expires_at", "last_error", "result"} & failed.keys()
+            assert caplog.text.count(f"Job {job_id}: image missing; failing permanently.") == 1
+            assert "delayed copy" not in caplog.text  # no retry copy was ever published
+
+            assert await env.queue_counts() == QueueCounts(main=0, dead=1, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+            dead_letters = await take_test_dead_letters(env)
+            assert len(dead_letters) == 1
+            dead = dead_letters[0]
+            original = JobMessage.model_validate_json(dead.body)
+            assert original.job_id == job_id and original.image_ref == image_path.name
+            assert dead.message_id == str(job_id)
+            assert_rejected_once_from_main_queue(env, dead)
+
+            assert predictor.batches == [] and worker.servicer.in_flight == 0
+            assert env.selector.total_in_flight == 0
+            assert list(env.image_dir.iterdir()) == []
+            api = await asyncio.to_thread(client.get, f"/v1/jobs/{job_id}")
+            assert api.status_code == 200, api.text
+            assert api.json()["status"] == "FAILED" and api.json()["error"] == ERROR_IMAGE_MISSING
+            assert api.json()["predictions"] is None
+            assert await env.read_job(job_id) == failed  # nothing changed after the REJECT
+            assert await env.queue_counts() == QueueCounts(main=0, dead=0, delays={ms: 0 for ms in SHORT_DELAYS_MS})
+            assert await production_dead_letter_count(env) == production_before
+            names = [env.topology.queue, env.topology.dead_letter_queue, *map(env.topology.delay_queue_name, env.topology.delays_ms)]
+        return names
+
+    with TestClient(main_module.app) as client:
+        queue_names = run_in_loop(scenario(client))
+
+    registry_keys, job_keys, queues = run_in_loop(leftover_state(env.config, env.registry_prefix, env.job_ids, queue_names))
+    assert registry_keys == [] and job_keys == [] and queues == []
+
+
+async def _dead_count_is(env: PipelineEnv, expected: int) -> bool:
+    """Return True if the test DLQ holds exactly `expected` ready messages (passive declare)."""
+    return (await env.queue_counts()).dead == expected

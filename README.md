@@ -580,6 +580,14 @@ M4.5 lets the job pipeline send each job's image to one of the registered gRPC i
 
 The gRPC workers never touch Redis or RabbitMQ; claims, leases, attempts, results, retries and the DLQ work exactly as before (M2–M3.4).
 
+**Fault tolerance (M3) on this path** (details in [docs/architecture.md](docs/architecture.md) §14.12):
+
+- **Relation to the reference PDF:** as in the PDF's request flow, the scheduler consumes the RabbitMQ message without ACK and dispatches the inference over gRPC. The PDF's Fault Tolerance and MTTR text conflicts with that flow: it describes workers acknowledging RabbitMQ messages and the broker re-queuing a crashed worker's jobs. Here, **RabbitMQ redelivery** recovers a scheduler crash: the job is redelivered and, once the 30 s lease expires, run as the next attempt. **gRPC failover** recovers an inference-worker crash: another worker is called in the same attempt. RabbitMQ's `consumer_timeout` does not determine worker-crash recovery time.
+- **Dead workers look HEALTHY for a while:** heartbeats every 3 s, UNRESPONSIVE after 10 s without one. A worker that just died can still be chosen for up to about 11 s (7–10 s plus the 1 s registry cache). Calls to it fail over, or, if no other worker is free, count as a failed attempt and are retried after 5 s, then 15 s. A worker's inference thread can hang while its heartbeats keep running on the event loop, so the worker stays HEALTHY; its calls end at the 30 s deadline and are retried as a new attempt, not failed over.
+- **The WorkerManager is a single point of failure:** while it is down, workers keep serving, but within 10 s none is HEALTHY. New jobs are then delayed every 5 s without using an attempt, until the manager is back and the workers re-register (within 3 s).
+- **RabbitMQ `consumer_timeout`:** not set by the project. The running broker (RabbitMQ 4.4.2) uses the default of 30 minutes (checked read-only on 2026-12-26). A scheduler holds a message for at most minutes, so normal operation never reaches it; it only affects a delivery that never finishes on a live connection. A killed process's message is requeued at once.
+- **Verified** by live in-process tests (real Redis, RabbitMQ and gRPC, fake predictors): a worker stopped during a call, a consumer stopped while holding a job, and dead-lettering of malformed and missing-image jobs. The PDF's `docker kill` container drill has **not** been run yet.
+
 **Run it** (each in its own Command Prompt, virtual environment active, after Redis, RabbitMQ and the API; do **not** run `app.workers.inference_worker` at the same time):
 
 ```cmd

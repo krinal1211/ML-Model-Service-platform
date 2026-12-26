@@ -411,6 +411,7 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - Batch inference on a stacked tensor, the model half of the PDF's dynamic batching, is implemented (M4.1, section 10), and so is the time-windowed collector (M4.2, section 11). Both run inside the gRPC inference worker (M4.3, section 12), which the scheduler calls for queued jobs (M4.5e).
 - The PDF's worker registry and worker heartbeats are implemented as a Redis registry fed by a separate WorkerManager process (M4.4, section 13); least-loaded worker selection is implemented by `WorkerSelector` (M4.5c, section 14.3).
 - The PDF's job scheduler is implemented as a separate, torch-free process (M4.5e) that consumes RabbitMQ jobs, reserves the least-loaded worker, calls it over gRPC, fails over and stores the result (section 14). It is verified by live in-process integration tests and by a separate-process run with the real model (section 14.10).
+- As in the PDF's request flow, the scheduler consumes each RabbitMQ message without ACK and dispatches the inference over gRPC. The PDF's Fault Tolerance and MTTR text conflicts with that flow: it describes workers acknowledging RabbitMQ messages, the broker re-queuing a crashed worker's jobs, and MTTR depending on the consumer acknowledgement timeout. Here, RabbitMQ redelivery recovers scheduler crashes, gRPC failover inside the scheduler recovers inference-worker crashes, and `consumer_timeout` does not determine worker-crash recovery time (section 14.12). The PDF's `docker kill` worker drill has not been run yet.
 - The PDF's M4 "Multi-Worker Scaling & Observability" is **partly** implemented.
   - **Done:**
     - containerization of the gateway, scheduler and worker with slim multi-stage Dockerfiles. One `Dockerfile` builds the torch-free `core` image and the CPU-only `ml` image, and the WorkerManager and maintenance are containerized as well (section 6). It was verified as a containerized stack with the real model (C5);
@@ -673,7 +674,7 @@ On Windows, a connection to a closed local port takes about 2 s to be refused, a
 
 ### 13.7 Limitations
 
-- **Single point of failure:** discovery depends on the WorkerManager. It is stateless (a restart restores the registry within one heartbeat), and a second instance is safe because the heartbeat script is atomic, but nothing starts or monitors it automatically.
+- **Single point of failure:** discovery depends on the WorkerManager. It is stateless (a restart restores the registry within one heartbeat), and a second instance is safe because the heartbeat script is atomic, but only one runs. Outside Compose and Kubernetes, which restart a crashed container, nothing starts or monitors it automatically. What the scheduler does during an outage is described in 14.12.
 - **No authentication:** plaintext gRPC; anything that can reach the manager port can register, update or replace workers. It listens on `127.0.0.1` by default.
 - **Takeover trusts the reported address.** Two misconfigured live workers reporting the same address replace each other's record on every heartbeat (each takeover is logged).
 - **No Redis Cluster:** the heartbeat script derives other workers' key names inside Lua, which Redis Cluster does not allow; fine for the single Redis used here.
@@ -852,10 +853,65 @@ These are functional checks; no latency, throughput or memory comparison was mea
 - While no worker is available, every message (including duplicates of already finished jobs) cycles unclaimed through the 5 s delay queue until a worker returns. This was accepted for M4.5; no extra Redis script was added to avoid it.
 - Reservations are counted per process. Several scheduler processes would see each other's load only through the workers' reported `active_jobs` (up to one heartbeat interval plus the 1 s cache old), so together they could briefly exceed a worker's `per_worker_limit`; the worker's own `max_concurrent_rpcs` limit (`RESOURCE_EXHAUSTED`, then failover) still applies.
 - Equally loaded workers are spread at random, not balanced (M5B1). Ranking by load is unchanged; only workers that tie for the lowest load are drawn at random. Before M5B1 the deterministic worker-ID tie-break sent every tied job to the worker whose ID sorts first: in the P6 run with two workers and two schedulers, worker 1 processed all 8 jobs and worker 2 none. The most likely reason, inferred from the code and the outcome (the registry values at each choice were not captured), is that each scheduler has `prefetch=1`, so its own in-flight count is 0 when it chooses, and the workers' reported `active_jobs` come from 3 s heartbeats, slower than these sub-second jobs. The random draw should let every idle worker receive jobs, but the split is random (short runs on one worker can happen) and schedulers still see each other's calls only through heartbeats, so it is not live-load balancing. It is verified by unit tests only; the P6 run has not been repeated with it.
-- A worker that died still looks HEALTHY until its heartbeat times out (10 s); calls to it fail over (14.5).
+- A worker that died still looks HEALTHY for 7–10 s, until its heartbeat times out (10 s), and a scheduler can choose it for up to about 11 s because of the 1 s registry cache; calls to it fail over (14.5, 14.12).
 - At-least-once delivery is unchanged: a duplicate message or a takeover after lease expiry can run inference again on some worker; the atomic claim and lease token still prevent a second result.
 - A remote call is bounded by the 30 s client deadline, inside the lease that the heartbeat keeps renewing.
 - gRPC is plaintext without authentication (sections 12.6 and 13.7).
+
+### 14.12 Fault tolerance on the remote path (M3)
+
+**Relation to the reference PDF.** The PDF's request flow matches this implementation: its Job Scheduler consumes the message from RabbitMQ without acknowledging it yet, selects a healthy worker from the Worker Manager registry and sends the payload over gRPC. Its Fault Tolerance module and MTTR definition, however, describe a different model, which conflicts with that flow:
+
+- RabbitMQ holds unacknowledged messages until the *worker* confirms result persistence;
+- if a worker crashes, the broker re-queues its jobs to surviving workers;
+- MTTR is controlled by the heartbeat timeout and the RabbitMQ consumer acknowledgement timeout.
+
+Here, as in the PDF's request flow, the **scheduler** consumes the RabbitMQ message (prefetch 1) and holds it unacknowledged while it calls an inference worker over gRPC. The inference workers never connect to RabbitMQ or Redis. So an inference-worker crash does not make RabbitMQ requeue anything, and RabbitMQ's `consumer_timeout` does not determine how quickly such a crash is recovered. Recovery is split across two mechanisms:
+
+- **RabbitMQ redelivery** recovers scheduler crashes;
+- **gRPC failover** inside the scheduler recovers inference-worker crashes.
+
+| Failure | What recovers the job | Effect on the job |
+|---|---|---|
+| Scheduler process crashes or is killed while it holds a message | RabbitMQ: the connection closes, so the unacknowledged message is requeued and delivered to another scheduler. The new delivery is BUSY while the dead scheduler's 30 s Redis lease is still valid (5 s delays), then claims the job as the next attempt (4.8). | next attempt, about 30–35 s later |
+| Inference worker dies during a call (its connections close) | gRPC failover inside the scheduler: the call fails with `UNAVAILABLE` → `WorkerUnavailableError`, and `RemoteSlot` calls one other HEALTHY worker within the **same attempt** (at most 2 calls, 14.5). RabbitMQ is not involved: the scheduler still holds the message and ACKs it after the result is stored. | same attempt, no redelivery |
+| Inference worker hangs or its host stops answering without closing the connection | The call ends at the 30 s client deadline (no gRPC keepalive is configured) → `InferenceTimeoutError`, which does **not** fail over. It is a temporary error: attempt counted, retried after 5 s, then 15 s. | next attempt |
+
+**Heartbeat detection window.** Workers send a heartbeat every 3 s (`WORKER_HEARTBEAT_INTERVAL_SECONDS`), and a worker is UNRESPONSIVE once its last heartbeat is more than 10 s old (`WORKER_HEARTBEAT_TIMEOUT_SECONDS`, 13.1). A worker that dies just after a heartbeat therefore still appears HEALTHY for 7–10 s after its death. A scheduler reads the registry at most once per second (`registry_cache_seconds`), so it can choose the dead worker for up to about 11 s. Its record disappears 30 s after the last heartbeat. In the M4.4 real-stack check, a force-killed fake worker became UNRESPONSIVE 8.2 s after the kill. During that window:
+
+- if the dead worker's port is closed, a call to it fails at once with `UNAVAILABLE` and fails over to another HEALTHY worker in the same attempt. On Windows, refusing a connection to a closed local port takes about 2 s (13.6);
+- if no other eligible worker exists, or the second call also fails, the last error is raised: the attempt is counted and retried after 5 s, then 15 s. A job can end FAILED only if all 3 attempts fail. Once the worker is UNRESPONSIVE it is no longer chosen, and with no worker left the message is delayed **without** claiming (no attempt used, 14.6);
+- a hung inference thread is not detected at all: the worker's event loop keeps sending heartbeats, so it stays HEALTHY (13.7).
+
+**WorkerManager: a single point of failure.** Only the WorkerManager writes worker records (13.4), and only one instance runs: one Compose service, a one-replica Kubernetes Deployment. While it is down or unreachable:
+
+1. The workers keep running and finish their calls. Their heartbeats fail, are retried every 3 s and are logged with throttling (13.5).
+2. 10 s after each worker's last heartbeat, the selector no longer sees it as HEALTHY; after 30 s its record expires.
+3. Once no HEALTHY worker is left, every new delivery is delayed by 5 s **without** claiming the job (no attempt used), again and again, so the backlog waits in RabbitMQ. Calls already running are unaffected, because the scheduler dials the worker address directly; but failover finds no other worker.
+4. When the manager is back, each worker re-registers with its next heartbeat (within 3 s). Dispatch resumes up to about 5 s after that, because waiting messages come back from the delay queue only after their 5 s delay, plus up to 1 s for the selector cache.
+
+A Redis outage looks different: the registry read itself fails, so the message is requeued after 5 s, also without claiming (14.6). The manager keeps no state of its own, and a second instance would be safe because the heartbeat script is atomic (13.3), but none is configured. Compose (`restart: unless-stopped`) and Kubernetes (kubelet, liveness probe) restart a crashed manager container. Discovery is still interrupted until it is back, and that restart path has not been tested.
+
+**RabbitMQ consumer timeout.** RabbitMQ closes a consumer's channel when a delivery stays unacknowledged longer than `consumer_timeout`. The project does not set it: `rabbitmq.conf` (and its copy in `k8s/rabbitmq.yaml`) contains only the memory watermark, and no queue sets `x-consumer-timeout`. Checked read-only on the running Compose broker (RabbitMQ 4.4.2) on 2026-12-26:
+
+- the effective value is **1,800,000 ms (30 minutes)**, RabbitMQ's built-in default;
+- `/etc/rabbitmq/` contains no `consumer_timeout` line;
+- the vhost `/` has no policies or operator policies.
+
+The Kind broker uses the same image version and the same configuration file, so it should have the same value, but it was not checked live. Implications:
+
+- **Normal operation never reaches it.** A scheduler holds a message for one job only. That is bounded by the 30 s gRPC deadline per call (at most 2 calls), short Redis operations and at most a 15 s fallback sleep: minutes at most, not 30.
+- **It applies only to a scheduler that keeps its connection alive but never finishes a delivery.** RabbitMQ then closes the channel and requeues the message for another consumer. The stuck scheduler's late ACK cannot be delivered on the closed channel, and its Redis writes are still checked against the lease token. The scheduler's consume loop ends with the channel and reconnects after 5 s (14.9). This path is not tested.
+- **The local worker's processing cap (4.8) depends on it.** A local worker stuck in inference keeps its message until it returns, dies or reaches this 30-minute timeout, unless the maintenance process republishes the job first (4.10).
+- **A crashed or killed process does not wait for it:** its connection closes, and RabbitMQ requeues the message at once.
+
+**Verification status.** The live in-process tests in `tests/test_remote_pipeline_integration.py` use real Redis, RabbitMQ and gRPC servers with fake predictors. They cover:
+
+- a worker stopped abruptly during an active `Predict`: failover in the same attempt, and the dead worker's late result ignored;
+- a consumer stopped while holding a job: redelivery to a second consumer, BUSY until the 30 s lease expires, then completed on attempt 2;
+- a malformed message and a missing image: each dead-lettered once.
+
+The PDF's container drill (`docker kill` of an inference worker during inference, with zero dropped jobs) has not been run yet.
 
 ## 15. API rate limiting (M3R)
 
