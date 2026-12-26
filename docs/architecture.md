@@ -6,7 +6,7 @@ This document describes the platform as implemented through M3.4: the synchronou
 
 | Component | Runs as | Responsibility |
 |---|---|---|
-| FastAPI app (`app/main.py`) | `python -m uvicorn app.main:app`, or Compose service `api` (`ml` image) | HTTP API: health, synchronous prediction, job submission and status. Loads its own MobileNetV2 for `POST /v1/predict` |
+| FastAPI app (`app/main.py`) | `python -m uvicorn app.main:app --no-proxy-headers`, or Compose service `api` (`ml` image) | HTTP API: health, synchronous prediction, job submission and status. Loads its own MobileNetV2 for `POST /v1/predict`. Rate-limits both POST routes with a Redis token bucket (M3R, section 15) |
 | Local inference worker (`app/workers/inference_worker.py`) | `python -m app.workers.inference_worker` (not containerized) | Option 1: consumes job messages, runs MobileNetV2 itself, stores results |
 | Scheduler (M4.5e, `app/workers/scheduler.py`) | `python -m app.workers.scheduler`, or Compose service `scheduler` (`core` image) | Option 2: consumes job messages, reserves a registered worker, calls it over gRPC, stores results. Loads no torch (section 14.9) |
 | gRPC inference worker (M4.3) | `python -m app.workers.inference_server`, or Compose service `inference-worker` (`ml` image) | Loads MobileNetV2 and serves `Predict`/`Health` over gRPC with dynamic batching; sends heartbeats to the WorkerManager (section 12) |
@@ -426,7 +426,8 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
   - **Verified (M5B4a–c):** KEDA installed; the ScaledObject applied paused, then activated with an empty queue: KEDA connected to RabbitMQ, the HPA read the metric 0 and kept 1 worker.
   - **Pending:** a live scale-up to 2 workers on a backlog, job distribution across them, and the scale-down to 1 (M5B4d). The test is prepared but not executed, because this 8 GB laptop's free memory stayed below the 1,100 MB it needs (a second worker took about 410 MB in M5B3f). KEDA changes the replica count; it cannot add host memory.
   - The committed ScaledObject is paused at 1 worker by default (`autoscaling.keda.sh/paused-replicas: "1"`); unpausing is a separate command (`k8s/README.md`, step 8). The schedulers are not autoscaled.
-- Not yet implemented: rate limiter, recovery exhaustion, orphaned-image cleanup, dashboards and alerting, autoscaling of the schedulers, multi-node Kubernetes, production deployment. A single-node Kind deployment of all services exists since M5B3 and was verified end to end there (`k8s/README.md`).
+- The PDF's rate limiter is implemented as M3R (section 15): unit, live Redis and API wiring tests pass, and a local uvicorn process was verified against Redis DB 15 (200 for `/health` and a valid prediction, 429 with `Retry-After`, 503 with Redis unreachable, forged `X-Forwarded-For` ignored, clean shutdown). Container verification is pending: the Compose and Kubernetes APIs run the `ml-serving-ml:m4` image built before M3R until the `ml` image is rebuilt.
+- Not yet implemented: recovery exhaustion, orphaned-image cleanup, dashboards and alerting, autoscaling of the schedulers, multi-node Kubernetes, production deployment. A single-node Kind deployment of all services exists since M5B3 and was verified end to end there (`k8s/README.md`).
 
 ## 8. Known limitations
 
@@ -855,3 +856,69 @@ These are functional checks; no latency, throughput or memory comparison was mea
 - At-least-once delivery is unchanged: a duplicate message or a takeover after lease expiry can run inference again on some worker; the atomic claim and lease token still prevent a second result.
 - A remote call is bounded by the 30 s client deadline, inside the lease that the heartbeat keeps renewing.
 - gRPC is plaintext without authentication (sections 12.6 and 13.7).
+
+## 15. API rate limiting (M3R)
+
+### 15.1 Components
+
+| Piece | Module | Role |
+|---|---|---|
+| `RateLimiter` | `app/services/rate_limiter.py` | Atomic Redis token bucket; `consume(client_id)` returns a `RateLimitDecision` (allowed, retry-after seconds, remaining tokens) or raises `RateLimiterUnavailableError` |
+| `RateLimitState` | `app/api/rate_limit.py` | `enabled` flag plus the limiter; built by `create_rate_limit_state(settings)` in the lifespan and stored as `app.state.rate_limit` |
+| `RateLimitMiddleware` | `app/api/rate_limit.py` | Pure ASGI middleware registered once in `app/main.py`; limits `POST /v1/jobs` and `POST /v1/predict` only |
+
+The limiter has its own async Redis client from `create_redis_client()` (lazy connect, `REDIS_TIMEOUT_SECONDS`, no client-side retries), separate from the job store's. The lifespan closes it at shutdown, after the job service, and logs instead of raising if that close fails. With `RATE_LIMIT_ENABLED=false` no limiter and no Redis client are created.
+
+### 15.2 Algorithm and Redis layout
+
+One hash per client, `rate_limit:<client address>`, with `tokens` (a float) and `ts_us` (Redis time in microseconds, stored as an exact integer string). A single Lua script:
+
+1. reads Redis `TIME`, so every API process uses the same clock;
+2. starts a missing bucket full (`RATE_LIMIT_CAPACITY`, default 10);
+3. adds `elapsed × RATE_LIMIT_REFILL_PER_SECOND` (default 2) tokens, capped at the capacity; if the clock went backwards it adds nothing;
+4. takes one token if at least one is available; otherwise computes the wait until one token is back;
+5. stores the bucket and sets its expiry to `ceil(capacity / rate × 1000) + 1000` ms (6 s for the defaults), the time a bucket needs to refill completely plus a margin. An expired bucket starts full again, as it would have anyway.
+
+Redis runs the script atomically, so concurrent requests (from one or several API processes) cannot take more tokens than exist. A live test sends 50 concurrent requests to a fresh bucket and exactly 10 are allowed.
+
+### 15.3 Request handling
+
+Starlette's stack is `ServerErrorMiddleware → RateLimitMiddleware → ExceptionMiddleware → router`. FastAPI parses the multipart body before route dependencies run, so a dependency could only reject a request after the upload was read; the middleware rejects it before the body is received.
+
+| Situation | Response |
+|---|---|
+| Not `POST /v1/jobs` or `POST /v1/predict` (including `/health`, `GET /v1/jobs/{job_id}`, non-HTTP scopes) | passed through, no Redis call |
+| `RATE_LIMIT_ENABLED=false` | passed through, no Redis call |
+| Token taken | passed through unchanged |
+| Bucket empty | **429** `{"detail": "Rate limit exceeded. Retry after N second(s)."}`, header `Retry-After: N` (whole seconds, at least 1) |
+| Redis unreachable, timed out or returned an unexpected reply | **503** `{"detail": "Rate limiting is temporarily unavailable. Please retry."}` (fail-closed) |
+| `app.state.rate_limit` missing (lifespan not run) | **503**, same body |
+
+Because the limiter fails closed, `POST /v1/predict` depends on Redis while rate limiting is on, although the prediction itself does not use Redis.
+
+### 15.4 Client identity
+
+The bucket key is `scope["client"][0]`, the peer address the ASGI server reports for the TCP connection; the middleware reads no headers. Uvicorn would otherwise rewrite that address from `X-Forwarded-For` whenever the peer is in `FORWARDED_ALLOW_IPS` (default `127.0.0.1,::1`), which covers local runs and, typically, connections that `kubectl port-forward` opens inside the API pod. Every API start command in the repository therefore passes `--no-proxy-headers`: the README run steps, the `Dockerfile` `CMD` of the `ml` target, the Compose service `api` and the `k8s/api.yaml` container command.
+
+Consequences:
+
+- Requests that arrive from the same visible peer address share one bucket. Behind a port-forward, a Docker port mapping or a NAT, that is usually every local client, so a 20-job burst gets 10 jobs accepted and the rest 429. Burst and load tests must pace their requests (at most 2 per second after the first 10) or set `RATE_LIMIT_ENABLED=false` for the API.
+- There is no per-user limit behind a trusted proxy. That would need a configured list of trusted proxy addresses, which this platform does not have.
+- If no client address is reported, the request uses the shared bucket `unknown`.
+
+### 15.5 Configuration and deployment
+
+`RATE_LIMIT_ENABLED` (default `true`), `RATE_LIMIT_CAPACITY` (default 10) and `RATE_LIMIT_REFILL_PER_SECOND` (default 2) are read when `app.core.config` is imported; capacity and refill must be positive integers, and invalid values stop startup with a `ValueError` naming the variable. Neither `docker-compose.yml` nor the Kubernetes manifests set them, so containers use the defaults. The `ml-serving-ml:m4` image built before M3R does not contain the limiter; containers started from it do not rate-limit until the `ml` image is rebuilt.
+
+### 15.6 Tests
+
+- `tests/test_rate_limiter.py`: algorithm unit tests with fakes, and live tests on Redis DB 15 (exact capacity, refill, the capacity cap, concurrency, client isolation, key expiry, exact timestamps, unreachable Redis).
+- `tests/test_rate_limit_middleware.py`: the middleware on a small test app (allow, deny, unavailable, exempt routes, disabled, forged `X-Forwarded-For`, body not read when denied) and the wiring in `app.main` (429 without calling the route, 503 with Redis down, cleanup at shutdown).
+  It also covers the full chain with the real `create_rate_limit_state` inside the real lifespan:
+  - disabled with Redis unreachable: valid predictions and a job submission succeed while creating a limiter Redis client, `RateLimiter.consume` and any Redis connection are all recorded as failures, and none happens;
+  - enabled with Redis unreachable: both limited routes answer 503 without reaching the routes, `/health` answers 200;
+  - the startup log: one WARNING "Rate limiting is DISABLED (RATE_LIMIT_ENABLED=false)…" when disabled (the app configures no logging, so under uvicorn only WARNING and above is printed), one INFO line with capacity and refill when enabled;
+  - one live test on Redis DB 15 through the real app (skipped without Redis): requests with different forged `X-Forwarded-For` values share the single `testclient` bucket, the third request is 429 with `Retry-After: 1`, and the key expires on its own before a fresh bucket accepts again.
+- `tests/test_config.py`: defaults, overrides and invalid values, each in a fresh interpreter, plus direct `env_bool` tests (true/false/1/0/yes/no/on/off in any case and with spaces, blank gives the default, other values raise `ValueError`).
+- `tests/test_deployment_commands.py`: reads the `Dockerfile` `ml` `CMD`, the Compose service `api` and the `k8s/api.yaml` Deployment and checks that each starts `uvicorn app.main:app` with `--no-proxy-headers` exactly once, that the three commands are identical, and that no other Compose service has the flag. It reads files only (PyYAML, installed with `uvicorn[standard]`).
+- `tests/conftest.py` replaces `create_rate_limit_state` with a disabled state for every test, so the existing API tests need neither Redis nor request pacing; the rate-limit tests set their own state.

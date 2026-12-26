@@ -6,6 +6,8 @@ import logging
 
 from fastapi import FastAPI
 
+from app.api import rate_limit
+from app.api.rate_limit import RateLimitMiddleware
 from app.api.routes.health import router as health_router
 from app.api.routes.jobs import router as jobs_router
 from app.api.routes.prediction import router as prediction_router
@@ -35,7 +37,10 @@ def create_job_service() -> JobService:
 
     Called by lifespan with no input; returns a `JobService` for app state and
     the jobs route. No network I/O happens here: Redis and RabbitMQ connect on
-    first use, so `/health` and `/v1/predict` keep working when they are down.
+    first use, so `/health` keeps working when they are down. `/v1/predict`
+    does not use this service, but while rate limiting is enabled
+    (`RATE_LIMIT_ENABLED`) it needs Redis for its token bucket and answers 503
+    without it; see `app.api.rate_limit`.
     """
     return JobService(
         storage=LocalImageStorage(settings.image_storage_dir),
@@ -47,10 +52,12 @@ def create_job_service() -> JobService:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Manage the inference and job services for one FastAPI application lifetime.
+    """Manage the inference, job and rate-limit state for one application lifetime.
 
-    Called by FastAPI with the app; stores both services before serving, yields,
-    then closes the job service's connections and clears both at shutdown.
+    Called by FastAPI with the app; stores both services and the rate-limit
+    state (`app.state.rate_limit`, read by `RateLimitMiddleware`) before
+    serving, yields, then closes the job service and the limiter's own Redis
+    client and clears all three at shutdown.
     """
     try:
         app.state.inference_service = create_inference_service()
@@ -63,12 +70,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     job_service = create_job_service()
     app.state.job_service = job_service
 
+    rate_limit_state = rate_limit.create_rate_limit_state(settings)
+    app.state.rate_limit = rate_limit_state
+
     try:
         yield
     finally:
-        await job_service.close()
-        app.state.job_service = None
-        app.state.inference_service = None
+        try:
+            await job_service.close()
+        finally:
+            try:
+                await rate_limit_state.close()
+            except Exception:
+                logger.exception("Rate-limiter Redis client failed to close cleanly.")
+            app.state.rate_limit = None
+            app.state.job_service = None
+            app.state.inference_service = None
 
 app = FastAPI(
     title=settings.app_name,
@@ -76,6 +93,10 @@ app = FastAPI(
     description="A local-first miniature ML serving platform with image inference.",
     lifespan=lifespan,
 )
+
+# M3R: token bucket for POST /v1/jobs and POST /v1/predict; runs before the
+# routes read the upload. Registered once, here.
+app.add_middleware(RateLimitMiddleware)
 
 app.include_router(health_router)
 app.include_router(prediction_router)

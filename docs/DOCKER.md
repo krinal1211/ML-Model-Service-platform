@@ -16,7 +16,7 @@ unchanged in a WSL terminal opened in the project folder.
 
 | Service | Profile | Image | Command | Talks to | Image volume |
 |---|---|---|---|---|---|
-| `api` | `app` | `ml-serving-ml:m4` | `python -m uvicorn app.main:app --host 0.0.0.0 --port 8000` | Redis, RabbitMQ | `image-data` (writes) |
+| `api` | `app` | `ml-serving-ml:m4` | `python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers` | Redis, RabbitMQ | `image-data` (writes) |
 | `scheduler` | `app` | `ml-serving-core:m4` | `python -m app.workers.scheduler` | Redis, RabbitMQ, the inference workers (gRPC) | `image-data` (reads, deletes) |
 | `worker-manager` | `app` | `ml-serving-core:m4` | `python -m app.workers.worker_manager` | Redis | – |
 | `inference-worker` | `app` | `ml-serving-ml:m4` | `python -m app.workers.inference_server` | `worker-manager` (gRPC heartbeats) | – |
@@ -245,7 +245,18 @@ Everything else uses the code defaults:
 - Redis DB 0 and RabbitMQ vhost `/`;
 - 30 s leases, 3 attempts, and 5 s / 15 s retry delays;
 - a 35 s scheduler shutdown grace;
-- a 60 s recovery sweep.
+- a 60 s recovery sweep;
+- the API rate limit (M3R): on, 10 tokens, refilled at 2 per second.
+
+**API rate limit in containers (M3R):** the `api` command passes `--no-proxy-headers`, so
+the limiter uses the direct connection's peer address and ignores `X-Forwarded-For`.
+Requests from the host reach the container through Docker's port mapping, so they
+normally all appear with the same peer address and share one bucket: a burst of more
+than 10 submissions gets HTTP 429 for the rest until tokens refill. Pace burst tests
+(at most 2 per second after the first 10) or add `RATE_LIMIT_ENABLED: "false"` to the
+`api` service's `environment:` for such a test. The limiter fails closed: without Redis,
+`POST /v1/jobs` and `POST /v1/predict` answer 503. The `ml-serving-ml:m4` image built
+before M3R does not contain the limiter; rebuild the `ml` image to get it.
 
 ## 4. Running the system
 
@@ -937,6 +948,9 @@ has not been repeated with it (section 11).
   images also run in the local Kind cluster (M5B3, see `k8s/README.md`).
   Images are tagged `:m4` locally and must be rebuilt after code changes.
 - **API health is liveness only:** `/health` doesn't check Redis or RabbitMQ.
+- **One rate-limit bucket for all host clients (M3R):** requests through the published
+  port share the peer address Docker presents, so they share one 10-token bucket
+  (section 3).
 - **The broker-restart path is unverified:** see section 8.
 - **The general platform limitations still apply:** see the README's "Known
   limitations".

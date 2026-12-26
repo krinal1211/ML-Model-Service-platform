@@ -151,7 +151,9 @@ services:
   api:
     <<: *app-service
     image: ml-serving-ml:m4
-    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    # --no-proxy-headers: the rate limiter (M3R) keys on the TCP peer address;
+    # X-Forwarded-For must not change it.
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
     environment:
       <<: [*redis-env, *rabbitmq-env]
       IMAGE_STORAGE_DIR: /data/images

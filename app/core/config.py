@@ -253,6 +253,16 @@ class Settings:
     job_recovery_max_marks_per_sweep: int = env_int("JOB_RECOVERY_MAX_MARKS_PER_SWEEP", 100)
     job_recovery_scan_count: int = env_int("JOB_RECOVERY_SCAN_COUNT", 100)
 
+    # M3R: Redis token-bucket rate limit for `POST /v1/jobs` and
+    # `POST /v1/predict`, one bucket per client IP. Each bucket holds at most
+    # RATE_LIMIT_CAPACITY tokens and regains RATE_LIMIT_REFILL_PER_SECOND per
+    # second; both must be positive integers. When enabled, both routes need
+    # Redis and answer 503 if it is unreachable (fail-closed). When disabled,
+    # no limiter Redis client is created and no request is limited.
+    rate_limit_enabled: bool = env_bool("RATE_LIMIT_ENABLED", True)
+    rate_limit_capacity: int = env_int("RATE_LIMIT_CAPACITY", 10)
+    rate_limit_refill_per_second: int = env_int("RATE_LIMIT_REFILL_PER_SECOND", 2)
+
     @property
     def grpc_max_message_bytes(self) -> int:
         """Largest gRPC message the worker server and its clients accept.

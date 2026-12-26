@@ -22,7 +22,8 @@ A local-first M.Tech CSE project that is growing into a miniature distributed ma
 - **M4 monitoring implemented (Prometheus):** the gRPC inference workers and the scheduler export Prometheus metrics. The shared module `app/core/metrics.py` defines batch size, batch wait, batch inference time, `Predict` requests and in-flight requests, job delivery outcomes (ACK, REQUEUE, DELAY, REJECT), job processing time and end-to-end job latency. Prometheus 3.13.7 (Compose profile `monitoring`, UI on `127.0.0.1:9090`) scrapes them together with RabbitMQ's queue metrics. The profile `multi-worker` adds a second inference worker, and `--scale scheduler=2` runs two schedulers. Verified on the real stack (P6): 8/8 jobs completed and all 7 scrape targets were UP. With equal loads every job went to the first worker; see [Verified end-to-end behaviour (M4 monitoring)](#verified-end-to-end-behaviour-m4-monitoring).
 - **M5B3 implemented (local Kubernetes deployment):** all seven services (API, three schedulers, WorkerManager, one gRPC inference worker, maintenance, Redis and RabbitMQ) run in a single-node Kind cluster `ml-serving`, deployed from the manifests in `k8s/` with a shared `image-data` volume. Verified end to end in the cluster: all 9 pods Running with 0 restarts, and an image job went from `POST /v1/jobs` to `COMPLETED` through a scheduler and the worker, after which its image was deleted. Manual worker scaling (M5B3f) is only partially done: a second worker became Ready, but it was scaled back after about 35 seconds because the 8 GB laptop's free memory fell below the 400 MB safety limit, so two-worker registration and job distribution were not verified in the cluster. See [k8s/README.md](k8s/README.md).
 - **M5B4 worker autoscaling configured, not yet demonstrated (KEDA):** KEDA v2.21.2 is installed in the Kind cluster, and a ScaledObject (`k8s/autoscaling/`) lets KEDA's HPA scale the **inference workers** between 1 and 2 on the number of ready messages in `ml.jobs.image_classification` (target 5 per worker). With an empty queue it was activated and verified (M5B4a–c): KEDA connected to RabbitMQ, its HPA read the queue metric 0 and kept 1 worker. An actual automatic scale-up to 2 workers and back to 1 has **not** been shown: the backlog test (M5B4d) is prepared but not executed, because Windows free memory stayed below the 1,100 MB it needs. The committed ScaledObject is paused at 1 worker by default. See [k8s/README.md](k8s/README.md) step 8.
-- **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, rate limiting, metrics for the API, WorkerManager and maintenance, alerting and dashboards, load balancing that accounts for other schedulers' live calls (equal loads are only broken at random, M5B1), automatic scaling of the schedulers, a demonstrated automatic scale-up and scale-down of the workers (M5B4d), multi-node Kubernetes, production deployment.
+- **M3R implemented (API rate limiting), verified with a local uvicorn process; container verification pending:** a Redis token bucket (10 tokens, refilled at 2 per second, per client IP) limits `POST /v1/jobs` and `POST /v1/predict`. Over the limit the API answers 429 with `Retry-After`; if Redis is unreachable it answers 503 (fail-closed). Unit tests, live Redis tests and API wiring tests pass. A local `uvicorn --no-proxy-headers` run against Redis DB 15 showed `/health` and a valid prediction answering 200, 429 with `Retry-After` once the bucket was empty, 503 with Redis unreachable, forged `X-Forwarded-For` headers ignored (the only key was `rate_limit:127.0.0.1`) and a clean shutdown. The disabled switch is verified by isolated runs and regression tests (no Redis attempts), not by a live server. The Compose and Kubernetes APIs still run the `ml-serving-ml:m4` image built before M3R, so they are not verified until the `ml` image is rebuilt. See [M3R: API rate limiting](#m3r-api-rate-limiting).
+- **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, metrics for the API, WorkerManager and maintenance, alerting and dashboards, load balancing that accounts for other schedulers' live calls (equal loads are only broken at random, M5B1), automatic scaling of the schedulers, a demonstrated automatic scale-up and scale-down of the workers (M5B4d), multi-node Kubernetes, production deployment.
 
 ## Architecture
 
@@ -62,7 +63,7 @@ Run **either** the local worker **or** the scheduler against a job queue, not bo
 
 | Process | Command | Loads the model | Responsibility |
 |---|---|---|---|
-| API | `python -m uvicorn app.main:app` | yes, for `POST /v1/predict` | Accepts jobs (`POST /v1/jobs`), reports status, serves synchronous prediction |
+| API | `python -m uvicorn app.main:app --no-proxy-headers` | yes, for `POST /v1/predict` | Accepts jobs (`POST /v1/jobs`), reports status, serves synchronous prediction; rate-limits both POST routes (M3R) |
 | Local worker (option 1) | `python -m app.workers.inference_worker` | yes | Consumes jobs and runs MobileNetV2 itself |
 | Scheduler (option 2) | `python -m app.workers.scheduler` | no | Consumes jobs, picks a registered worker, calls it over gRPC, stores the result |
 | WorkerManager (option 2) | `python -m app.workers.worker_manager` | no | Receives worker heartbeats into the Redis worker registry |
@@ -210,9 +211,9 @@ With `/v1/predict` the client waits while the model runs, and every request occu
 
 | Endpoint | Purpose | Responses |
 |---|---|---|
-| `POST /v1/jobs` | Submit one image (multipart field `file`, max 10 MB) | **202** `{"job_id", "status": "QUEUED", "status_url"}` + `Location` header · 400 empty/invalid image · 413 too large · 415 unsupported type · 503 storage/Redis/RabbitMQ unavailable (503 with `job_id` if the queue outcome is unknown) |
+| `POST /v1/jobs` | Submit one image (multipart field `file`, max 10 MB) | **202** `{"job_id", "status": "QUEUED", "status_url"}` + `Location` header · 400 empty/invalid image · 413 too large · 415 unsupported type · 429 rate limit exceeded (M3R) · 503 storage/Redis/RabbitMQ unavailable (503 with `job_id` if the queue outcome is unknown) |
 | `GET /v1/jobs/{job_id}` | Read status and result | **200** `JobStatusResponse` · 404 unknown or expired · 422 not a UUID · 503 Redis unavailable · 500 corrupt record |
-| `POST /v1/predict` | Synchronous prediction (unchanged) | as in M1 |
+| `POST /v1/predict` | Synchronous prediction (unchanged) | as in M1, plus 429 rate limit exceeded and 503 when the rate limiter's Redis is unavailable (M3R) |
 | `GET /health` | Liveness (unchanged; does not check Redis/RabbitMQ) | 200 `{"status": "ok"}` |
 
 Example completed job:
@@ -251,6 +252,21 @@ QUEUED ──claim──▶ PROCESSING ──success──▶ COMPLETED
   - After 300 s of processing the heartbeat stops renewing, and the lease expires about 30 s later. That alone does not give the job to another worker: its only RabbitMQ message is still held, unacknowledged, by the stuck worker. RabbitMQ redelivers it only when that worker returns, its process dies, or RabbitMQ closes the worker's channel after its consumer timeout (30 minutes on this setup). With the maintenance process running, the job is instead republished about 60 s after the lease expired (within one more sweep interval), so another available worker can take it over.
 - When a job becomes FAILED, its queue message is moved to the dead-letter queue `ml.jobs.dead` for inspection.
 - Records expire one hour after their last update (`JOB_TTL_SECONDS`); afterwards `GET` returns 404.
+
+## M3R: API rate limiting
+
+`POST /v1/jobs` and `POST /v1/predict` are protected by a Redis token bucket (`app/services/rate_limiter.py`). A pure ASGI middleware (`app/api/rate_limit.py`) checks it before FastAPI reads the upload, so a rejected client's image is never read.
+
+- **Bucket:** at most 10 tokens (`RATE_LIMIT_CAPACITY`), refilled at 2 tokens per second (`RATE_LIMIT_REFILL_PER_SECOND`); each request takes one. A single Lua script reads Redis `TIME`, refills and takes the token, and Redis runs it atomically, so concurrent requests cannot overspend a bucket.
+- **Limited routes:** only `POST /v1/jobs` and `POST /v1/predict`. `GET /health` and `GET /v1/jobs/{job_id}` are never limited.
+- **Over the limit:** HTTP **429** `{"detail": "Rate limit exceeded. Retry after N second(s)."}` with a `Retry-After: N` header (whole seconds, at least 1).
+- **Fail-closed:** if Redis is unreachable, both limited routes answer **503** `{"detail": "Rate limiting is temporarily unavailable. Please retry."}`. While rate limiting is on, `/v1/predict` therefore needs Redis too.
+- **Off switch:** `RATE_LIMIT_ENABLED=false` removes the limit, and no limiter Redis client is created.
+- **Client identity:** the bucket is keyed on the direct connection's peer address as uvicorn reports it, never on forwarded client-IP headers. Every API start command here (the run steps below, the `Dockerfile` `CMD`, `docker-compose.yml` and `k8s/api.yaml`) passes `--no-proxy-headers`: by default uvicorn trusts `X-Forwarded-For` from `127.0.0.1` and `::1`, which would let a local client choose its own bucket. Keep the flag if you start uvicorn another way.
+- **Shared buckets:** all requests that reach the API from the same visible peer address share one bucket. Through `kubectl port-forward` or a Docker port mapping, your local clients normally all appear as one address. A burst of 20 submissions then gets 10 accepted and the rest 429 until tokens refill, so burst and load tests must pace their requests (no more than 2 per second after the first 10) or run the API with `RATE_LIMIT_ENABLED=false`.
+- **Containers:** the `ml-serving-ml:m4` image built and loaded so far predates M3R, so containers and pods started from it do not rate-limit until the `ml` image is rebuilt. Compose and Kubernetes set no `RATE_LIMIT_*` variable, so a rebuilt image uses the defaults above.
+
+The settings are listed in `.env.example`. Redis keys are `rate_limit:<client address>` hashes that expire about 6 s after their last use; see [docs/architecture.md](docs/architecture.md) section 15.
 
 ## M4.0: gRPC contract
 
@@ -610,7 +626,7 @@ Create your local `.env` from the template and replace the placeholder passwords
 copy .env.example .env
 ```
 
-`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (PyTorch threads, dynamic batching limits, gRPC worker server address, concurrency and shutdown grace, WorkerManager address and shutdown grace, worker heartbeat interval, timeout, on/off switch and advertised host, scheduler shutdown grace, upload limit, TTL, attempts, lease, heartbeat interval, processing cap, hosts, queue names, retry and busy delays, recovery sweep) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized. Containers do not read these optional settings from `.env`: Compose passes only the three credentials plus the values set under each service's `environment:` (see [docs/DOCKER.md](docs/DOCKER.md#3-configuration)).
+`.env` is ignored by Git. Docker Compose reads `REDIS_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from it, and the API and worker load the same file. Optional settings (PyTorch threads, dynamic batching limits, gRPC worker server address, concurrency and shutdown grace, WorkerManager address and shutdown grace, worker heartbeat interval, timeout, on/off switch and advertised host, scheduler shutdown grace, upload limit, TTL, attempts, lease, heartbeat interval, processing cap, hosts, queue names, retry and busy delays, recovery sweep, API rate limit) are listed as comments in `.env.example`; the defaults match `docker-compose.yml`. The RabbitMQ user is created only when its data volume is first initialized. Containers do not read these optional settings from `.env`: Compose passes only the three credentials plus the values set under each service's `environment:` (see [docs/DOCKER.md](docs/DOCKER.md#3-configuration)).
 
 ## Run the platform
 
@@ -627,8 +643,10 @@ copy .env.example .env
 2. **Start the API** (Command Prompt, virtual environment active):
 
    ```cmd
-   python -m uvicorn app.main:app
+   python -m uvicorn app.main:app --no-proxy-headers
    ```
+
+   `--no-proxy-headers` keeps the rate limiter keyed on the real connection address (see [M3R](#m3r-api-rate-limiting)). With rate limiting on (the default), `POST /v1/jobs` and `POST /v1/predict` need Redis.
 
 3. **Start job processing: choose one option.** Both consume the same job queue, so run **either** option 1 **or** option 2, never both together.
 
@@ -931,6 +949,7 @@ Details, including what P6 did not verify, are in [docs/DOCKER.md](docs/DOCKER.m
 - **No worker means repeated delays** (M4.5): while no inference worker is available, every message on the remote path, including duplicates of finished jobs, cycles through the 5 s delay queue unclaimed until a worker returns.
 - **Worker reservations are per process** (M4.5): several scheduler processes would see each other's load only through the workers' heartbeats (up to about 4 s old), so together they could briefly exceed a worker's per-scheduler limit; the worker's own concurrency limit and failover still apply.
 - **`/health` is liveness only;** it does not report Redis or RabbitMQ status.
+- **Rate limiting is per visible peer address** (M3R): clients behind one address (a port-forward, a Docker port mapping, a NAT) share one 10-token bucket, and proxy headers are deliberately not trusted, so there is no per-user limit behind a proxy. The limiter fails closed: without Redis, `POST /v1/jobs` and `POST /v1/predict` answer 503.
 - **Containerized stack** (M4): one Docker host only; one inference worker by default, two with the `multi-worker` profile (more need separately named services, not `--scale`); local images that must be rebuilt after code changes; plaintext internal gRPC and metrics endpoints. A real RabbitMQ container restart and maintenance's publish-after-reconnect were not verified. See [docs/DOCKER.md](docs/DOCKER.md#11-limitations-of-the-containerized-stack).
 - **Equal loads are spread at random, not balanced** (M5B1): the `WorkerSelector` still ranks workers by load (ratio, then load) and draws at random only among workers that tie for the lowest load; a more loaded worker is never chosen over a less loaded one. With `prefetch=1` plus 3 s heartbeats such ties are most likely common, so jobs should now reach every idle worker, but the split is random (short runs on one worker can happen) and schedulers see each other's calls only through heartbeats, so this is not live-load balancing. It is verified by unit tests only. In P6, still with the earlier worker-ID tie-break, the first worker ran all 8 jobs.
 - **Monitoring is partial** (M4): only the inference workers and the scheduler export application metrics. There is no alerting and no dashboard, Prometheus keeps 2 days or 256 MB of history, and its UI has no login (it is bound to `127.0.0.1` only).

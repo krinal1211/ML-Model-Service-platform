@@ -98,7 +98,7 @@ flowchart LR
 | `inference-worker.yaml` | Service `inference-worker` (headless), Deployment `inference-worker` | The gRPC inference worker (`python -m app.workers.inference_server`), gRPC on 50051, metrics on 9100. |
 | `scheduler.yaml` | Service `scheduler` (headless), Deployment `scheduler` | Three scheduler replicas (`python -m app.workers.scheduler`), metrics on 9101. |
 | `maintenance.yaml` | Deployment `maintenance` | The recovery sweep (`python -m app.workers.maintenance`). No ports, no Service. |
-| `api.yaml` | Service `api` (ClusterIP), Deployment `api` | The FastAPI API (`python -m uvicorn app.main:app --host 0.0.0.0 --port 8000`). |
+| `api.yaml` | Service `api` (ClusterIP), Deployment `api` | The FastAPI API (`python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers`). |
 | `autoscaling/kustomization.yaml` | — | A separate Kustomization (namespace `ml-serving`, same common label) for the KEDA objects. It is **not** listed in `kustomization.yaml`, because KEDA's resource kinds exist only after KEDA is installed. Applied with `kubectl apply -k k8s/autoscaling/` (step 8). |
 | `autoscaling/inference-worker-scaler.yaml` | TriggerAuthentication `rabbitmq-auth`, ScaledObject `inference-worker` | Scales the `inference-worker` Deployment between 1 and 2 on the RabbitMQ queue depth. The ScaledObject is **paused at 1 replica** in the file. See step 8. |
 
@@ -176,6 +176,16 @@ label to apply one component at a time.
   ```powershell
   kubectl port-forward -n ml-serving svc/api 8000:8000
   ```
+
+- **Rate limit (M3R):** the API keys its Redis token bucket (10 tokens, refilled
+  at 2 per second) on the connection's peer address and runs uvicorn with
+  `--no-proxy-headers`, so `X-Forwarded-For` cannot change it. Port-forwarded
+  connections are opened from inside the pod (typically from `127.0.0.1`), so
+  everything sent through one port-forward shares one bucket. The limiter
+  fails closed: without Redis, `POST /v1/jobs` and `POST /v1/predict` answer
+  503. The `ml-serving-ml:m4` image loaded into Kind so far predates M3R, so
+  the running API does not rate-limit until the `ml` image is rebuilt and
+  loaded again.
 
 ## Storage
 
@@ -1024,7 +1034,12 @@ Planned sequence:
    the queue as ready messages:
    `kubectl scale deployment scheduler -n ml-serving --replicas=0`.
 3. Submit **20** jobs through the API port-forward. 20 ready messages is
-   above 5, so the HPA should ask for 2 workers.
+   above 5, so the HPA should ask for 2 workers. Once the API image contains
+   the M3R rate limiter, all 20 requests share one bucket of 10 tokens: pace
+   the submissions (at most 2 per second, for example 600 ms apart) or the
+   requests after the tenth get HTTP 429. Turning the limit off for the test
+   (`RATE_LIMIT_ENABLED=false` on the `api` Deployment) is a manifest change
+   that needs its own approval.
 4. Wait (up to about 150 s) until 2 workers are Ready and both appear as
    `active` in the Redis worker registry.
 5. Scale the schedulers back to 3:

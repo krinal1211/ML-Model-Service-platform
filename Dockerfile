@@ -134,4 +134,6 @@ ENV TORCH_HOME=/opt/torch-cache
 COPY app/ /app/app/
 USER app
 EXPOSE 8000 50051
-CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# --no-proxy-headers: the API's rate limiter (M3R) keys on the TCP peer
+# address; X-Forwarded-For must not change it.
+CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
