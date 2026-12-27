@@ -41,9 +41,13 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The reviewed commit under test, and the M3R commit it must contain.
-  TARGET_SHA: 84927932bf9ac5b4552871d5fcb01be5f7741b44
+  # The reviewed commit under test (main after T2 and its documentation), and
+  # the M3R and T2 commits it must contain. Run #4 (52096571124) tested
+  # 84927932bf9ac5b4552871d5fcb01be5f7741b44, from before T2.
+  TARGET_SHA: 0fb9d7ec8ac2aed26c29b80bf3c4372be080886f
   M3R_SHA: 5551bc9bd035005f792b9f6fa8dd46a1efd0a4b6
+  # T2: the scheduler's gRPC client limits each worker connection attempt to 5 s.
+  T2_SHA: 02892f37b91f3f1686579d415408686064024b29
   EXPECTED_TESTS: "11"
   # Broker images by digest (Docker Hub multi-arch indexes, checked to exist
   # with linux/amd64): rabbitmq:4.4.2-management and redis:7.4.12-alpine.
@@ -98,6 +102,7 @@ jobs:
             echo "::error::Checked-out commit $head is not the target $TARGET_SHA"; exit 1
           fi
           git merge-base --is-ancestor "$M3R_SHA" HEAD || { echo "::error::M3R commit $M3R_SHA is not in the history"; exit 1; }
+          git merge-base --is-ancestor "$T2_SHA" HEAD || { echo "::error::T2 commit $T2_SHA is not in the history"; exit 1; }
           if [[ -n "$(git status --porcelain)" ]]; then echo "::error::Working tree is not clean"; exit 1; fi
           for f in Dockerfile .dockerignore docker-compose.yml rabbitmq.conf requirements.txt \
                    requirements-core.txt requirements-ml.txt tests/test_remote_pipeline_integration.py \
@@ -286,6 +291,10 @@ jobs:
           [[ "$torch_version" == "2.14.1+cpu" ]] || { echo "::error::ml image torch is $torch_version"; exit 1; }
           docker run --rm --network none --entrypoint test ml-serving-ml:m4 -f /app/app/api/rate_limit.py \
             || { echo "::error::M3R code missing from the ml image"; exit 1; }
+          # T2: the scheduler runs the core image; its gRPC client must have the 5 s connection timeout.
+          docker run --rm --network none --entrypoint python ml-serving-core:m4 \
+            -c "import sys; from app.services.inference_client import DEFAULT_CONNECT_TIMEOUT_MS as t; sys.exit(t != 5000)" \
+            || { echo "::error::T2 connection timeout missing from the core image"; exit 1; }
           docker images --format '{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}' | grep ml-serving | tee "$EVID/images.tsv"
           free_after=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
           echo "free disk after builds: ${free_after} GiB" | tee "$EVID/resources-after-build.txt"
@@ -293,7 +302,7 @@ jobs:
             result RESOURCES NO-GO "only ${free_after} GiB free after the builds"
             echo "::error::NO-GO: only ${free_after} GiB free after the builds"; exit 1
           fi
-          echo "core: torch-free; ml: torch $torch_version; M3R present."
+          echo "core: torch-free, T2 present; ml: torch $torch_version; M3R present."
 
       - name: Start Redis and RabbitMQ (pinned images)
         timeout-minutes: 8
