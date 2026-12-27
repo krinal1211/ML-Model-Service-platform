@@ -411,7 +411,7 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
 - Batch inference on a stacked tensor, the model half of the PDF's dynamic batching, is implemented (M4.1, section 10), and so is the time-windowed collector (M4.2, section 11). Both run inside the gRPC inference worker (M4.3, section 12), which the scheduler calls for queued jobs (M4.5e).
 - The PDF's worker registry and worker heartbeats are implemented as a Redis registry fed by a separate WorkerManager process (M4.4, section 13); least-loaded worker selection is implemented by `WorkerSelector` (M4.5c, section 14.3).
 - The PDF's job scheduler is implemented as a separate, torch-free process (M4.5e) that consumes RabbitMQ jobs, reserves the least-loaded worker, calls it over gRPC, fails over and stores the result (section 14). It is verified by live in-process integration tests and by a separate-process run with the real model (section 14.10).
-- As in the PDF's request flow, the scheduler consumes each RabbitMQ message without ACK and dispatches the inference over gRPC. The PDF's Fault Tolerance and MTTR text conflicts with that flow: it describes workers acknowledging RabbitMQ messages, the broker re-queuing a crashed worker's jobs, and MTTR depending on the consumer acknowledgement timeout. Here, RabbitMQ redelivery recovers scheduler crashes, gRPC failover inside the scheduler recovers inference-worker crashes, and `consumer_timeout` does not determine worker-crash recovery time (section 14.12). The PDF's `docker kill` worker drill has not been run yet.
+- As in the PDF's request flow, the scheduler consumes each RabbitMQ message without ACK and dispatches the inference over gRPC. The PDF's Fault Tolerance and MTTR text conflicts with that flow: it describes workers acknowledging RabbitMQ messages, the broker re-queuing a crashed worker's jobs, and MTTR depending on the consumer acknowledgement timeout. Here, RabbitMQ redelivery recovers scheduler crashes, gRPC failover inside the scheduler recovers inference-worker crashes, and `consumer_timeout` does not determine worker-crash recovery time (section 14.12). The PDF's `docker kill` drill passed on a GitHub-hosted runner (run `52096571124`, workflow commit `08fc5f0`, application commit tested `8492793`): no job was lost when an inference worker or a scheduler was killed (section 14.12).
 - The PDF's M4 "Multi-Worker Scaling & Observability" is **partly** implemented.
   - **Done:**
     - containerization of the gateway, scheduler and worker with slim multi-stage Dockerfiles. One `Dockerfile` builds the torch-free `core` image and the CPU-only `ml` image, and the WorkerManager and maintenance are containerized as well (section 6). It was verified as a containerized stack with the real model (C5);
@@ -880,6 +880,7 @@ Here, as in the PDF's request flow, the **scheduler** consumes the RabbitMQ mess
 **Heartbeat detection window.** Workers send a heartbeat every 3 s (`WORKER_HEARTBEAT_INTERVAL_SECONDS`), and a worker is UNRESPONSIVE once its last heartbeat is more than 10 s old (`WORKER_HEARTBEAT_TIMEOUT_SECONDS`, 13.1). A worker that dies just after a heartbeat therefore still appears HEALTHY for 7–10 s after its death. A scheduler reads the registry at most once per second (`registry_cache_seconds`), so it can choose the dead worker for up to about 11 s. Its record disappears 30 s after the last heartbeat. In the M4.4 real-stack check, a force-killed fake worker became UNRESPONSIVE 8.2 s after the kill. During that window:
 
 - if the dead worker's port is closed, a call to it fails at once with `UNAVAILABLE` and fails over to another HEALTHY worker in the same attempt. On Windows, refusing a connection to a closed local port takes about 2 s (13.6);
+- if the dead worker's address no longer exists, which happens when its container is killed, a new call to it does not fail at once. In the Compose fault drill (below), calls that chose a just-killed worker waited about 20 s before they failed over, and both schedulers processed nothing meanwhile. The most likely cause is gRPC's default 20 s connect timeout (`app/core/grpc_options.py` sets only message sizes); this has not been confirmed;
 - if no other eligible worker exists, or the second call also fails, the last error is raised: the attempt is counted and retried after 5 s, then 15 s. A job can end FAILED only if all 3 attempts fail. Once the worker is UNRESPONSIVE it is no longer chosen, and with no worker left the message is delayed **without** claiming (no attempt used, 14.6);
 - a hung inference thread is not detected at all: the worker's event loop keeps sending heartbeats, so it stays HEALTHY (13.7).
 
@@ -911,7 +912,24 @@ The Kind broker uses the same image version and the same configuration file, so 
 - a consumer stopped while holding a job: redelivery to a second consumer, BUSY until the 30 s lease expires, then completed on attempt 2;
 - a malformed message and a missing image: each dead-lettered once.
 
-The PDF's container drill (`docker kill` of an inference worker during inference, with zero dropped jobs) has not been run yet.
+**Container fault drill (the PDF's `docker kill` check).** The manual GitHub Actions workflow `.github/workflows/m3-compose-fault-drill.yml` runs the real Docker Compose stack: real MobileNetV2 workers, two inference workers and two schedulers. It ran on a GitHub-hosted `ubuntu-24.04` runner (4 vCPUs) because the 8 GB laptop cannot run it. Run `52096571124` (2026-12-27) **passed** every check.
+
+- **Commits:** the workflow commit was `08fc5f0` (`08fc5f08298268bea8a93a7f859798aea00c7a77`). The application commit tested was `8492793` (`84927932bf9ac5b4552871d5fcb01be5f7741b44`): the workflow checks out and verifies that exact commit and builds both images from it.
+- **Before the drill:** the 11 live integration tests above passed in the runner (0 failed, 0 skipped).
+- **Inference worker killed during active inference:**
+  - 120 of 120 jobs COMPLETED on attempt 1; 0 FAILED; DLQ 0; the killed container exited with 137 and was not restarted.
+  - 2 calls running at the moment of death failed over in the same attempt. A failover counts as running at the moment of death when its job started before Docker's recorded exit time and it failed over at or after the kill command.
+  - 2 later calls chose the dead worker and waited about 20 s before failing over (see the heartbeat detection window above).
+- **Scheduler killed while holding a claimed job:**
+  - Both workers were paused for 1.74 s so that the job stayed claimed. The drill then proved that scheduler 2 held exactly one unacknowledged message and that the job was PROCESSING on attempt 1 with a lease, and killed scheduler 2 (exit 137, not restarted).
+  - RabbitMQ redelivered the message to scheduler 1, which logged it as BUSY 6 times while the lease was valid, started attempt 2 1.8 s after the lease expired, and completed it 30.4 s after the kill.
+  - All 6 jobs of the phase COMPLETED; only the held job used a second attempt; DLQ 0; no scheduler reported a missing worker or registry during the pause.
+- **Dead-lettering:**
+  - A missing-image job ended FAILED on attempt 1 without retries.
+  - A malformed message was rejected without creating a Redis record.
+  - The DLQ then held exactly these 2 messages, each with one RabbitMQ `x-death` entry with reason `rejected`.
+
+Not covered by the drill: broker or Redis restarts, a WorkerManager crash, autoscaling and performance. The full results are in the README section "Verified end-to-end behaviour (M3 Compose fault drill)".
 
 ## 15. API rate limiting (M3R)
 
