@@ -40,8 +40,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The commit under test: main after the M6 benchmark report.
-  TARGET_SHA: 98bef3687b3550bc79461b388e1cb577ada35971
+  # The commit under test: metrics-shutdown and IPv6 JUnit test fixes.
+  TARGET_SHA: b584a0260dcbd72cee1505915d24a041a5f538a2
   # The one test expected to skip on Linux: it calls a Windows memory API and
   # is marked skipif(sys.platform != "win32") in the test file itself.
   ALLOWED_SKIP_CLASS: tests.test_benchmark_script
