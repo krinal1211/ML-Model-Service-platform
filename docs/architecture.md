@@ -420,14 +420,19 @@ FastAPI parses `job_id` as a UUID (422 otherwise). `JobService.get_status` reads
   - **Outstanding:**
     - live time-series graphs (dashboards) of queue depth and inference latency across concurrent workers; Prometheus collects the series, but no dashboard exists and none was evaluated under load;
     - a third worker container (each one needs its own named service);
-    - checking on the real stack that the random tie-break (M5B1) spreads jobs across workers, and load balancing that accounts for other schedulers' live calls (section 14.11);
+    - checking on the real stack that the random tie-break (M5B1) spreads jobs across workers (the hosted M5 run used both of two workers, 8/12, but did not isolate the tie-break), and load balancing that accounts for other schedulers' live calls (section 14.11);
     - metrics for the API, the WorkerManager and maintenance, and alerting.
-- The PDF's M5 queue-depth autoscaling is **configured for the inference workers only, and not yet demonstrated** (M5B4, Kind only, `k8s/autoscaling/`):
+- The PDF's M5 queue-depth autoscaling is **implemented for the inference workers only, and demonstrated 1 → 2 → 1 on a GitHub-hosted Kind cluster** (M5B4, Kind only, `k8s/autoscaling/`):
   - **How it fits together:** KEDA v2.21.2 (core) runs in its own namespace `keda`. Its operator connects to RabbitMQ over AMQP, with the credentials from the existing Secret `ml-serving-secrets` (TriggerAuthentication `rabbitmq-auth`), and reads the number of **ready** messages in `ml.jobs.image_classification`; messages already taken by a scheduler (unacknowledged) are not counted. KEDA's metrics server publishes that number as an external metric, and the HPA `keda-hpa-inference-worker`, which KEDA creates for the ScaledObject `inference-worker`, sets the `inference-worker` Deployment to `ceil(ready / 5)` replicas, between 1 and 2 (polling every 5 s; a 60 s scale-down stabilization window, which is a minimum wait, not an exact removal time: the actual removal also depends on the HPA's periodic reconciliation and the worker's graceful shutdown). New workers join through their usual heartbeats and the Redis registry, so the scheduler, `WorkerSelector` and the application code are unchanged; KEDA never talks to the workers or Redis.
-  - **Verified (M5B4a–c):** KEDA installed; the ScaledObject applied paused, then activated with an empty queue: KEDA connected to RabbitMQ, the HPA read the metric 0 and kept 1 worker.
-  - **Pending:** a live scale-up to 2 workers on a backlog, job distribution across them, and the scale-down to 1 (M5B4d). The test is prepared but not executed, because this 8 GB laptop's free memory stayed below the 1,100 MB it needs (a second worker took about 410 MB in M5B3f). KEDA changes the replica count; it cannot add host memory.
+  - **Verified in the laptop's cluster (M5B4a–c):** KEDA installed; the ScaledObject applied paused, then activated with an empty queue: KEDA connected to RabbitMQ, the HPA read the metric 0 and kept 1 worker.
+  - **Verified on a GitHub-hosted runner (M5B4d):** the backlog test could not run on this 8 GB laptop, because its free memory stayed below the 1,100 MB the test needs (a second worker took about 410 MB in M5B3f); KEDA changes the replica count, it cannot add host memory. The manual workflow `.github/workflows/m5-kind-autoscaling-demo.yml` ran the same test in a throwaway Kind cluster (Kind v0.33.0, Kubernetes v1.36.4, 4 CPUs, 15 GiB). Run `52141151242` (workflow commit `8e35066`, application commit tested `ab43fe4`) passed all 12 checks:
+    - with the schedulers held at 0, 20 ready messages made the HPA scale the workers from 1 to 2;
+    - all 20 jobs completed on attempt 1, with 0 failed and an empty DLQ, and both workers processed jobs (8 and 12);
+    - the HPA scaled back to 1 without a manual step, the removed worker drained gracefully, and the registry returned to 1 record;
+    - one more job completed with 1 worker, and the ScaledObject was paused again at 1, matching the committed files.
+  - **Limits of that result:** 2 is the tested maximum, not the PDF's 1 → 3; it is a functional check on one hosted runner, not a load test or benchmark; and the laptop's own cluster did not run it. The full results are in the README section "Verified end-to-end behaviour (M5 hosted Kind autoscaling demo)".
   - The committed ScaledObject is paused at 1 worker by default (`autoscaling.keda.sh/paused-replicas: "1"`); unpausing is a separate command (`k8s/README.md`, step 8). The schedulers are not autoscaled.
-- The PDF's rate limiter is implemented as M3R (section 15): unit, live Redis and API wiring tests pass, and a local uvicorn process was verified against Redis DB 15 (200 for `/health` and a valid prediction, 429 with `Retry-After`, 503 with Redis unreachable, forged `X-Forwarded-For` ignored, clean shutdown). Container verification is pending: the Compose and Kubernetes APIs run the `ml-serving-ml:m4` image built before M3R until the `ml` image is rebuilt.
+- The PDF's rate limiter is implemented as M3R (section 15): unit, live Redis and API wiring tests pass, and a local uvicorn process was verified against Redis DB 15 (200 for `/health` and a valid prediction, 429 with `Retry-After`, 503 with Redis unreachable, forged `X-Forwarded-For` ignored, clean shutdown). A manual check of the Compose API container on a rebuilt `ml` image (2026-12-27, section 15.7) showed 429, 503 fail-closed and recovery; `Retry-After` and forged `X-Forwarded-For` were not verified in the container. The laptop's Kind cluster still holds only the `ml` image loaded before M3R. The hosted M5 autoscaling run ran the M3R API in Kind with the limiter on, but its paced submissions got no 429, so 429 and 503 are not verified in Kubernetes.
 - Not yet implemented: recovery exhaustion, orphaned-image cleanup, dashboards and alerting, autoscaling of the schedulers, multi-node Kubernetes, production deployment. A single-node Kind deployment of all services exists since M5B3 and was verified end to end there (`k8s/README.md`).
 
 ## 8. Known limitations
@@ -698,7 +703,7 @@ On Windows, a connection to a closed local port takes about 2 s to be refused, a
 - Verified as separate processes with the real model (M4.5e, section 14.10): API, scheduler, WorkerManager and a real MobileNetV2 gRPC worker as four OS processes, in an isolated RabbitMQ vhost and Redis DB 15.
 - `python -m app.workers.inference_worker` still builds the local path (`LocalClassifier` around its own model); run either it or the scheduler against a job queue.
 - Monitoring is partial (M4): the gRPC inference workers and the scheduler export Prometheus metrics, scraped by the optional Prometheus container (section 6); there is no alerting or dashboard, and the API, WorkerManager and maintenance have no metrics.
-- Not implemented: environment settings for the selector and the client (code defaults), automatic scaling of the schedulers, production deployment. Since M5B3 the scheduler also runs as three replicas in a single-node Kind cluster (`k8s/README.md`). Since M5B4, KEDA is configured there to scale the inference workers between 1 and 2 on queue depth (section 7); a live scale-up and scale-down has not been demonstrated yet.
+- Not implemented: environment settings for the selector and the client (code defaults), automatic scaling of the schedulers, production deployment. Since M5B3 the scheduler also runs as three replicas in a single-node Kind cluster (`k8s/README.md`). Since M5B4, KEDA is configured there to scale the inference workers between 1 and 2 on queue depth (section 7); a live 1 → 2 → 1 scale-up and scale-down was demonstrated on a GitHub-hosted Kind cluster (run `52141151242`, section 7), not in the laptop's cluster.
 
 ### 14.2 Request-to-result flow
 
@@ -1008,7 +1013,7 @@ Consequences:
 
 ### 15.5 Configuration and deployment
 
-`RATE_LIMIT_ENABLED` (default `true`), `RATE_LIMIT_CAPACITY` (default 10) and `RATE_LIMIT_REFILL_PER_SECOND` (default 2) are read when `app.core.config` is imported; capacity and refill must be positive integers, and invalid values stop startup with a `ValueError` naming the variable. Neither `docker-compose.yml` nor the Kubernetes manifests set them, so containers use the defaults. The `ml-serving-ml:m4` image built before M3R does not contain the limiter; containers started from it do not rate-limit until the `ml` image is rebuilt.
+`RATE_LIMIT_ENABLED` (default `true`), `RATE_LIMIT_CAPACITY` (default 10) and `RATE_LIMIT_REFILL_PER_SECOND` (default 2) are read when `app.core.config` is imported; capacity and refill must be positive integers, and invalid values stop startup with a `ValueError` naming the variable. Neither `docker-compose.yml` nor the Kubernetes manifests set them, so containers use the defaults. The local `ml-serving-ml:m4` image was rebuilt with the limiter on 2026-12-27 (section 15.7). The copy loaded into Kind, and any container created from the earlier image, still has no limiter until it is recreated from (or, in Kind, loaded with) the rebuilt image.
 
 ### 15.6 Tests
 
@@ -1022,3 +1027,24 @@ Consequences:
 - `tests/test_config.py`: defaults, overrides and invalid values, each in a fresh interpreter, plus direct `env_bool` tests (true/false/1/0/yes/no/on/off in any case and with spaces, blank gives the default, other values raise `ValueError`).
 - `tests/test_deployment_commands.py`: reads the `Dockerfile` `ml` `CMD`, the Compose service `api` and the `k8s/api.yaml` Deployment and checks that each starts `uvicorn app.main:app` with `--no-proxy-headers` exactly once, that the three commands are identical, and that no other Compose service has the flag. It reads files only (PyYAML, installed with `uvicorn[standard]`).
 - `tests/conftest.py` replaces `create_rate_limit_state` with a disabled state for every test, so the existing API tests need neither Redis nor request pacing; the rate-limit tests set their own state.
+
+### 15.7 Container check (2026-12-27)
+
+A manual check, not an automated test, of the rebuilt `ml-serving-ml:m4` image (`sha256:320b7e3ada3dbb4ddf7410bea2c50c5f93cf70d202599e7728995f81c00c7ae3`, `CMD` with `--no-proxy-headers`) in the Compose `api` container. The run details are in the README ("Container check (2026-12-27)").
+
+- **Setup:** only Redis and the API ran. The API used `REDIS_DB=15` through a Compose override file outside the repository; RabbitMQ was stopped.
+- **Requests:** empty `POST /v1/predict` requests take a token in the middleware, then fail FastAPI validation with 422, so no inference runs and no job is created.
+- **Observed:**
+  - `/health` answered 200.
+  - Requests answered 422 until the bucket was empty, then 429 (for example 10 × 422 then 5 × 429 in one burst of 15).
+  - The only bucket key was `rate_limit:172.18.0.1`, the peer address uvicorn logged for every host request.
+  - With Redis frozen by `docker pause`, a request answered 503 with the fail-closed detail, and the middleware logged its "Rate limiter unavailable" warning. After `docker unpause` the next request answered 422.
+  - DB 15 returned to 0 keys after expiry, and DB 0 held no `rate_limit:*` keys.
+- **Not verified in the container:**
+  - the `Retry-After` header;
+  - forged `X-Forwarded-For` headers;
+  - the 503 latency;
+  - `/health` during the pause;
+  - `POST /v1/jobs`;
+  - the disabled switch;
+  - the Kubernetes API.

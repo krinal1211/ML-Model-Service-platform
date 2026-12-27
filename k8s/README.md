@@ -22,15 +22,19 @@ inference workers between 1 and 2 on RabbitMQ queue depth (see
   about 35 seconds because Windows memory fell below the 400 MB safety limit.
   Two-worker registration and job distribution were not verified. See
   [M5B3f scaling attempt](#m5b3f-scaling-attempt-partially-completed).
-- **Worker autoscaling (M5B4a–c): configured and activated, scaling not yet
-  demonstrated.** KEDA v2.21.2 is installed, the inference-worker
-  ScaledObject (1–2 workers, 5 ready messages per worker) is applied, and
-  with an empty queue KEDA created its HPA, read the queue metric (0) and
-  kept 1 worker. See [M5B4 autoscaling status and
+- **Worker autoscaling (M5B4a–c): configured and activated in this
+  cluster.** KEDA v2.21.2 is installed, the inference-worker ScaledObject
+  (1–2 workers, 5 ready messages per worker) is applied, and with an empty
+  queue KEDA created its HPA, read the queue metric (0) and kept 1 worker.
+  See [M5B4 autoscaling status and
   verification](#m5b4-autoscaling-status-and-verification).
-- **M5B4d (controlled backlog test): PREPARED / NOT EXECUTED.** Windows
-  available memory stayed below the 1,100 MB needed to start it, so an
-  automatic scale-up to 2 workers and back to 1 has **not** been shown.
+- **M5B4d (controlled backlog test): passed on a GitHub-hosted runner, not
+  run in this cluster.** Windows available memory stayed below the 1,100 MB
+  needed to start it here. The workflow
+  `.github/workflows/m5-kind-autoscaling-demo.yml` ran the same test in a
+  throwaway Kind cluster built from these manifests: run `52141151242`
+  passed all 12 checks, with an automatic scale-up from 1 to 2 workers and
+  back to 1.
 - **Not done yet:** see [Current status](#current-status-m5b3-and-m5b4).
 
 Commands are for PowerShell and are run from the project root.
@@ -45,7 +49,7 @@ Docker Compose:
 |---|---|---|
 | **api** | Deployment, 1 | FastAPI gateway. `/v1/predict` classifies in-process (it loads MobileNetV2); `/v1/jobs` saves the upload to the shared image volume, writes the job to Redis and publishes it to RabbitMQ. |
 | **scheduler** | Deployment, 3 | Each replica consumes jobs from RabbitMQ (prefetch 1), picks a worker from the Redis worker registry, reads the image, calls the worker over gRPC, stores the result in Redis, deletes the image, then ACKs. Torch-free. |
-| **inference-worker** | Deployment, 1 to 2 (starts at 1; when the KEDA ScaledObject in `autoscaling/` is active, its HPA sets the count between 1 and 2 from the queue depth. A manual scale to 2 in M5B3f was rolled back because this laptop's memory could not hold it; a working multi-worker scale-up has not been shown in this cluster, and running several model workers needs enough host memory) | Loads MobileNetV2, serves gRPC `Predict` with dynamic batching, and sends heartbeats to the WorkerManager. Needs no Redis, RabbitMQ or image volume. |
+| **inference-worker** | Deployment, 1 to 2 (starts at 1; when the KEDA ScaledObject in `autoscaling/` is active, its HPA sets the count between 1 and 2 from the queue depth. A manual scale to 2 in M5B3f was rolled back because this laptop's memory could not hold it; a working multi-worker scale-up has not been shown in this cluster, and running several model workers needs enough host memory. The automatic 1 → 2 → 1 scaling was shown in a throwaway Kind cluster on a GitHub-hosted runner, see M5B4d) | Loads MobileNetV2, serves gRPC `Predict` with dynamic batching, and sends heartbeats to the WorkerManager. Needs no Redis, RabbitMQ or image volume. |
 | **worker-manager** | Deployment, 1 | Receives worker heartbeats over gRPC and writes the Redis worker registry. Torch-free. |
 | **maintenance** | Deployment, 1 | Recovery sweep every 60 s: republishes jobs whose RabbitMQ message is probably lost. Torch-free. |
 | **redis** | StatefulSet, 1 (`redis-0`) | Job state, results, leases and the worker registry. |
@@ -1012,11 +1016,15 @@ kubectl get deployment inference-worker -n ml-serving
 from the file; while unpaused, it shows only the pause annotation being added.
 Do not apply it unless you want to pause.
 
-### 8.4 Controlled backlog test (M5B4d) — PREPARED / NOT EXECUTED
+### 8.4 Controlled backlog test (M5B4d)
 
-This test is written and reviewed but **has not been run**: Windows available
-memory stayed between about 750 and 900 MB, below the start gate. It is
-recorded here so that it can be run later on the same cluster.
+This test **has not been run in this laptop cluster**: Windows available
+memory stayed between about 750 and 900 MB, below the start gate. The same
+sequence is automated in the manual workflow
+`.github/workflows/m5-kind-autoscaling-demo.yml`, which ran it in a
+throwaway Kind cluster on a GitHub-hosted runner and passed (run
+`52141151242`; see [M5B4d](#m5b4d--passed-on-a-github-hosted-runner)). The
+manual steps below are kept for running it on a cluster with enough memory.
 
 **Start gates:** Windows available ≥ **1,100 MB** and node available ≥
 **1,000 MiB**; all 9 application pods Running; the ScaledObject unpaused with
@@ -1269,16 +1277,17 @@ Multi-worker behaviour was verified earlier only in Docker Compose (P6, see
 
 ## M5B4 autoscaling status and verification
 
-Recorded on 2026-12-25 in the same cluster, with step 8. Memory readings are
-single points in time.
+M5B4a–c were recorded on 2026-12-25 in the same cluster, with step 8. Memory
+readings are single points in time. M5B4d ran on 2026-12-27 on a
+GitHub-hosted runner, not in this cluster.
 
 | Stage | What was done | Status |
 |---|---|---|
 | M5B4a | Install KEDA v2.21.2 core (8.1) | Done |
 | M5B4b | Apply `k8s/autoscaling/` paused (8.2) | Done |
 | M5B4c | Unpause with an empty queue; check the RabbitMQ connection, HPA and metric (8.3) | Done |
-| M5B4d | Controlled backlog test: scale 1 → 2 → 1 automatically (8.4) | **PREPARED / NOT EXECUTED** (memory gate not met) |
-| M5B4e | Documentation, review, commit and push | In progress |
+| M5B4d | Controlled backlog test: scale 1 → 2 → 1 automatically (8.4) | **Passed on a GitHub-hosted runner** (run `52141151242`, all 12 checks); not run in this cluster (memory gate not met) |
+| M5B4e | Documentation, review, commit and push | Done (`d34f932`) |
 
 ### M5B4a — KEDA installation
 
@@ -1333,18 +1342,51 @@ file still contains the pause annotation (decision for M5B4: the file stays
 paused by default, and unpausing is a separate, deliberate command), so
 `kubectl diff -k k8s/autoscaling/` shows only that annotation.
 
-### M5B4d — not executed
+### M5B4d — passed on a GitHub-hosted runner
 
-The controlled backlog test (8.4) needs Windows available memory of at least
-1,100 MB at the start, because a second worker took about 410 MB of Windows
-memory in M5B3f. The readings stayed between about 750 and 900 MB, so the
-test was **not started**. As a result, these are **not verified**:
+**In this cluster the test was not started.** The controlled backlog test
+(8.4) needs Windows available memory of at least 1,100 MB at the start,
+because a second worker took about 410 MB of Windows memory in M5B3f. The
+readings stayed between about 750 and 900 MB.
 
-- an automatic scale-up from 1 to 2 workers on a queue backlog;
-- registration of the second worker and job distribution across 2 workers;
-- the automatic scale-down to 1 (some time after the 60 s window; the
-  actual timing is unmeasured) and the removed worker's drain;
-- the final re-pause at 1 after the test.
+**On a GitHub-hosted runner it passed.** The manual workflow
+`.github/workflows/m5-kind-autoscaling-demo.yml` runs the steps of 8.4 in a
+throwaway Kind cluster, which it creates from `kind-cluster.yaml` and deletes
+at the end. It builds both images from a pinned application commit, deploys
+these manifests unchanged, installs KEDA from the official release file and
+drives the committed ScaledObject. Run `52141151242` on 2026-12-27
+(artifact `m5-kind-autoscaling-demo-52141151242`) passed all 12 checks:
+
+| Check | Result |
+|---|---|
+| Commits | Workflow commit `8e35066e94f75e8486902f5d7408e35d2f4b485b`; application commit tested `ab43fe48f4467fac6f8dd5d09f255843417d87d5`, from which both images were built |
+| RESOURCES | `ubuntu-24.04` runner: 4 CPUs, 15 GiB memory, 85 GiB free disk |
+| CLUSTER | Kind v0.33.0, one node `ml-serving-control-plane` Ready, Kubernetes v1.36.4 |
+| IMAGES | `core` and `ml` built from the target (49 application files identical); RabbitMQ and Redis by digest; all 4 images in the node |
+| DEPLOY | 9/9 pods Running and Ready with 0 restarts; 1 HEALTHY worker; `/health` 200; `kubectl diff -k k8s/` empty |
+| KEDA | KEDA 2.21.2 Ready; paused: no HPA; unpaused: `keda-hpa-inference-worker` min 1, max 2, metric `s0-rabbitmq-ml-jobs-image_classification` = 0, worker 1/1 |
+| SCALE-UP | Schedulers held at 0 for 25 s; 20 jobs accepted (0 HTTP 429), 20 ready messages; HPA desired 2 within 15 s, 2/2 Ready and 2 HEALTHY in the registry within 25 s of the first submission |
+| JOBS | 20/20 COMPLETED, all on attempt 1; 0 FAILED; queues idle; `ml.jobs.dead` 0; no job image left |
+| DISTRIBUTION | Per-worker `ml_inference_requests_total{code="OK"}` increase: 8 and 12 (sum 20); both workers processed jobs |
+| SCALE-DOWN | After the queues went idle: HPA desired 1 within 51 s; 1/1 with the second pod gone within 55 s; registry back to 1 record within 83 s; never more than 2 replicas |
+| FINAL-JOB | One more job COMPLETED on attempt 1 with 1 worker throughout |
+| RESTORE | Paused again at 1 (`Paused=True`, worker 1/1, no HPA); `kubectl diff -k k8s/autoscaling/` and `kubectl diff -k k8s/` empty |
+| SECRET-SCAN | No credential in the uploaded evidence |
+
+Notes on this result:
+
+- The removed worker shut down gracefully: its log shows `NOT_SERVING`, a
+  draining report with 0 active jobs, then a clean stop.
+- The scale-down times were checked about every 3–5 s, measured from when the
+  workflow saw the queues idle; they are observations from one run, not
+  exact HPA timings.
+- `keda-operator` restarted once, about 7 s after it was created and before
+  the autoscaling objects were applied; `keda-metrics-apiserver` had 0
+  restarts. The operator's only ERROR lines were the expected
+  `Webhook "keda-admission" not found` messages of the core variant.
+- The tested maximum is 2 workers, as committed, not the PDF's 1 → 3.
+- This is a functional check with 20 jobs on one hosted runner, not a load
+  test or benchmark. Failure paths during scaling were not exercised.
 
 ## Current status (M5B3 and M5B4)
 
@@ -1359,21 +1401,24 @@ test was **not started**. As a result, these are **not verified**:
   empty queue the HPA read the queue metric and kept 1 worker (see
   [M5B4 autoscaling status and
   verification](#m5b4-autoscaling-status-and-verification)).
-- **PREPARED / NOT EXECUTED (M5B4d):** the controlled backlog scaling test
-  (step 8.4).
+- **Done on a GitHub-hosted runner (M5B4d):** the controlled backlog
+  scaling test (step 8.4) passed in a throwaway Kind cluster (run
+  `52141151242`): 1 → 2 → 1 workers, 20/20 jobs on attempt 1, both workers
+  used. It was not run in this laptop cluster.
 - **Not done yet:**
-  - **Multi-worker behaviour in Kubernetes**: two-worker registration, job
-    distribution across workers and graceful draining have not been verified
-    in the cluster.
+  - **Multi-worker behaviour in this laptop cluster**: two-worker
+    registration, job distribution across workers and graceful draining have
+    not been verified here; they were verified only in the hosted M5B4d run.
   - **Only the success path was tested in the cluster.** Retries, the dead
     letter queue, worker failover and the maintenance republish path were not
     exercised in Kubernetes; they are covered by the project's tests outside
     the cluster.
-  - **Automatic worker scaling not demonstrated**: KEDA is installed and
-    the inference-worker ScaledObject is configured and active (M5B4a–c),
-    but an actual scale-up to 2 workers and back to 1 has not been shown;
-    the M5B4d test is PREPARED / NOT EXECUTED because of Windows memory.
-    The schedulers are not autoscaled (fixed at 3).
+  - **Automatic worker scaling not demonstrated in this laptop cluster**:
+    KEDA is installed and the inference-worker ScaledObject is configured
+    and active here (M5B4a–c), but the scale-up to 2 workers and back to 1
+    was shown only on the GitHub-hosted runner (M5B4d), because of Windows
+    memory. The maximum is 2 workers, not the PDF's 3, and the schedulers
+    are not autoscaled (fixed at 3).
   - **No in-cluster monitoring**: Prometheus is not deployed in Kubernetes
     (the worker's metrics endpoint was read directly with `kubectl exec`).
   - **Single node only**: the shared `image-data` volume works only because

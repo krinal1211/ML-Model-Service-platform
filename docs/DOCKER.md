@@ -256,7 +256,11 @@ than 10 submissions gets HTTP 429 for the rest until tokens refill. Pace burst t
 (at most 2 per second after the first 10) or add `RATE_LIMIT_ENABLED: "false"` to the
 `api` service's `environment:` for such a test. The limiter fails closed: without Redis,
 `POST /v1/jobs` and `POST /v1/predict` answer 503. The `ml-serving-ml:m4` image built
-before M3R does not contain the limiter; rebuild the `ml` image to get it.
+before M3R does not contain the limiter. The local `ml` image was rebuilt with it on
+2026-12-27 (`sha256:320b7e3ada3d…`). In a manual check of the `api` container on DB 15
+it answered 429 once the bucket was empty and 503 while Redis was paused, then recovered
+(see the README's "Container check (2026-12-27)"). Containers created from the earlier
+image do not rate-limit until they are recreated.
 
 ## 4. Running the system
 
@@ -950,7 +954,8 @@ has not been repeated with it (section 11).
 - **API health is liveness only:** `/health` doesn't check Redis or RabbitMQ.
 - **One rate-limit bucket for all host clients (M3R):** requests through the published
   port share the peer address Docker presents, so they share one 10-token bucket
-  (section 3).
+  (section 3). The 2026-12-27 check saw them as `172.18.0.1` (the address depends on
+  the Compose network's subnet).
 - **The broker-restart path is unverified:** see section 8.
 - **The general platform limitations still apply:** see the README's "Known
   limitations".
