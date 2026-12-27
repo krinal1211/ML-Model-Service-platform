@@ -3,7 +3,10 @@
 Most tests use a real `WorkerSelector` over a fake registry source and
 scripted fake clients (no network). The last group starts real in-process
 `grpc.aio` servers (the real `InferenceGrpcServicer` around a fake batcher,
-or a scripted servicer) and calls them through real `InferenceClient`s.
+or a scripted servicer) and calls them through real `InferenceClient`s. One
+of them also runs a real `JobProcessor` (with the in-memory job store) to
+check that a worker address that never answers fails over within attempt 1
+after the client's connection timeout (T2).
 
 As in `test_inference_client.py`, every test here runs on ONE shared event
 loop (`shared_event_loop`) instead of an `asyncio.run` per test: with
@@ -13,12 +16,14 @@ grpcio 1.86.1 on Windows, many short-lived loops that create and release
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
+import time
 import uuid
 
 import grpc
@@ -28,8 +33,11 @@ from app.core.config import GRPC_MESSAGE_MARGIN_BYTES, Settings
 from app.core.grpc_options import grpc_message_options
 from app.generated import inference_pb2_grpc
 from app.models.image_classification_model import ClassPrediction
+from app.schemas.job import JobMessage
 from app.services.image_errors import InvalidImageError
+from app.services.image_storage import LocalImageStorage
 from app.services.inference_client import (
+    DEFAULT_CONNECT_TIMEOUT_MS,
     InferenceClient,
     InferenceTimeoutError,
     RemoteInferenceError,
@@ -53,6 +61,8 @@ from app.services.worker_registry import (
 )
 from app.services.worker_selector import SelectorSettings, WorkerSelector
 from app.workers.inference_server import InferenceGrpcServicer
+from app.workers.job_processor import Action, Decision, JobProcessor
+from job_fakes import FakeWorkerJobStore, make_png_bytes
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
@@ -586,6 +596,7 @@ def test_pool_from_settings_builds_clients_with_the_worker_limits() -> None:
     assert client.max_image_bytes == 2 * MIB
     assert client.max_message_bytes == config.grpc_max_message_bytes
     assert client.timeout_seconds == 7.5
+    assert client.connect_timeout_ms == DEFAULT_CONNECT_TIMEOUT_MS == 5000
     run_in_loop(pool.close())
     assert client.closed
 
@@ -700,6 +711,79 @@ def test_real_grpc_failover_from_a_dead_worker_address() -> None:
     assert predictions[0] == RemotePrediction("alive", 0.9)
     assert tried == ["dead", "alive"]
     assert selector.total_in_flight == 0
+
+
+@asynccontextmanager
+async def silent_server():
+    """Run a local TCP server that accepts connections but never sends a byte; yield its address.
+
+    Called by the T2 failover test. It stands in for a worker address that no
+    longer answers, like a killed container: gRPC's connection setup never
+    receives the server's HTTP/2 SETTINGS frame, so only the client's
+    connection timeout ends the call. Closes every accepted connection and
+    the server afterwards.
+    """
+    writers: list[asyncio.StreamWriter] = []
+
+    async def hold(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Keep an accepted connection open without reading or writing.
+
+        Called by asyncio once per accepted connection.
+        """
+        writers.append(writer)
+
+    server = await asyncio.start_server(hold, "127.0.0.1", 0)
+    try:
+        yield f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    finally:
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
+def test_job_on_an_unanswered_worker_address_fails_over_and_completes_on_attempt_one(tmp_path: Path) -> None:
+    """A registered worker whose address never answers costs about 5 s, then the job completes on attempt 1 elsewhere.
+
+    Real `JobProcessor`, `RemoteClassifier`, `WorkerSelector` and the
+    production client pool (`InferenceClientPool.from_settings`: 30 s
+    deadline, default 5 s connection timeout); the job store is the
+    in-memory `FakeWorkerJobStore`. The silent worker is the least loaded,
+    so it is chosen first.
+    """
+    servicer = InferenceGrpcServicer(EchoBatcher("alive"), max_image_bytes=IMAGE_LIMIT)
+    store = FakeWorkerJobStore()
+    store.add(JOB_ID)
+    storage = LocalImageStorage(tmp_path)
+    storage.save(JOB_ID, "image/png", make_png_bytes())
+    submitted_at = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+    body = JobMessage(job_id=JOB_ID, image_ref=f"{JOB_ID}.png", content_type="image/png", submitted_at=submitted_at)
+
+    async def scenario():
+        """Register the silent and the live worker, process one job message and time it."""
+        pool = InferenceClientPool.from_settings(Settings())
+        try:
+            async with silent_server() as silent, serving(servicer) as alive:
+                source = FakeSource([snapshot("silent", silent, active=0), snapshot("alive", alive, active=1)])
+                selector = WorkerSelector(source, SelectorSettings(registry_cache_seconds=0))
+                processor = JobProcessor(
+                    store=store, storage=storage, classifier=RemoteClassifier(selector, pool),
+                    max_attempts=3, lease_seconds=30, clock=lambda: submitted_at,
+                )
+                started = time.perf_counter()
+                decision = await processor.process(body.model_dump_json().encode())
+                return decision, time.perf_counter() - started, selector.total_in_flight
+        finally:
+            await pool.close()
+
+    decision, elapsed, in_flight = run_in_loop(scenario())
+    assert decision == Decision(Action.ACK, "completed")
+    assert 4.5 <= elapsed < 8.0
+    record = store.records[JOB_ID]
+    assert record["status"] == "COMPLETED" and record["attempts"] == 1
+    assert record["result"][0] == {"label": "alive", "score": 0.9}
+    assert store.operations == ["claim", "complete"]
+    assert in_flight == 0
 
 
 def test_real_grpc_invalid_image_is_not_retried_elsewhere() -> None:

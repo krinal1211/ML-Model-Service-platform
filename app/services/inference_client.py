@@ -27,6 +27,16 @@ is correct in every case, because workers never write job state.
 `InvalidImageError` is the same class local inference raises, so
 `JobProcessor` treats it as a permanent failure. Cancelling the calling task
 raises `asyncio.CancelledError` unchanged.
+
+Connection setup is limited separately from the call deadline (T2): one
+connection attempt may take at most `connect_timeout_ms` (default 5 s,
+`DEFAULT_CONNECT_TIMEOUT_MS`) instead of gRPC's default of 20 s. A call to a
+worker address that never answers then fails with UNAVAILABLE after about
+5 s and fails over; the request never reached a worker. This is verified
+against a local TCP server that accepts connections but never answers; that
+a killed Docker worker container behaves the same way is still to be
+confirmed by the next Compose fault drill. Inference itself keeps the full
+per-call deadline (30 s by default).
 """
 
 from __future__ import annotations
@@ -40,11 +50,18 @@ from uuid import UUID
 import grpc
 
 from app.core.config import Settings
-from app.core.grpc_options import grpc_message_options
+from app.core.grpc_options import grpc_connect_timeout_options, grpc_message_options
 from app.generated import inference_pb2, inference_pb2_grpc
 from app.services.image_errors import InvalidImageError
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
+# Most time one gRPC connection attempt to a worker may take (TCP connect plus
+# the HTTP/2 handshake), in milliseconds; gRPC's own default is 20 s. 5 s still
+# allows two TCP SYN retransmissions (Linux resends at about 1 s and 3 s) on a
+# slow network, while a call to a dead worker address fails over 4 times sooner.
+DEFAULT_CONNECT_TIMEOUT_MS = 5000
+# gRPC channel arguments are C ints.
+_MAX_CONNECT_TIMEOUT_MS = 2**31 - 1
 
 ChannelFactory = Callable[..., grpc.aio.Channel]
 
@@ -116,6 +133,18 @@ def _validate_timeout(value: float, name: str) -> float:
     return float(value)
 
 
+def _validate_connect_timeout_ms(value: int) -> int:
+    """Return `value` if it is a whole number of milliseconds from 1 to 2**31 - 1.
+
+    Called by `InferenceClient.__init__`; raises `ValueError` for zero,
+    negative, too large, boolean, float (including infinity and NaN) or
+    non-numeric values, so a bad setting is caught before any channel exists.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_CONNECT_TIMEOUT_MS:
+        raise ValueError(f"connect_timeout_ms must be a whole number of milliseconds from 1 to {_MAX_CONNECT_TIMEOUT_MS}.")
+    return value
+
+
 class InferenceClient:
     """Call the `Predict` RPC of one inference worker over a reusable channel."""
 
@@ -126,6 +155,7 @@ class InferenceClient:
         max_message_bytes: int,
         max_image_bytes: int,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        connect_timeout_ms: int = DEFAULT_CONNECT_TIMEOUT_MS,
         channel_factory: ChannelFactory = grpc.aio.insecure_channel,
     ) -> None:
         """Configure the client for `address` without connecting yet.
@@ -134,10 +164,13 @@ class InferenceClient:
         channel's send/receive limits (normally `Settings.grpc_max_message_bytes`,
         the same as the worker's); `max_image_bytes` is the largest image
         accepted (normally `Settings.max_upload_bytes`). `timeout_seconds` is
-        the default deadline per call. `channel_factory` is injectable for
+        the default deadline per call. `connect_timeout_ms` is the most time
+        one connection attempt may take (see `DEFAULT_CONNECT_TIMEOUT_MS` and
+        `grpc_connect_timeout_options`). `channel_factory` is injectable for
         tests. The channel is created on the first `predict`, because a
         `grpc.aio` channel belongs to the event loop that creates it. Raises
-        `ValueError` for an empty address or invalid limits.
+        `ValueError` for an empty address, invalid limits or an invalid
+        timeout.
         """
         if not address or not address.strip():
             raise ValueError("address must be a non-empty host:port.")
@@ -147,6 +180,7 @@ class InferenceClient:
         self.max_message_bytes = max_message_bytes
         self.max_image_bytes = max_image_bytes
         self.timeout_seconds = _validate_timeout(timeout_seconds, "timeout_seconds")
+        self.connect_timeout_ms = _validate_connect_timeout_ms(connect_timeout_ms)
         self._channel_factory = channel_factory
         self._channel: grpc.aio.Channel | None = None
         self._stub: inference_pb2_grpc.InferenceStub | None = None
@@ -159,7 +193,8 @@ class InferenceClient:
         """Build a client whose limits match the worker server's settings.
 
         Called by the scheduler (later) or tests with a worker address and the
-        application settings; returns a new, unconnected client.
+        application settings; returns a new, unconnected client with the
+        default connection timeout (`DEFAULT_CONNECT_TIMEOUT_MS`).
         """
         return cls(
             address,
@@ -176,13 +211,15 @@ class InferenceClient:
     def _get_stub(self) -> inference_pb2_grpc.InferenceStub:
         """Return the stub, creating the channel on first use.
 
-        Called by `predict` inside the running event loop; raises
+        Called by `predict` inside the running event loop. The channel gets
+        the message limits and the connection timeout. Raises
         `WorkerUnavailableError` once the client is closed.
         """
         if self._closed:
             raise WorkerUnavailableError(f"Inference client for {self.address} is closed.", address=self.address)
         if self._stub is None:
-            self._channel = self._channel_factory(self.address, options=grpc_message_options(self.max_message_bytes))
+            options = grpc_message_options(self.max_message_bytes) + grpc_connect_timeout_options(self.connect_timeout_ms)
+            self._channel = self._channel_factory(self.address, options=options)
             self._stub = inference_pb2_grpc.InferenceStub(self._channel)
         return self._stub
 

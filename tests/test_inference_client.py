@@ -36,6 +36,7 @@ from app.generated import inference_pb2, inference_pb2_grpc
 from app.models.image_classification_model import ClassPrediction
 from app.services.image_errors import InvalidImageError
 from app.services.inference_client import (
+    DEFAULT_CONNECT_TIMEOUT_MS,
     DEFAULT_TIMEOUT_SECONDS,
     InferenceClient,
     InferenceClientError,
@@ -179,6 +180,35 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
+@asynccontextmanager
+async def silent_server():
+    """Run a local TCP server that accepts connections but never sends a byte; yield its address.
+
+    Called by the connection-timeout tests (T2). It stands in for a worker
+    address that no longer answers, like a killed container: gRPC's
+    connection setup never receives the server's HTTP/2 SETTINGS frame, so
+    only the client's connection timeout ends the call. Closes every accepted
+    connection and the server afterwards.
+    """
+    writers: list[asyncio.StreamWriter] = []
+
+    async def hold(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Keep an accepted connection open without reading or writing.
+
+        Called by asyncio once per accepted connection.
+        """
+        writers.append(writer)
+
+    server = await asyncio.start_server(hold, "127.0.0.1", 0)
+    try:
+        yield f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    finally:
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
 # --- Success ---------------------------------------------------------------
 
 
@@ -243,6 +273,7 @@ def test_from_settings_uses_the_worker_limits() -> None:
     assert client.max_message_bytes == config.grpc_max_message_bytes
     assert client.timeout_seconds == 12.0
     assert InferenceClient.from_settings("127.0.0.1:50051", config).timeout_seconds == DEFAULT_TIMEOUT_SECONDS == 30.0
+    assert client.connect_timeout_ms == DEFAULT_CONNECT_TIMEOUT_MS == 5000
 
 
 # --- Error mapping ----------------------------------------------------------
@@ -498,8 +529,85 @@ def test_channel_is_created_lazily_reused_and_closed_once() -> None:
             return address, await scenario(address)
 
     address, client = run_in_loop(run())
-    assert factory.calls == [(address, grpc_message_options(MESSAGE_LIMIT))]
+    assert factory.calls == [(address, grpc_message_options(MESSAGE_LIMIT) + [("grpc.min_reconnect_backoff_ms", 5000)])]
     assert factory.closed == 1 and client.closed
+
+
+# --- Connection timeout (T2) -------------------------------------------------
+
+
+@pytest.mark.parametrize(("override", "expected_ms"), [(None, 5000), (1500, 1500), (1, 1), (2**31 - 1, 2**31 - 1)])
+def test_channel_gets_the_message_limits_and_the_connect_timeout(override, expected_ms) -> None:
+    """The channel's options are both message limits plus `grpc.min_reconnect_backoff_ms` (default 5000 ms)."""
+    factory = RecordingChannelFactory()
+    extra = {} if override is None else {"connect_timeout_ms": override}
+
+    async def run():
+        """Make one call against a fake worker, then close the client."""
+        async with serving(ScriptedServicer()) as address, make_client(address, channel_factory=factory, **extra) as client:
+            await client.predict(JOB_ID, b"image")
+            return client
+
+    client = run_in_loop(run())
+    assert client.connect_timeout_ms == expected_ms
+    [(_, options)] = factory.calls
+    assert options == [
+        ("grpc.max_receive_message_length", MESSAGE_LIMIT),
+        ("grpc.max_send_message_length", MESSAGE_LIMIT),
+        ("grpc.min_reconnect_backoff_ms", expected_ms),
+    ]
+
+
+@pytest.mark.parametrize("bad", [0, -1, -5000, True, False, float("inf"), float("nan"), 5000.0, "5000", None, 2**31])
+def test_invalid_connect_timeouts_are_rejected(bad) -> None:
+    """Zero, negative, too large, boolean, float (incl. infinity) or non-numeric values raise `ValueError`."""
+    with pytest.raises(ValueError, match="connect_timeout_ms"):
+        make_client("127.0.0.1:1", connect_timeout_ms=bad)
+
+
+def test_unanswered_connection_fails_over_after_the_default_connect_timeout() -> None:
+    """A worker address that accepts TCP but never speaks HTTP/2 fails as `WorkerUnavailableError` after about 5 s.
+
+    Without the option gRPC waits 20 s (measured separately at 20.02 s with
+    a scratch probe, not by this test). The 30 s call deadline is not what
+    ends the call: the error is UNAVAILABLE (retry elsewhere), not
+    DEADLINE_EXCEEDED. A second call on the failed channel fails at once.
+    """
+
+    async def scenario():
+        """Call the silent server twice with the default client settings and time both calls."""
+        async with silent_server() as address, make_client(address) as client:
+            assert client.timeout_seconds == 30.0 and client.connect_timeout_ms == 5000
+            started = time.perf_counter()
+            with pytest.raises(WorkerUnavailableError) as first:
+                await client.predict(JOB_ID, b"image")
+            first_elapsed = time.perf_counter() - started
+            started = time.perf_counter()
+            with pytest.raises(WorkerUnavailableError) as second:
+                await client.predict(JOB_ID, b"image")
+            return first.value, first_elapsed, second.value, time.perf_counter() - started
+
+    first, first_elapsed, second, second_elapsed = run_in_loop(scenario())
+    assert 4.5 <= first_elapsed < 8.0
+    assert first.code is grpc.StatusCode.UNAVAILABLE and first.retry_elsewhere
+    assert second.code is grpc.StatusCode.UNAVAILABLE and second.retry_elsewhere
+    assert second_elapsed < 1.0
+
+
+def test_custom_connect_timeout_is_applied_by_grpc() -> None:
+    """With `connect_timeout_ms=2000` the same unanswered connection fails after about 2 s."""
+
+    async def scenario():
+        """Call the silent server once with a 2 s connection timeout and time it."""
+        async with silent_server() as address, make_client(address, connect_timeout_ms=2000) as client:
+            started = time.perf_counter()
+            with pytest.raises(WorkerUnavailableError) as caught:
+                await client.predict(JOB_ID, b"image")
+            return caught.value, time.perf_counter() - started
+
+    error, elapsed = run_in_loop(scenario())
+    assert 1.5 <= elapsed < 4.0
+    assert error.code is grpc.StatusCode.UNAVAILABLE and error.retry_elsewhere
 
 
 def test_close_without_any_call_opens_no_channel() -> None:
