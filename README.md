@@ -25,6 +25,7 @@ A local-first M.Tech CSE project that is growing into a miniature distributed ma
 - **M3R implemented (API rate limiting), verified with a local uvicorn process and partly in a Compose container:** a Redis token bucket (10 tokens, refilled at 2 per second, per client IP) limits `POST /v1/jobs` and `POST /v1/predict`. Over the limit the API answers 429 with `Retry-After`; if Redis is unreachable it answers 503 (fail-closed). Unit tests, live Redis tests and API wiring tests pass. A local `uvicorn --no-proxy-headers` run against Redis DB 15 showed `/health` and a valid prediction answering 200, 429 with `Retry-After` once the bucket was empty, 503 with Redis unreachable, forged `X-Forwarded-For` headers ignored (the only key was `rate_limit:127.0.0.1`) and a clean shutdown. The disabled switch is verified by isolated runs and regression tests (no Redis attempts), not by a live server. On 2026-12-27 the `ml` image was rebuilt and the Compose API container (on Redis DB 15) showed 429 after the bucket was empty, 503 fail-closed while Redis was paused, recovery after the unpause, and the bucket key `rate_limit:172.18.0.1`. `Retry-After` and forged `X-Forwarded-For` headers were not verified in the container. The laptop's Kind cluster still holds only the `ml` image loaded before M3R. In the hosted M5 autoscaling run the API ran the M3R code in Kind with the limiter on, and its paced submissions got no 429, so 429 and 503 are not verified in Kubernetes. See [M3R: API rate limiting](#m3r-api-rate-limiting).
 - **M3 fault tolerance complete; container fault drill passed twice (GitHub Actions):** the manual workflow [.github/workflows/m3-compose-fault-drill.yml](.github/workflows/m3-compose-fault-drill.yml) builds both images from a pinned application commit and runs the real Docker Compose stack on a GitHub-hosted runner. Run #5 (`52106235593`, application commit `0fb9d7e`, with T2) passed every check, as run #4 (`52096571124`, application commit `8492793`, before T2) did before it. Run #4 checked: an inference worker killed with `docker kill` during active inference (120/120 jobs completed, 2 calls failed over mid-call), a scheduler killed while it held a claimed job (the job was redelivered and completed on attempt 2 after its lease expired), and dead-lettering of a missing-image job and a malformed message. See [Verified end-to-end behaviour (M3 Compose fault drill)](#verified-end-to-end-behaviour-m3-compose-fault-drill).
 - **T2 implemented and verified in containers (worker connection timeout):** in drill run #4, two calls to the just-killed worker waited 20 s before failing over. The scheduler's gRPC client now gives up on a connection attempt after 5 s (gRPC's default is 20 s), separately from the 30 s inference deadline. Local tests against a server that never answers verify a failure and failover after about 5 s. Drill run #5 confirmed it with a killed Docker worker: the one call that had to open a new connection to the dead worker failed over after **5.003 s** instead of 20 s, and the other 41 after-kill calls failed over within about 1 ms. No job was lost. See [M4.5: remote inference path](#m45-remote-inference-path) and [Verified end-to-end behaviour (M3 Compose fault drill)](#verified-end-to-end-behaviour-m3-compose-fault-drill).
+- **M6 benchmarks complete (hosted run):** the manual workflow [.github/workflows/m6-benchmark.yml](.github/workflows/m6-benchmark.yml) benchmarked the Compose stack on one GitHub-hosted runner: dynamic batching (S1), sustained jobs (S2), a rate-limiter burst (S3) and the synchronous prediction API (S4), with CPU and memory sampling. Run `52170024708` passed all 13 checks. See [M6: benchmark results](#m6-benchmark-results-hosted-run) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **Not implemented yet:** recovery exhaustion, orphaned-image cleanup, metrics for the API, WorkerManager and maintenance, alerting and dashboards, load balancing that accounts for other schedulers' live calls (equal loads are only broken at random, M5B1), automatic scaling of the schedulers, scaling to the PDF's 3 workers (the committed maximum is 2), multi-node Kubernetes, production deployment.
 
 ## Architecture
@@ -129,9 +130,13 @@ proto/
 scripts/
   benchmark_batch_inference.py   CPU benchmark of batch inference (M4.1)
   grpc_predict_smoke.py          Smoke-test client for a running gRPC worker (M4.3)
+  load_test.py                   Async HTTP load generator for /v1/jobs and /v1/predict (M6a)
+  benchmark_dynamic_batching.py  Dynamic batching benchmark against a running gRPC worker (M6b)
+  sample_resources.py            CPU and memory sampler for containers and /metrics targets (M6c)
 tests/                Unit tests (fakes) and Redis/RabbitMQ integration tests
 docs/architecture.md  Architecture and design decisions
 docs/DOCKER.md        Building and running the containerized stack (M4)
+docs/BENCHMARKS.md    M6 benchmark report (hosted run 52170024708)
 Dockerfile            Multi-stage build: core (torch-free) and ml (CPU PyTorch + weights) images
 .dockerignore         Keeps .env, data/, caches and the venv out of the build context
 docker-compose.yml    Redis and RabbitMQ; profiles "app" (application), "multi-worker" (second worker), "monitoring" (Prometheus)
@@ -1029,6 +1034,32 @@ The M5B4d backlog test ([k8s/README.md](k8s/README.md) step 8.4) needs more free
   - the laptop's Kind cluster: M5B4d was not run there, and it still holds images built before M3R;
   - performance or capacity: 20 jobs on one hosted runner is a functional check, not a load test or benchmark, and the timings depend on the runner and on KEDA and HPA polling;
   - failure paths in Kubernetes (a worker crash during scaling, broker or Redis restarts), autoscaling of the schedulers, and multi-node clusters.
+
+## M6: benchmark results (hosted run)
+
+The full report, with methodology, every run and its limitations, is [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+- **Run:** GitHub Actions run `52170024708` (attempt 1) of [.github/workflows/m6-benchmark.yml](.github/workflows/m6-benchmark.yml). Workflow commit `b136754` (`b1367547872913592939f52e7acdb0176f5773a1`); application commit benchmarked `ecc3eee` (`ecc3eee07348b938fe448940ceef28cc2d0b55e8`). Overall result **PASS**: all 13 checks passed. Artifact `m6-benchmark-52170024708.zip`.
+- **Environment:** one `ubuntu-24.04` runner with 4 CPUs and 15.6 GiB RAM, shared by every service, the load generators and the sampler.
+- **S1, dynamic batching** (gRPC worker with 2 CPUs, 16 concurrent clients, medians of 3 runs):
+  - batch size **4** was best, at **100.4 req/s** and p50 **153.6 ms**;
+  - batch size 1 reached 49.3 req/s at 321.6 ms;
+  - batch sizes 8 and 16 were slower (66.7 and 55.7 req/s), because their inference cost per image was higher.
+- **S2, sustained jobs:** 2, 4 and 8 jobs/s were all sustained.
+  - At 8 jobs/s: **480/480** measured jobs completed, every job on attempt 1, server p95 **41.9 ms**.
+  - 8 jobs/s is the highest rate tested, not a capacity limit.
+  - Client latency (about 519 ms) is mostly the 0.5 s poll interval.
+- **S3, rate limiter** (default 10 tokens, 2/s):
+  - a burst of 30 submissions in 1 s got **11 accepted** and **19 HTTP 429**, with 0 HTTP 5xx;
+  - 11/11 accepted jobs completed, and 3/3 jobs completed after a 6 s refill wait.
+- **S4, synchronous `POST /v1/predict`** (API on 1 CPU, one image per call):
+  - **39.30 req/s** at concurrency 1 (p50 24.8 ms);
+  - **49.10 req/s** at concurrency 2 (p50 18.7 ms);
+  - 48.87 req/s at concurrency 4 (p99 136.7 ms);
+  - 0 errors throughout.
+  - The plateau near 49 req/s coincides with the load generator's 50 req/s cap and the API's CPU limit.
+  - S4 and S1 measure different paths and are not comparable.
+- **Not covered:** production capacity, multi-node scaling, behaviour under faults (see the [M3 fault drill](#verified-end-to-end-behaviour-m3-compose-fault-drill)), and job rates above 8 jobs/s.
 
 ## Known limitations
 
