@@ -28,7 +28,7 @@ The API and the job-consuming process are separate OS processes, so CPU-bound in
 
 Uvicorn loads `app.main:app`. FastAPI's lifespan handler calls `create_inference_service()` once: it constructs one `MobileNetV2Classifier` (pretrained weights from the Torchvision cache) and stores the `InferenceService` on `app.state.inference_service`. If that fails, startup fails clearly.
 
-Lifespan then calls `create_job_service()`, which builds `JobService` from `LocalImageStorage`, `JobStore` (Redis) and `JobPublisher` (RabbitMQ). This performs **no network I/O**: Redis connects on first command and the publisher connects on first publish, reconnecting after failures. The API therefore starts, and `/health` and `/v1/predict` keep working, while Redis or RabbitMQ are down. At shutdown lifespan closes both connections.
+Lifespan then calls `create_job_service()`, which builds `JobService` from `LocalImageStorage`, `JobStore` (Redis) and `JobPublisher` (RabbitMQ). This performs **no network I/O**: Redis connects on first command and the publisher connects on first publish, reconnecting after failures. The API therefore starts, and `/health` keeps working, while Redis or RabbitMQ are down. `/v1/predict` needs no RabbitMQ, but while the rate limiter is on (the default) it answers 503 when Redis is unavailable, because the limiter fails closed (section 15.3); with `RATE_LIMIT_ENABLED=false` it does not use Redis. At shutdown lifespan closes both connections.
 
 Routes obtain both services through dependency injection (`get_inference_service`, `get_job_service`); a missing service yields HTTP 503.
 
@@ -1048,3 +1048,12 @@ A manual check, not an automated test, of the rebuilt `ml-serving-ml:m4` image (
   - `POST /v1/jobs`;
   - the disabled switch;
   - the Kubernetes API.
+
+## 16. Full test suite (hosted run)
+
+GitHub Actions run `52178960410` of [`.github/workflows/full-test-suite.yml`](../.github/workflows/full-test-suite.yml) ran the complete suite on an `ubuntu-24.04` runner with real Redis and RabbitMQ service containers.
+
+- **Application commit tested:** `b584a0260dcbd72cee1505915d24a041a5f538a2` (`b584a02`), checked out by its exact SHA.
+- **Workflow commit:** `144492826a6f6b54b6dd04491ca71d81de52f7b8` (`1444928`), a workflow-only change.
+- **Result:** 1,433 tests collected from 42 modules; 1,432 passed, 0 failed, 0 errors, 1 skipped.
+- **Expected skip:** `tests/test_benchmark_script.py::test_process_memory_reads_working_set_and_peak`, which reads a Windows-only memory API.
