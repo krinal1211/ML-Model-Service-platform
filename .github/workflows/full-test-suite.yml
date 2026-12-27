@@ -1,0 +1,578 @@
+# Full test suite on a GitHub-hosted runner (manual only).
+#
+# Runs the complete pytest suite of one pinned commit, with the real Redis and
+# RabbitMQ services the live tests need, and decides the result from the
+# JUnit XML and the pytest exit code (not from the exit code alone):
+#   PASS            every collected test ran; no failure or error; the only
+#                   skip is the Windows-only memory test.
+#   PASS WITH GAPS  as PASS, but other tests skipped; each is listed.
+#   FAIL            any failure, error, collection problem, timeout, service
+#                   failure, or a collected test missing from the results.
+# Only PASS ends the job green, so a green tick never hides a skip.
+#
+# Safety (same approach as m3-compose-fault-drill.yml):
+# - Only `workflow_dispatch`, and the job runs only when the confirmation
+#   input is typed exactly. No push, pull_request or schedule trigger.
+# - GitHub-hosted ubuntu-24.04, read-only token, one run at a time, bounded
+#   job, step and command timeouts.
+# - Fresh random credentials per run, masked before use, never printed or
+#   uploaded; the evidence is scanned for them before upload.
+# - Actions pinned to full commit SHAs; Redis and RabbitMQ pulled by digest and
+#   started with the unchanged docker-compose.yml service definitions.
+# - Nothing is built, deployed or pushed; application code and tests are used
+#   exactly as committed at TARGET_SHA.
+
+name: Full test suite
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type RUN-FULL-TESTS to start (uses about 15-30 runner minutes)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-test-suite
+  cancel-in-progress: false
+
+env:
+  # The commit under test: main after the M6 benchmark report.
+  TARGET_SHA: 98bef3687b3550bc79461b388e1cb577ada35971
+  # The one test expected to skip on Linux: it calls a Windows memory API and
+  # is marked skipif(sys.platform != "win32") in the test file itself.
+  ALLOWED_SKIP_CLASS: tests.test_benchmark_script
+  ALLOWED_SKIP_NAME: test_process_memory_reads_working_set_and_peak
+  # Same broker images as the M3 drill (Docker Hub multi-arch indexes,
+  # linux/amd64): rabbitmq:4.4.2-management and redis:7.4.12-alpine.
+  RABBITMQ_DIGEST: sha256:55a4d0c7057da93a9888eaba861745a673c863b6fd161e2bb01f0de4802c1df5
+  RABBITMQ_VERSION: "4.4.2"
+  REDIS_DIGEST: sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+  REDIS_VERSION: "7.4.12"
+  # Same CPU-only torch pair as the M3 drill and the Dockerfile.
+  TORCH_SPEC: "torch==2.14.1+cpu"
+  TORCHVISION_SPEC: "torchvision==0.29.1+cpu"
+  # Resource gate (checked before anything is installed).
+  MIN_CPUS: "2"
+  MIN_MEM_AVAILABLE_GIB: "4"
+  MIN_FREE_DISK_GIB: "8"
+  # pytest wall-clock limit (30 min) and the extra wait before SIGKILL.
+  PYTEST_TIMEOUT_S: "1800"
+  PYTEST_KILL_AFTER_S: "60"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_NO_CACHE_DIR: "1"
+
+jobs:
+  tests:
+    if: ${{ inputs.confirm == 'RUN-FULL-TESTS' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Prepare work directories
+        run: |
+          WORK="$RUNNER_TEMP/fulltests"
+          mkdir -p "$WORK"
+          {
+            echo "WORK=$WORK"
+            echo "EVID=$GITHUB_WORKSPACE/artifacts"
+            echo "LIB=$WORK/lib.sh"
+            echo "VENV=$WORK/venv"
+            echo "ANALYZE=$WORK/analyze_junit.py"
+          } >> "$GITHUB_ENV"
+
+      - name: Check out the target commit
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify the exact target commit
+        timeout-minutes: 2
+        run: |
+          head="$(git rev-parse HEAD)"
+          echo "HEAD: $head"
+          if [[ "$head" != "$TARGET_SHA" ]]; then
+            echo "::error::Checked-out commit $head is not the target $TARGET_SHA"; exit 1
+          fi
+          if [[ -n "$(git status --porcelain)" ]]; then echo "::error::Working tree is not clean"; exit 1; fi
+          for f in docker-compose.yml rabbitmq.conf requirements.txt requirements-ml.txt \
+                   requirements-core.txt tests/conftest.py; do
+            [[ -f "$f" ]] || { echo "::error::Missing $f"; exit 1; }
+          done
+          # Created after the clean-tree check; .env (written later) is Git-ignored.
+          mkdir -p "$EVID"
+          git log -1 --format='%H %s' > "$EVID/commit.txt"
+          # The repository's test inventory at the target commit: every tracked
+          # test module, wherever it lives (compared with collection later).
+          git ls-files | grep -E '(^|/)test_[^/]*\.py$' | sort > "$EVID/test-files.txt"
+          echo "Tracked test modules: $(wc -l < "$EVID/test-files.txt")"
+          [[ -s "$EVID/test-files.txt" ]] || { echo "::error::No test modules found"; exit 1; }
+
+      - name: Write the helper library and the JUnit analyzer
+        timeout-minutes: 2
+        run: |
+          cat > "$LIB" <<'LIBEOF'
+          # Helpers shared by the steps (sourced; never committed).
+          DLQ=ml.jobs.dead
+          log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+          # Redis inside its container, authenticated explicitly: the password is
+          # read from the run's .env and handed to redis-cli via the environment
+          # (`docker exec -e NAME` copies the value from this process's
+          # environment), never via command-line arguments, and never printed.
+          # No password -> fail clearly instead of sending an unauthenticated request.
+          rcli() {
+            local pw
+            pw=$(grep -m1 '^REDIS_PASSWORD=' "$GITHUB_WORKSPACE/.env" 2>/dev/null | cut -d= -f2-) || true
+            if [[ -z "$pw" ]]; then
+              echo "::error::rcli: REDIS_PASSWORD is missing from .env; refusing an unauthenticated Redis call" >&2
+              return 1
+            fi
+            REDISCLI_AUTH="$pw" timeout 30 docker exec -e REDISCLI_AUTH ml-serving-redis redis-cli "$@"
+          }
+          # One snapshot of the queues: name, ready, unacked, consumers (tab-separated).
+          queues() { timeout 60 docker exec ml-serving-rabbitmq rabbitmqctl -q list_queues name messages_ready messages_unacknowledged consumers; }
+          # queue_field QUEUE COLUMN (2 ready, 3 unacked, 4 consumers) -> value or "missing"
+          queue_field() { queues | awk -F'\t' -v q="$1" -v c="$2" '$1==q {print $c; f=1} END {if (!f) print "missing"}'; }
+          # result CHECK STATUS DETAIL
+          result() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$EVID/results.tsv"; log "RESULT $1: $2 - $3"; }
+          LIBEOF
+
+          cat > "$ANALYZE" <<'PYEOF'
+          """Decide the full-suite verdict from pytest's JUnit XML (stdlib only).
+
+          argv: junit.xml collected.txt test-files.txt pytest.log pytest_rc outdir
+          Writes summary.json, skips.tsv and problems.tsv to outdir and prints one
+          line "VERDICT<TAB>detail" for the workflow's results table.
+          """
+          import json
+          import os
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          junit_path, collected_path, files_path, log_path, rc_text, outdir = sys.argv[1:7]
+          allowed = (os.environ["ALLOWED_SKIP_CLASS"], os.environ["ALLOWED_SKIP_NAME"])
+          rc = int(rc_text)
+          reasons = []
+
+          def junit_key(nodeid):
+              """Map a pytest node ID to the (classname, name) pair the JUnit report uses."""
+              parts = nodeid.split("::")
+              path = parts[0][:-3] if parts[0].endswith(".py") else parts[0]
+              return (".".join([path.replace("/", ".")] + parts[1:-1]), parts[-1])
+
+          collected = [line.rstrip("\n") for line in open(collected_path, encoding="utf-8") if "::" in line]
+          collected_keys = {junit_key(n) for n in collected}
+          tracked = [line.strip() for line in open(files_path, encoding="utf-8") if line.strip()]
+          files_with_tests = {n.split("::")[0] for n in collected}
+          files_without = [f for f in tracked if f not in files_with_tests]
+          if len(collected_keys) != len(collected):
+              reasons.append("duplicate node IDs in the collection")
+          if files_without:
+              reasons.append(f"{len(files_without)} tracked test module(s) collected no tests")
+
+          # Worst outcome per test (a test can get a second entry for a teardown error).
+          rank = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
+          outcomes, skip_reason, messages, suite_time = {}, {}, {}, None
+          parsed = False
+          try:
+              root = ET.parse(junit_path).getroot()
+              suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+              suite_time = sum(float(s.get("time", 0)) for s in suites)
+              for case in root.iter("testcase"):
+                  key = (case.get("classname", ""), case.get("name", ""))
+                  outcome = "passed"
+                  for tag in ("skipped", "failure", "error"):
+                      element = case.find(tag)
+                      if element is not None:
+                          outcome = {"failure": "failed"}.get(tag, tag)
+                          text = (element.get("message") or "").strip()
+                          if tag == "skipped":
+                              skip_reason[key] = text
+                          else:
+                              messages[key] = text[:300]
+                  if rank[outcome] >= rank.get(outcomes.get(key, "passed"), 0):
+                      outcomes[key] = outcome
+              parsed = True
+          except (OSError, ET.ParseError) as exc:
+              # Missing or unreadable report: always FAIL.
+              reasons.append(f"JUnit XML unreadable ({type(exc).__name__})")
+
+          counts = {k: sum(1 for v in outcomes.values() if v == k) for k in rank}
+          missing = sorted(collected_keys - set(outcomes))
+          extra = sorted(set(outcomes) - collected_keys)
+          if parsed and collected and not outcomes:
+              # A valid report with zero testcase records cannot prove any test ran.
+              reasons.append(f"JUnit XML is valid but has no testcase records ({len(collected)} collected)")
+          elif parsed and missing:
+              reasons.append(f"{len(missing)} collected test(s) missing from the JUnit results")
+          if parsed and extra:
+              reasons.append(f"{len(extra)} JUnit entr(ies) not in the collection")
+          if counts["failed"]:
+              reasons.append(f"{counts['failed']} failed")
+          if counts["error"]:
+              reasons.append(f"{counts['error']} error(s)")
+          if rc != 0:
+              reasons.append(f"pytest exit code {rc}")
+          if not collected:
+              reasons.append("nothing collected")
+
+          warnings = None
+          try:
+              tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-40:]
+              for line in reversed(tail):
+                  if re.search(r"\b(passed|failed|error|errors|skipped)\b.* in [0-9.]+s", line):
+                      found = re.search(r"(\d+) warnings?\b", line)
+                      warnings = int(found.group(1)) if found else 0
+                      break
+          except OSError:
+              pass
+
+          skips = sorted(k for k, v in outcomes.items() if v == "skipped")
+          unexpected = [k for k in skips if k != allowed]
+          with open(os.path.join(outdir, "skips.tsv"), "w", encoding="utf-8") as out:
+              out.write("classname\tname\texpected\treason\n")
+              for k in skips:
+                  out.write(f"{k[0]}\t{k[1]}\t{'yes' if k == allowed else 'NO'}\t{skip_reason.get(k, '')}\n")
+          with open(os.path.join(outdir, "problems.tsv"), "w", encoding="utf-8") as out:
+              out.write("kind\tclassname\tname\tmessage\n")
+              for k, v in sorted(outcomes.items()):
+                  if v in ("failed", "error"):
+                      out.write(f"{v}\t{k[0]}\t{k[1]}\t{messages.get(k, '')}\n")
+              for k in missing:
+                  out.write(f"missing\t{k[0]}\t{k[1]}\t\n")
+              for k in extra:
+                  out.write(f"extra\t{k[0]}\t{k[1]}\t\n")
+              for f in files_without:
+                  out.write(f"no-tests\t{f}\t\t\n")
+
+          if reasons:
+              verdict = "FAIL"
+          elif unexpected:
+              verdict = "PASS WITH GAPS"
+          else:
+              verdict = "PASS"
+          summary = {
+              "verdict": verdict,
+              "pytest_exit_code": rc,
+              "tracked_test_modules": len(tracked),
+              "collected": len(collected),
+              "reported": len(outcomes),
+              **counts,
+              "expected_skip_seen": allowed in skip_reason,
+              "unexpected_skips": len(unexpected),
+              "warnings": warnings,
+              "junit_time_s": round(suite_time, 1) if suite_time is not None else None,
+              "fail_reasons": reasons,
+          }
+          with open(os.path.join(outdir, "summary.json"), "w", encoding="utf-8") as out:
+              json.dump(summary, out, indent=2)
+          detail = (f"collected={len(collected)} passed={counts['passed']} failed={counts['failed']} "
+                    f"errors={counts['error']} skipped={counts['skipped']} (unexpected {len(unexpected)}) "
+                    f"warnings={warnings} exit={rc}")
+          if reasons:
+              detail += "; " + "; ".join(reasons)
+          print(f"{verdict}\t{detail}")
+          PYEOF
+          echo "Helper library and analyzer written."
+
+      - name: Resource gate and run metadata
+        timeout-minutes: 2
+        run: |
+          source "$LIB"
+          cpus=$(nproc)
+          mem_avail_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+          free_root=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          {
+            echo "target_sha=$TARGET_SHA"
+            echo "workflow_sha=$GITHUB_SHA"
+            echo "workflow_ref=$GITHUB_REF"
+            echo "run_id=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            echo "runner_image=${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo "os=$(. /etc/os-release && echo "$PRETTY_NAME")"
+            echo "kernel=$(uname -r)"
+            echo "cpus=$cpus"
+            echo "cpu_model=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)"
+            echo "mem_total_gib=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1048576 ))"
+            echo "mem_available_gib=$(( mem_avail_kib / 1048576 ))"
+            echo "free_disk_root_gib=$free_root"
+            echo "started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } | tee "$EVID/run-metadata.txt"
+          reasons=()
+          (( cpus >= MIN_CPUS )) || reasons+=("cpus $cpus < $MIN_CPUS")
+          (( mem_avail_kib >= MIN_MEM_AVAILABLE_GIB * 1048576 )) || reasons+=("available memory below $MIN_MEM_AVAILABLE_GIB GiB")
+          (( free_root >= MIN_FREE_DISK_GIB )) || reasons+=("free disk ${free_root} GiB < $MIN_FREE_DISK_GIB GiB")
+          if (( ${#reasons[@]} > 0 )); then
+            result RESOURCES FAIL "$(IFS='; '; echo "${reasons[*]}")"; exit 1
+          fi
+          result RESOURCES PASS "cpus=$cpus, free disk ${free_root} GiB"
+
+      - name: Generate per-run credentials (masked, never printed)
+        timeout-minutes: 2
+        run: |
+          umask 077
+          redis_password="$(openssl rand -hex 24)"
+          rabbitmq_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$redis_password"
+          echo "::add-mask::$rabbitmq_password"
+          # Read by docker-compose.yml and by app/core/config.py (load_dotenv).
+          printf 'REDIS_PASSWORD=%s\nRABBITMQ_USER=%s\nRABBITMQ_PASSWORD=%s\n' \
+            "$redis_password" fulltests "$rabbitmq_password" > .env
+          echo "Wrote .env (mode 600)."
+
+      - name: Start Redis and RabbitMQ (pinned images, Compose definitions)
+        timeout-minutes: 8
+        run: |
+          source "$LIB"
+          docker compose config --quiet
+          images=$(docker compose config --images)
+          grep -qx 'rabbitmq:4-management' <<< "$images" || { result SERVICES FAIL "compose does not use rabbitmq:4-management"; exit 1; }
+          grep -qx 'redis:7-alpine' <<< "$images" || { result SERVICES FAIL "compose does not use redis:7-alpine"; exit 1; }
+          # Pull by digest, then tag locally, so Compose never resolves a moving tag.
+          timeout 300 docker pull --quiet "rabbitmq@$RABBITMQ_DIGEST"
+          timeout 300 docker pull --quiet "redis@$REDIS_DIGEST"
+          docker tag "rabbitmq@$RABBITMQ_DIGEST" rabbitmq:4-management
+          docker tag "redis@$REDIS_DIGEST" redis:7-alpine
+          # --wait returns only when both Compose health checks report healthy.
+          if ! timeout --kill-after=10 300 docker compose up -d --wait --pull never redis rabbitmq; then
+            docker compose ps -a || true
+            result SERVICES FAIL "redis/rabbitmq did not become healthy within 300 s"; exit 1
+          fi
+          docker compose ps
+          rmq_version=$(timeout 60 docker exec ml-serving-rabbitmq rabbitmq-diagnostics -q server_version | tail -1 | tr -d '[:space:]')
+          redis_version=$(rcli INFO server | awk -F: '/^redis_version:/ {print $2}' | tr -d '[:space:]')
+          [[ "$(rcli PING)" == PONG ]] || { result SERVICES FAIL "authenticated Redis PING failed"; exit 1; }
+          {
+            echo "rabbitmq image rabbitmq@$RABBITMQ_DIGEST server_version=$rmq_version"
+            echo "redis image redis@$REDIS_DIGEST redis_version=$redis_version"
+          } | tee "$EVID/service-versions.txt"
+          if [[ "$rmq_version" != "$RABBITMQ_VERSION" || "$redis_version" != "$REDIS_VERSION" ]]; then
+            result SERVICES FAIL "RabbitMQ $rmq_version (want $RABBITMQ_VERSION), Redis $redis_version (want $REDIS_VERSION)"; exit 1
+          fi
+          result SERVICES PASS "RabbitMQ $rmq_version, Redis $redis_version, both healthy, pulled by digest"
+
+      - name: Set up Python 3.11
+        timeout-minutes: 5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install the test environment (CPU-only torch)
+        timeout-minutes: 15
+        run: |
+          source "$LIB"
+          python -m venv "$VENV"
+          # Plain PyPI would install the CUDA build on Linux (several GB):
+          # install the CPU pair first and pin it, as the Dockerfile does.
+          "$VENV/bin/pip" install --index-url https://download.pytorch.org/whl/cpu "$TORCH_SPEC" "$TORCHVISION_SPEC"
+          printf '%s\n%s\n' "$TORCH_SPEC" "$TORCHVISION_SPEC" > "$WORK/cpu-constraints.txt"
+          "$VENV/bin/pip" install -r requirements.txt -c "$WORK/cpu-constraints.txt"
+          "$VENV/bin/pip" check | tee "$EVID/pip-check.txt"
+          "$VENV/bin/python" -c "import torch, sys; print('torch', torch.__version__); sys.exit(torch.version.cuda is not None)"
+          "$VENV/bin/pip" freeze > "$EVID/pip-freeze.txt"
+          # Later steps call `python`: make it the venv interpreter.
+          echo "$VENV/bin" >> "$GITHUB_PATH"
+          {
+            "$VENV/bin/python" --version
+            "$VENV/bin/python" -m pytest --version
+            "$VENV/bin/python" -c "import torch, torchvision; print('torch', torch.__version__, 'torchvision', torchvision.__version__)"
+          } 2>&1 | tee "$EVID/python-versions.txt"
+          result INSTALL PASS "$(head -1 "$EVID/python-versions.txt"), pip check clean"
+
+      - name: Declare the production RabbitMQ topology
+        timeout-minutes: 3
+        run: |
+          source "$LIB"
+          [[ "$(command -v python)" == "$VENV/bin/python" ]] || { echo "::error::python is not the venv interpreter"; exit 1; }
+          # The DLQ tests count the production `ml.jobs.dead` with a passive
+          # declare, which fails on a fresh broker. Declare the topology with
+          # the project's own function, exactly as the API and scheduler do.
+          timeout 120 python - <<'PY'
+          import asyncio
+
+          import aio_pika
+
+          from app.core.config import settings
+          from app.services.job_queue import JobTopology, declare_job_topology
+
+
+          async def main() -> None:
+              connection = await aio_pika.connect(
+                  host=settings.rabbitmq_host,
+                  port=settings.rabbitmq_port,
+                  virtualhost=settings.rabbitmq_vhost,
+                  login=settings.rabbitmq_user,
+                  password=settings.rabbitmq_password,
+                  timeout=10,
+              )
+              try:
+                  channel = await connection.channel()
+                  await declare_job_topology(channel, JobTopology.from_settings(settings))
+              finally:
+                  await connection.close()
+
+
+          asyncio.run(main())
+          print("Production topology declared.")
+          PY
+          queues | tee "$EVID/queues-baseline.tsv"
+          [[ "$(queue_field "$DLQ" 2)" == 0 ]] || { result TOPOLOGY FAIL "$DLQ is not empty on a fresh broker"; exit 1; }
+          result TOPOLOGY PASS "production queues declared; $DLQ empty"
+
+      - name: Collect the test inventory
+        timeout-minutes: 6
+        run: |
+          source "$LIB"
+          set +e
+          timeout --kill-after=30 300 python -m pytest --collect-only -q -p no:cacheprovider > "$EVID/collect.log" 2>&1
+          rc=$?
+          set -e
+          # Node IDs only ("path.py::..."), not summary or warning lines.
+          grep -E '^[^[:space:]]+\.py::' "$EVID/collect.log" | sort > "$EVID/collected.txt" || true
+          n=$(wc -l < "$EVID/collected.txt")
+          tail -3 "$EVID/collect.log"
+          if (( rc != 0 || n == 0 )); then
+            tail -60 "$EVID/collect.log"
+            result COLLECT FAIL "pytest --collect-only exit=$rc, $n test(s) collected"; exit 1
+          fi
+          result COLLECT PASS "$n tests collected from $(cut -d: -f1 "$EVID/collected.txt" | sort -u | wc -l) of $(wc -l < "$EVID/test-files.txt") tracked test modules"
+
+      - name: Run the full test suite
+        timeout-minutes: 33
+        run: |
+          source "$LIB"
+          echo "python -m pytest -rfEs -p no:cacheprovider --durations=25 --junitxml=artifacts/junit.xml" > "$EVID/pytest-command.txt"
+          start=$(date +%s)
+          set +e
+          timeout --kill-after="$PYTEST_KILL_AFTER_S" "$PYTEST_TIMEOUT_S" \
+            python -m pytest -rfEs -p no:cacheprovider --durations=25 --junitxml=artifacts/junit.xml 2>&1 | tee "$EVID/pytest.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          wall=$(( $(date +%s) - start ))
+          echo "pytest exit=$rc wall_s=$wall" | tee "$EVID/pytest-exit.txt"
+          (( rc == 124 || rc == 137 )) && echo "::error::pytest hit the ${PYTEST_TIMEOUT_S} s limit"
+          # Informational: what the live tests left behind (not part of the verdict).
+          {
+            echo "redis_db15_keys=$(rcli -n 15 DBSIZE || echo unreadable)"
+            echo "dlq_ready=$(queue_field "$DLQ" 2 || echo unreadable)"
+          } > "$EVID/post-test-state.txt" 2>&1 || true
+          line=$(python3 -I "$ANALYZE" "$EVID/junit.xml" "$EVID/collected.txt" "$EVID/test-files.txt" \
+                   "$EVID/pytest.log" "$rc" "$EVID") || line=$'FAIL\tJUnit analyzer crashed'
+          verdict=$(cut -f1 <<< "$line"); detail=$(cut -f2 <<< "$line")
+          result TESTS "$verdict" "$detail; wall ${wall}s"
+          echo "Skips:"; cat "$EVID/skips.tsv" 2>/dev/null || true
+          [[ "$verdict" == FAIL ]] && { echo "Problems:"; cat "$EVID/problems.tsv" 2>/dev/null || true; exit 1; }
+          exit 0
+
+      - name: Collect service evidence
+        if: ${{ always() }}
+        timeout-minutes: 5
+        run: |
+          [[ -d "${EVID:-/nonexistent}" ]] || exit 0
+          mkdir -p "$EVID/containers"
+          for c in ml-serving-redis ml-serving-rabbitmq; do
+            docker inspect "$c" > /dev/null 2>&1 || continue
+            timeout 60 docker logs --timestamps "$c" > "$EVID/containers/$c.log" 2>&1 || true
+            # Templated fields only: a full `docker inspect` would include env values.
+            docker inspect -f '{{.Name}} status={{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{end}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}}' "$c" >> "$EVID/container-states.txt" 2>&1 || true
+          done
+          df -h > "$EVID/df-after.txt" 2>&1 || true
+          free -m > "$EVID/free-after.txt" 2>&1 || true
+
+      - name: Scan evidence for secrets
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          [[ -d "${EVID:-/nonexistent}" ]] || { echo "No evidence directory."; exit 0; }
+          if [[ ! -f .env ]]; then
+            # Credentials were never generated, so nothing secret can be in the evidence.
+            printf 'SECRET-SCAN\tPASS\tno credentials were generated\n' >> "$EVID/results.tsv"; exit 0
+          fi
+          hits=0
+          while IFS= read -r secret; do
+            [[ -n "$secret" ]] || continue
+            while IFS= read -r file; do
+              # Hex-only secret, so it is safe as a sed pattern. Redact, keep the file.
+              sed -i "s/$secret/[REDACTED]/g" "$file"
+              echo "::warning::Redacted a credential in ${file#"$EVID"/}."
+              hits=1
+            done < <(grep -rlF -- "$secret" "$EVID" || true)
+            if grep -rqF -- "$secret" "$EVID"; then
+              echo "::error::A credential is still present after redaction; deleting the evidence."
+              rm -rf -- "$EVID"; exit 1
+            fi
+          done < <(grep -E '^(REDIS_PASSWORD|RABBITMQ_PASSWORD)=' .env | cut -d= -f2-)
+          if (( hits )); then
+            printf 'SECRET-SCAN\tFAIL\ta credential appeared in the evidence and was redacted before upload\n' >> "$EVID/results.tsv"
+            exit 1
+          fi
+          printf 'SECRET-SCAN\tPASS\tno credential in the evidence\n' >> "$EVID/results.tsv"
+          echo "No credential found in the evidence."
+
+      - name: Upload evidence
+        if: ${{ always() }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-test-suite-${{ github.run_id }}
+          path: ${{ github.workspace }}/artifacts
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Tear down the services and credentials
+        if: ${{ always() }}
+        timeout-minutes: 4
+        run: |
+          timeout --kill-after=10 180 docker compose down -v --remove-orphans --timeout 30 || true
+          rm -f .env
+          left=$(docker ps -a --format '{{.Names}}' | grep -c '^ml-serving-' || true)
+          echo "ml-serving containers left: $left"
+
+      - name: Verdict
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          results="${EVID:-/nonexistent}/results.tsv"
+          {
+            echo "## Full test suite"
+            echo
+            echo "Target commit: \`$TARGET_SHA\` (workflow commit \`$GITHUB_SHA\`)"
+            echo
+            echo "| Check | Result | Detail |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          overall=PASS
+          for check in RESOURCES SERVICES INSTALL TOPOLOGY COLLECT TESTS SECRET-SCAN; do
+            line=""
+            if [[ -f "$results" ]]; then line=$(awk -F'\t' -v c="$check" '$1==c' "$results" | tail -1); fi
+            status=$(cut -f2 <<< "$line"); detail=$(cut -f3 <<< "$line")
+            [[ -n "$status" ]] || { status="NOT RUN"; detail="-"; }
+            if [[ "$check" == TESTS && "$status" == "PASS WITH GAPS" ]]; then
+              if [[ "$overall" == PASS ]]; then overall="PASS WITH GAPS"; fi
+            elif [[ "$status" != PASS ]]; then
+              overall=FAIL
+            fi
+            printf '| %s | %s | %s |\n' "$check" "$status" "${detail//|/\\|}" >> "$GITHUB_STEP_SUMMARY"
+          done
+          if [[ -f "${EVID:-/nonexistent}/skips.tsv" ]]; then
+            {
+              echo; echo "### Skipped tests"; echo
+              echo "| Test | Expected | Reason |"; echo "|---|---|---|"
+              tail -n +2 "$EVID/skips.tsv" | while IFS=$'\t' read -r cls name expected reason; do
+                printf '| `%s::%s` | %s | %s |\n' "$cls" "$name" "$expected" "${reason//|/\\|}"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo -e "\n**Overall: $overall**" >> "$GITHUB_STEP_SUMMARY"
+          echo "Overall: $overall"
+          # Only a full PASS ends green; PASS WITH GAPS is reported, then fails the job.
+          [[ "$overall" == PASS ]] || exit 1
