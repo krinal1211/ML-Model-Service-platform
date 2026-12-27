@@ -11,6 +11,7 @@ test. A subprocess test proves the module imports without torch.
 from __future__ import annotations
 
 from collections.abc import Iterator
+import errno
 import os
 import socket
 import subprocess
@@ -60,6 +61,51 @@ def free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
+
+
+def port_is_free(port: int) -> bool:
+    """Report whether a new listener could serve 127.0.0.1:`port` now (no socket is still listening there).
+
+    Called by the lifecycle tests after a metrics server stops. A served
+    scrape leaves the server's side of that connection in TCP TIME_WAIT on
+    the port, and on Linux a plain bind is refused while it lingers, even
+    though nothing listens any more. So on Linux and macOS the probe sets
+    SO_REUSEADDR, as the metrics server itself does: that ignores TIME_WAIT
+    but still refuses a port with an active listener. On Windows a plain bind
+    already ignores TIME_WAIT and refuses an active listener, while
+    SO_REUSEADDR there would let the probe share a live listener, so it is
+    not set. Returns True when bind and listen succeed, False otherwise.
+    """
+    with socket.socket() as probe:
+        if sys.platform != "win32":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+            probe.listen()
+        except OSError:
+            return False
+        return True
+
+
+def leave_a_served_connection_behind() -> int:
+    """Serve and close one connection on a fresh listener, as the metrics server does, then close the listener.
+
+    Called by the port-probe regression tests. The listener sets
+    SO_REUSEADDR like the metrics server; its side closes the accepted
+    connection first (as the WSGI server does after each response), which
+    leaves that side lingering in FIN_WAIT/TIME_WAIT on the port. Returns
+    the port, on which nothing is listening any more.
+    """
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+            served, _ = listener.accept()
+            served.close()  # the server closes first
+            assert client.recv(1) == b""  # the client sees the close, then closes too
+    return port
 
 
 def metrics_server_threads() -> list[threading.Thread]:
@@ -245,7 +291,9 @@ def test_server_serves_the_default_registry_and_stops_cleanly() -> None:
     """Verify a started server exposes the application metrics and is gone after stopping.
 
     Called by pytest with a free local port. Checks the HTTP response, the
-    background thread and that the port is free again after the stop.
+    background thread, that the probe sees the running server as busy, and
+    that no listener holds the port after the stop (the scrape's lingering
+    TIME_WAIT connection does not count; see `port_is_free`).
     """
     port = free_port()
     before = len(metrics_server_threads())
@@ -255,12 +303,45 @@ def test_server_serves_the_default_registry_and_stops_cleanly() -> None:
     assert "# TYPE ml_batch_size histogram" in body
     assert "# TYPE ml_job_deliveries_total counter" in body
     assert len(metrics_server_threads()) == before + 1
+    assert not port_is_free(port)  # the probe detects the live listener
 
     metrics.stop_metrics_server()
 
     assert len(metrics_server_threads()) == before
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", port))  # raises if the port were still held
+    assert port_is_free(port)
+
+
+def test_port_probe_ignores_a_served_connection_but_not_a_listener() -> None:
+    """Verify `port_is_free` is True after a served connection closed, and False while a listener is active.
+
+    Called by pytest. Guards the lifecycle tests' probe in both directions:
+    it must not mistake the TIME_WAIT left by a scrape for a running server,
+    and it must still detect a server that is listening.
+    """
+    port = leave_a_served_connection_behind()
+    assert port_is_free(port)
+
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen()
+        assert not port_is_free(port)
+    assert port_is_free(port)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux bind semantics")
+def test_plain_bind_is_refused_on_linux_after_a_served_connection() -> None:
+    """Document the cause of the old Linux failure: a plain bind is refused while a served connection lingers.
+
+    Called by pytest on Linux only. Nothing listens on the port any more, yet
+    a bind without SO_REUSEADDR fails with EADDRINUSE, which is why the
+    lifecycle tests use `port_is_free` instead.
+    """
+    port = leave_a_served_connection_behind()
+    with socket.socket() as probe, pytest.raises(OSError) as raised:
+        probe.bind(("127.0.0.1", port))
+    assert raised.value.errno == errno.EADDRINUSE
+    assert port_is_free(port)
 
 
 def test_repeated_start_on_the_same_address_starts_no_second_server() -> None:

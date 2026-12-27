@@ -841,10 +841,22 @@ def scrape_metrics(port: int) -> str:
 
 
 def port_is_free(port: int) -> bool:
-    """Report whether a plain listener can bind 127.0.0.1:`port` (i.e. the metrics server let it go)."""
+    """Report whether a new listener could serve 127.0.0.1:`port` now, i.e. the metrics server let it go.
+
+    A served scrape leaves a TCP TIME_WAIT connection on the port, and on
+    Linux a plain bind is refused while it lingers although nothing listens.
+    So outside Windows the probe sets SO_REUSEADDR, as the metrics server
+    does: that ignores TIME_WAIT but still refuses an active listener. On
+    Windows a plain bind already behaves that way (SO_REUSEADDR there would
+    let it share a live listener). Same probe as in tests/test_metrics.py,
+    which also tests the probe itself.
+    """
     with socket.socket() as probe:
+        if sys.platform != "win32":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind(("127.0.0.1", port))
+            probe.listen()
         except OSError:
             return False
         return True

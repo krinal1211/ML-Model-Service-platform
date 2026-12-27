@@ -165,8 +165,15 @@ jobs:
           reasons = []
 
           def junit_key(nodeid):
-              """Map a pytest node ID to the (classname, name) pair the JUnit report uses."""
-              parts = nodeid.split("::")
+              """Map a pytest node ID to the (classname, name) pair the JUnit report uses.
+
+              Same rule as pytest's junitxml: only the part before the first "["
+              is split on "::", so a parameter ID such as "[::1:50051]" stays
+              whole in the test name.
+              """
+              address, bracket, params = nodeid.partition("[")
+              parts = address.split("::")
+              parts[-1] += bracket + params
               path = parts[0][:-3] if parts[0].endswith(".py") else parts[0]
               return (".".join([path.replace("/", ".")] + parts[1:-1]), parts[-1])
 
