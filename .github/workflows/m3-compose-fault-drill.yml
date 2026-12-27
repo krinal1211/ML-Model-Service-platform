@@ -457,6 +457,21 @@ jobs:
           fi
           echo "$killed" > "$WORK/phase1.killed"
           if [[ "$killed" == "$WORKER1" ]]; then killed_addr="inference-worker:50051"; else killed_addr="inference-worker-2:50051"; fi
+          # The real moment of death lies between t_kill (taken just BEFORE
+          # `docker kill`) and Docker's recorded exit time t_dead. Run #3 showed
+          # calls starting in that gap, so mid-call is judged against t_dead.
+          # An invalid t_dead is reported (INCONCLUSIVE after the FAIL checks),
+          # never replaced by a guess.
+          t_dead=""
+          if timeout 30 docker wait "$killed" > /dev/null 2>&1; then
+            t_dead=$(docker inspect -f '{{.State.FinishedAt}}' "$killed" 2>/dev/null || true)
+          else
+            log "docker wait for $killed did not return within 30 s"
+          fi
+          if [[ ! "$t_dead" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ || "$t_dead" == 0001-* ]]; then
+            t_dead="-"
+          fi
+          echo "t_kill=$t_kill t_dead=$t_dead" | tee "$EVID/p1-kill-times.txt"
 
           if ! wait_until 300 5 "all 120 phase-1 jobs finished" all_terminal "$P1"; then
             job_states "$P1" | sort | uniq -c
@@ -467,12 +482,12 @@ jobs:
           docker logs --timestamps --since "$P1_START" "$S1" > "$EVID/p1-scheduler-1.log" 2>&1
           docker logs --timestamps --since "$P1_START" "$S2" > "$EVID/p1-scheduler-2.log" 2>&1
 
-          analysis=$(python3 - "$killed_addr" "$t_kill" "$EVID/p1-scheduler-1.log" "$EVID/p1-scheduler-2.log" <<'PY'
+          analysis=$(python3 - "$killed_addr" "$t_kill" "$t_dead" "$EVID/p1-scheduler-1.log" "$EVID/p1-scheduler-2.log" <<'PY'
           import re
           import sys
           from datetime import datetime, timezone
 
-          addr, t_kill, files = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
+          addr, t_kill, dead_stamp, files = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4:]
           start_re = re.compile(r"Job (\S+): attempt (\d+)/\d+ started\.")
           over_re = re.compile(r"Job (\S+): worker (\S+) failed \((\w+)\); failing over to worker (\S+)\.")
 
@@ -484,6 +499,10 @@ jobs:
               return base + (float("0." + frac) if frac else 0.0)
 
 
+          # t_dead is valid only if Docker reported it and it lies within the
+          # bounded 30 s wait after t_kill; otherwise no failover counts as mid-call.
+          t_dead = None if dead_stamp == "-" else ts(dead_stamp)
+          dead_ok = t_dead is not None and t_kill <= t_dead <= t_kill + 30
           mid_call = window = other = 0
           for path in files:
               last_start = {}
@@ -494,22 +513,24 @@ jobs:
                       job, failed, error = m.group(1), m.group(2), m.group(3)
                       if failed != addr or error != "WorkerUnavailableError":
                           other += 1
-                      elif job in last_start and last_start[job] < t_kill <= ts(line):
+                      elif dead_ok and job in last_start and last_start[job] < t_dead and ts(line) >= t_kill:
                           mid_call += 1
                       else:
                           window += 1
-          print(f"{mid_call} {window} {other}")
+          print(f"{mid_call} {window} {other} {'yes' if dead_ok else 'no'}")
           PY
           )
-          read -r mid_call window_failovers other_failovers <<< "$analysis"
+          read -r mid_call window_failovers other_failovers dead_ok <<< "$analysis"
           n=$(wc -l < "$P1"); completed=$(count_status "$P1" COMPLETED); failed=$(count_status "$P1" FAILED)
           retried=$(job_states "$P1" | awk -F'\t' '$2 != 1' | wc -l)
           dlq=$(queue_field "$DLQ" 2); images=$(images_left)
           state=$(docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}' "$killed")
-          detail="submitted=$n completed=$completed failed=$failed attempts>1=$retried; failovers from $killed_addr: mid-call=$mid_call, after-kill=$window_failovers; other=$other_failovers; dlq=$dlq images=$images; killed $killed ($state); 429s=$(cat "$P1.429")"
+          detail="submitted=$n completed=$completed failed=$failed attempts>1=$retried; failovers from $killed_addr: mid-call=$mid_call, after-kill=$window_failovers; other=$other_failovers; dlq=$dlq images=$images; killed $killed ($state); t_kill=$t_kill t_dead=$t_dead; 429s=$(cat "$P1.429")"
           echo "$detail" | tee "$EVID/p1-result.txt"
           if [[ "$completed" != "$n" || "$failed" != 0 || "$dlq" != 0 || "$images" != 0 ]] || ! queues_idle; then
             result PHASE1 FAIL "$detail"; exit 1
+          elif [[ "$dead_ok" != yes ]]; then
+            result PHASE1 INCONCLUSIVE "no valid Docker exit time for $killed, so mid-call cannot be judged; $detail"; exit 1
           elif (( mid_call < 1 )); then
             result PHASE1 INCONCLUSIVE "no failover of a call that was running at the kill; $detail"; exit 1
           fi
