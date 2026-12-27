@@ -1,0 +1,1637 @@
+# M6 benchmark suite on a GitHub-hosted runner (manual only).
+#
+# Builds the `core` and `ml` images from one pinned commit and measures:
+#   S1  gRPC dynamic batching: one standalone worker restarted with
+#       DYNAMIC_BATCH_MAX_SIZE 1, 4, 8 and 16; M6b, concurrency 16, 3 runs each
+#   S2  sustained jobs: full Compose stack, 4 schedulers, limiter raised for the
+#       benchmark (still enabled); M6a jobs mode at 2, 4 and 8 jobs/s, 60 s each
+#   S4  synchronous HTTP baseline: M6a predict mode, concurrency 1, 2 and 4
+#       (the API's own unbatched model, not the gRPC batching of S1)
+#   S3  rate-limiter burst: default limiter restored; 30 jobs in 1 s, then a
+#       short recovery run
+# M6c samples Docker and process CPU/memory in the background of every run
+# and is stopped with its stop file; every load generator runs in the
+# foreground under `timeout --signal=INT`, so a time-out still saves evidence.
+#
+# Time budget: every wait has a timeout set from `env`, so the analysis script
+# computes the worst case of each unit of work (`m6_analyze.py budget`). A unit
+# starts only when its worst case ends before its step's timeout and before
+# the job's scenario deadline: 55 min less the timeouts of the always() steps
+# (evidence, teardown, summary, secret scan, upload, verdict). The setup steps'
+# timeouts add up to that deadline, so cleanup always has its full time. A
+# unit that does not fit is skipped and recorded; the run is then not a PASS.
+#
+# Safety:
+# - Only `workflow_dispatch`, and the job runs only when the confirmation
+#   input is typed exactly. No push, pull_request or schedule trigger.
+# - GitHub-hosted ubuntu-24.04, read-only token, one run at a time, bounded
+#   job, step, load and polling timeouts.
+# - Fresh random credentials per run, masked, never printed or uploaded; the
+#   evidence is scanned for them before upload.
+# - Actions pinned to full commit SHAs (the ones the M3 drill uses); Redis and
+#   RabbitMQ pulled by digest and re-tagged to the tags Compose expects; the
+#   Python base image is pulled once and the build uses its recorded digest.
+# - Nothing in the repository is changed: the benchmark-only limiter override
+#   is a file generated in $RUNNER_TEMP.
+
+name: M6 benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type RUN-M6-BENCHMARK to start (uses about 30-45 runner minutes)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m6-benchmark
+  cancel-in-progress: false
+
+env:
+  # The application source under test (main with M6a, M6b and M6c) and the
+  # commits it must contain.
+  TARGET_SHA: ecc3eee07348b938fe448940ceef28cc2d0b55e8
+  REQUIRED_SHAS: >-
+    5551bc9bd035005f792b9f6fa8dd46a1efd0a4b6
+    02892f37b91f3f1686579d415408686064024b29
+    b5ebe1859caa35630a2efd4873327a56ce5e6399
+    dae5a3435d57314416e2e03db15ed24d8fde3a41
+    910d60ae585cfd79461723144ab5a960d4ee3913
+  # Broker images by digest (the same digests as the M3 drill).
+  RABBITMQ_DIGEST: sha256:55a4d0c7057da93a9888eaba861745a673c863b6fd161e2bb01f0de4802c1df5
+  RABBITMQ_VERSION: "4.4.2"
+  REDIS_DIGEST: sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+  REDIS_VERSION: "7.4.12"
+  # Resource gate (checked before any build). NO-GO below these values.
+  MIN_CPUS: "4"
+  MIN_MEM_TOTAL_GIB: "7"
+  MIN_MEM_AVAILABLE_GIB: "5"
+  MIN_FREE_DISK_GIB: "10"
+  MIN_FREE_DISK_AFTER_BUILD_GIB: "3"
+  # S1: M6b settings (its defaults) and the worker's batch window.
+  BATCH_SIZES: "1 4 8 16"
+  BATCH_MAX_WAIT_MS: "10"
+  M6B_CONCURRENCY: "16"
+  M6B_REQUESTS: "256"
+  M6B_WARMUP: "32"
+  M6B_REPEATS: "3"
+  # S2: sustained jobs.
+  S2_RATES: "2 4 8"
+  S2_WARMUP_S: "10"
+  S2_DURATION_S: "60"
+  S2_MAX_IN_FLIGHT: "64"
+  S2_POLL_INTERVAL_S: "0.5"
+  SCHEDULERS: "4"
+  # Benchmark-only limiter (S2 and S4): still enabled, high enough not to bind.
+  BENCH_RATE_LIMIT_CAPACITY: "1000"
+  BENCH_RATE_LIMIT_REFILL: "100"
+  # Compose's defaults restored for S3 (from app/core/config.py).
+  DEFAULT_RATE_LIMIT: "True 10 2"
+  # S3: burst of 30 job submissions in 1 s, then 3 jobs at 1/s.
+  S3_BURST_RATE: "30"
+  S3_BURST_DURATION_S: "1"
+  S3_RECOVERY_DURATION_S: "3"
+  S3_REFILL_WAIT_S: "6"
+  # S4: synchronous predictions.
+  S4_CONCURRENCY: "1 2 4"
+  S4_WARMUP_S: "5"
+  S4_DURATION_S: "30"
+  # Bounds of every wait (seconds), used by the time budget. M6a: each POST
+  # (and predict call) ends within REQUEST_TIMEOUT_S, each job's polling within
+  # POLL_TIMEOUT_S; a job still unfinished after that is a client failure.
+  # After a jobs run, the queues get DRAIN_TIMEOUT_S more to finish its jobs.
+  REQUEST_TIMEOUT_S: "15"
+  POLL_TIMEOUT_S: "60"
+  DRAIN_TIMEOUT_S: "120"
+  LOAD_START_MARGIN_S: "20"
+  KILL_AFTER_S: "15"
+  SAMPLER_STOP_WAIT_S: "30"
+  WORKER_READY_TIMEOUT_S: "150"
+  M6B_LIMIT_S: "180"
+  STACK_UP_TIMEOUT_S: "420"
+  STACK_READY_WAIT_S: "90"
+  API_RESTART_TIMEOUT_S: "180"
+  # Caps of the helper commands inside a budgeted unit: every docker exec,
+  # inspect, logs, stats, run, rm and ps, redis-cli, rabbitmqctl and compose
+  # config/ps call runs under `hcap` (HELPER_TIMEOUT_S), every analysis call
+  # (`py`) under PY_TIMEOUT_S. GNU timeout only sends SIGTERM at the limit and
+  # then waits, so each also gets --kill-after=HELPER_KILL_AFTER_S: SIGKILL ends
+  # a child that ignores SIGTERM. The budget counts each call at cap + grace.
+  HELPER_TIMEOUT_S: "10"
+  PY_TIMEOUT_S: "10"
+  HELPER_KILL_AFTER_S: "5"
+  # Job budget: JOB_TIMEOUT_MIN must equal the job's timeout-minutes and
+  # CLEANUP_RESERVE_MIN the sum of the always() steps' timeout-minutes.
+  JOB_TIMEOUT_MIN: "55"
+  CLEANUP_RESERVE_MIN: "12"
+  JOB_SAFETY_S: "60"
+  STEP_MARGIN_S: "30"
+  # M6c sampling. Evidence quality: a sampler target may miss at most this
+  # fraction of its samples, and at most this fraction of ticks may be
+  # skipped, before the resource evidence is called incomplete.
+  SAMPLE_INTERVAL_S: "3"
+  MAX_MISSING_FRACTION: "0.10"
+  MAX_SKIPPED_FRACTION: "0.10"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_NO_CACHE_DIR: "1"
+
+jobs:
+  benchmark:
+    if: ${{ inputs.confirm == 'RUN-M6-BENCHMARK' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Prepare work directories
+        timeout-minutes: 1
+        run: |
+          WORK="$RUNNER_TEMP/m6bench"
+          mkdir -p "$WORK/evidence"/{s1,s2,s3,s4,resources,analysis}
+          {
+            echo "JOB_START=$(date +%s)"
+            echo "WORK=$WORK"
+            echo "EVID=$WORK/evidence"
+            echo "LIB=$WORK/lib.sh"
+            echo "PY=$WORK/m6_analyze.py"
+            echo "VENV=$WORK/venv"
+          } >> "$GITHUB_ENV"
+
+      - name: Check out the target commit
+        timeout-minutes: 3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Write the helper library and the analysis script
+        timeout-minutes: 1
+        run: |
+          cat > "$LIB" <<'LIBEOF'
+          # Helpers shared by the benchmark steps (sourced; never committed).
+          DC=(docker compose --profile app)
+          DC_BENCH=(docker compose -f docker-compose.yml -f "$WORK/compose-ratelimit-override.yml" --profile app)
+          MAIN=ml.jobs.image_classification
+          DLQ=ml.jobs.dead
+          D5=ml.jobs.delay.5000ms
+          D15=ml.jobs.delay.15000ms
+          API=ml-serving-api-1
+          WORKER=ml-serving-inference-worker-1
+          BATCH_WORKER=ml-serving-m6-batch-worker
+
+          log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+
+          # wait_until TIMEOUT_S INTERVAL_S DESCRIPTION COMMAND... (bounded; returns 1 on timeout)
+          wait_until() {
+            local timeout=$1 interval=$2 what=$3; shift 3
+            local deadline=$(( $(date +%s) + timeout ))
+            until "$@"; do
+              if (( $(date +%s) >= deadline )); then log "TIMEOUT after ${timeout}s: $what"; return 1; fi
+              sleep "$interval"
+            done
+            log "OK: $what"
+          }
+
+          # result CHECK STATUS DETAIL (STATUS: PASS, FAIL, INCONCLUSIVE, NO-GO)
+          result() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$EVID/results.tsv"; log "RESULT $1: $2 - $3"; }
+          py() { timeout --kill-after="$HELPER_KILL_AFTER_S" "$PY_TIMEOUT_S" "$VENV/bin/python" "$PY" "$@"; }
+          # hcap COMMAND...: a helper command, SIGTERM after HELPER_TIMEOUT_S and SIGKILL
+          # HELPER_KILL_AFTER_S later, so it ends within their sum even if it ignores SIGTERM.
+          hcap() { timeout --kill-after="$HELPER_KILL_AFTER_S" "$HELPER_TIMEOUT_S" "$@"; }
+
+          # Redis DB 0 inside the Redis container; it authenticates with its own
+          # REDISCLI_AUTH, so no password is passed or printed here.
+          # Helper commands are capped with `hcap`, so none can hang a step.
+          rcli() { hcap docker exec ml-serving-redis redis-cli "$@"; }
+          queues() { hcap docker exec ml-serving-rabbitmq rabbitmqctl -q list_queues name messages_ready messages_unacknowledged consumers; }
+          # queue_field QUEUE COLUMN (2 ready, 3 unacked, 4 consumers) -> value or "missing"
+          queue_field() { queues | awk -F'\t' -v q="$1" -v c="$2" '$1==q {print $c; f=1} END {if (!f) print "missing"}'; }
+          queues_idle() {
+            queues | awk -F'\t' -v a="$MAIN" -v b="$D5" -v c="$D15" '
+              $1==a || $1==b || $1==c { seen++; if ($2 != 0 || $3 != 0) bad=1 }
+              END { exit (seen == 3 && !bad) ? 0 : 1 }'
+          }
+          # Registry records that are active, have capacity and a heartbeat at most
+          # 10 s old by Redis TIME (the HEALTHY rule of the worker registry). Three
+          # capped calls whatever the number of keys: TIME, SCAN, and one pipelined
+          # HMGET per worker:* hash (app/services/worker_registry.py), 3 lines each.
+          # Without a valid Redis TIME it prints "invalid", never a count.
+          healthy_workers() {
+            local t now_ms count=0 keys cap state hb
+            read -r -a t < <(rcli TIME | paste -sd' ') || true
+            [[ "${t[0]:-}" =~ ^[0-9]+$ && "${t[1]:-}" =~ ^[0-9]+$ ]] || { echo invalid; return 0; }
+            now_ms=$(( t[0] * 1000 + t[1] / 1000 ))
+            keys=$({ rcli --scan --pattern 'worker:*' || true; } | { grep -E '^worker:' || true; })
+            if [[ -n "$keys" ]]; then
+              while IFS='|' read -r cap state hb; do
+                if [[ "$cap" =~ ^[0-9]+$ && "$hb" =~ ^[0-9]+$ && "$state" == active ]] && (( cap > 0 && now_ms - hb <= 10000 )); then
+                  count=$((count + 1))
+                fi
+              done < <(sed 's/.*/HMGET & capacity state last_heartbeat_ms/' <<< "$keys" \
+                | hcap docker exec -i ml-serving-redis redis-cli | paste -d'|' - - -)
+            fi
+            echo "$count"
+          }
+          # Every job hash key (job:<uuid>), sorted.
+          job_keys() { { rcli --scan --pattern 'job:*' || true; } | { grep -E '^job:[0-9a-f-]{36}$' || true; } | sort; }
+          # job_states IDFILE -> "STATUS<TAB>ATTEMPTS" per job, in file order.
+          job_states() { sed 's/.*/HMGET job:& status attempts/' "$1" | hcap docker exec -i ml-serving-redis redis-cli | paste - -; }
+          all_terminal() {
+            local n done_n
+            n=$(wc -l < "$1")
+            done_n=$(job_states "$1" | awk -F'\t' '$1=="COMPLETED" || $1=="FAILED"' | wc -l)
+            [[ "$done_n" -eq "$n" ]]
+          }
+          # The container's IP on its (only) network; templated field, no env values.
+          cip() { hcap docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$1" | awk '{print $1}'; }
+          has_process_metrics() { curl -fsS --max-time 3 "$1" | grep -q '^process_resident_memory_bytes '; }
+          # api_limiter -> "enabled capacity refill" as the API container's settings read them.
+          api_limiter() { hcap docker exec "$API" python -c "from app.core.config import settings as s; print(s.rate_limit_enabled, s.rate_limit_capacity, s.rate_limit_refill_per_second)"; }
+
+          # sampler_start NAME MAX_SECONDS TARGET_ARGS...: M6c in the background.
+          # Background jobs ignore SIGINT here, so it is stopped with its stop file.
+          sampler_start() {
+            local name=$1 max=$2; shift 2
+            rm -f "$WORK/stop-$name"
+            "$VENV/bin/python" scripts/sample_resources.py --duration "$max" --interval "$SAMPLE_INTERVAL_S" \
+              --stop-file "$WORK/stop-$name" --csv "$EVID/resources/$name.csv" --json "$EVID/resources/$name.json" \
+              "$@" > "$EVID/resources/$name.log" 2>&1 &
+            echo "$name $!" >> "$WORK/sampler-pids"
+            log "sampler $name started (pid $!)"
+          }
+          # sampler_stop NAME: stop file, bounded wait, then TERM/KILL; records the exit code.
+          sampler_stop() {
+            local name=$1 pid rc=0
+            pid=$(awk -v n="$name" '$1==n {p=$2} END {print p}' "$WORK/sampler-pids")
+            touch "$WORK/stop-$name"
+            for _ in $(seq 1 $(( SAMPLER_STOP_WAIT_S * 2 ))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+            if kill -0 "$pid" 2>/dev/null; then
+              log "sampler $name did not stop within ${SAMPLER_STOP_WAIT_S} s; sending SIGTERM"
+              kill -TERM "$pid" 2>/dev/null || true; sleep 5; kill -KILL "$pid" 2>/dev/null || true
+            fi
+            wait "$pid" || rc=$?
+            printf '%s\t%s\n' "$name" "$rc" >> "$EVID/resources/samplers.tsv"
+            log "sampler $name exit $rc"
+          }
+          record_exit() { printf '%s\t%s\n' "$1" "$2" >> "$EVID/exit-codes.tsv"; }
+          # run_load NAME TIMEOUT_S DIR ARGS...: M6a in the foreground; SIGINT on time-out saves evidence.
+          # Every run uses REQUEST_TIMEOUT_S, which the time budget assumes.
+          run_load() {
+            local name=$1 limit=$2 dir=$3 rc=0; shift 3
+            log "load $name: scripts/load_test.py $* (limit ${limit}s)"
+            timeout --signal=INT --kill-after="$KILL_AFTER_S" "$limit" "$VENV/bin/python" scripts/load_test.py "$@" \
+              --request-timeout "$REQUEST_TIMEOUT_S" \
+              --csv "$dir/$name.csv" --json "$dir/$name.json" > "$dir/$name.log" 2>&1 || rc=$?
+            record_exit "$name" "$rc"
+            log "load $name exit $rc"; tail -n 8 "$dir/$name.log" || true
+          }
+          # account_jobs DIR NAME: the jobs this run created on the server (job keys new since
+          # DIR/NAME.keys-before) and every job the client saw, drained, then their final states.
+          # NAME.drain.txt says whether the drain finished and whether the queues were idle
+          # at the end: an unfinished job with idle queues is lost, with busy queues pending.
+          account_jobs() {
+            local dir=$1 name=$2 drained_ok=0 idle=0
+            job_keys > "$dir/$name.keys-after"
+            comm -13 "$dir/$name.keys-before" "$dir/$name.keys-after" | sed 's/^job://' > "$dir/$name.server-jobs.txt"
+            { py job-ids "$dir/$name.csv"; cat "$dir/$name.server-jobs.txt"; } | sort -u > "$dir/$name.ids"
+            drained() { queues_idle && all_terminal "$dir/$name.ids"; }
+            if wait_until "$DRAIN_TIMEOUT_S" 5 "$name: queues idle and every job finished" drained; then drained_ok=1; fi
+            paste "$dir/$name.ids" <(job_states "$dir/$name.ids") > "$dir/$name.states.tsv"
+            queues > "$dir/$name.queues-after.tsv" || true
+            if queues_idle; then idle=1; fi
+            printf 'drained=%s queues_idle=%s\n' "$drained_ok" "$idle" > "$dir/$name.drain.txt"
+          }
+          # skip_unit NAME REASON: record a unit of work that was not started.
+          skip_unit() { printf '%s\t%s\n' "$1" "$2" >> "$EVID/skipped.tsv"; log "SKIP $1: $2"; }
+          # step_begin TIMEOUT_MIN: this step's deadline, from its timeout-minutes (the
+          # scenario analysis after the last unit runs inside STEP_MARGIN_S).
+          step_begin() { STEP_DEADLINE=$(( $(date +%s) + $1 * 60 - STEP_MARGIN_S )); }
+          # admit KIND NAME: start unit NAME only if its worst case (m6_analyze.py budget KIND)
+          # ends before this step's deadline and before the job's scenario deadline, which
+          # keeps CLEANUP_RESERVE_MIN for the always() steps. Sets UNIT_LIMIT (the unit's
+          # run limit in seconds); otherwise records NAME as skipped and returns 1.
+          admit() {
+            local kind=$1 name=$2 worst="" limit="" now job_deadline
+            read -r worst limit < <(py budget "$kind") || true
+            if [[ ! "$worst" =~ ^[0-9]+$ || ! "$limit" =~ ^[0-9]+$ ]]; then
+              skip_unit "$name" "no time budget for $kind"; return 1
+            fi
+            now=$(date +%s)
+            job_deadline=$(( JOB_START + (JOB_TIMEOUT_MIN - CLEANUP_RESERVE_MIN) * 60 - JOB_SAFETY_S ))
+            if (( now + worst > STEP_DEADLINE || now + worst + STEP_MARGIN_S > job_deadline )); then
+              skip_unit "$name" "worst case ${worst}s; $(( STEP_DEADLINE - now ))s left in the step, $(( job_deadline - now ))s before the cleanup reserve"
+              return 1
+            fi
+            UNIT_LIMIT=$limit
+            log "admit $name: worst case ${worst}s, run limit ${limit}s"
+          }
+          LIBEOF
+
+          cat > "$PY" <<'PYEOF'
+          """Analysis for the M6 benchmark workflow (written at run time, never committed).
+
+          Each subcommand reads evidence under $EVID and appends its verdicts to
+          $EVID/results.tsv as "CHECK<TAB>STATUS<TAB>DETAIL"; per-run details go to
+          $EVID/analysis/<name>.json. Only the standard library is used, except
+          `docker-stats`, which imports the M6c sampler's own parser.
+          """
+          import csv
+          import json
+          import math
+          import os
+          import statistics
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
+          EVID = Path(os.environ["EVID"])
+          ANALYSIS = EVID / "analysis"
+          TERMINAL = ("COMPLETED", "FAILED")
+          MIB = 1024 * 1024
+
+
+          def env_list(name):
+              """Return a space-separated workflow setting as a list of strings."""
+              return os.environ[name].split()
+
+
+          def result(check, status, detail):
+              """Append one verdict line to results.tsv and print it."""
+              detail = " ".join(str(detail).split())
+              with open(EVID / "results.tsv", "a", encoding="utf-8") as handle:
+                  handle.write(f"{check}\t{status}\t{detail}\n")
+              print(f"RESULT {check}: {status} - {detail}")
+
+
+          def load_json(path):
+              """Return (parsed JSON, "") or (None, reason)."""
+              try:
+                  return json.loads(Path(path).read_text(encoding="utf-8")), ""
+              except (OSError, ValueError) as exc:
+                  return None, f"{Path(path).name} missing or unreadable ({type(exc).__name__})"
+
+
+          def read_csv(path):
+              """Return the CSV rows as dictionaries, or None when the file is missing or unreadable."""
+              try:
+                  with open(path, encoding="utf-8", newline="") as handle:
+                      return list(csv.DictReader(handle))
+              except (OSError, csv.Error):
+                  return None
+
+
+          def read_lines(path):
+              """Return the non-empty lines of a text file, or None when it is missing."""
+              try:
+                  return [line for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+              except OSError:
+                  return None
+
+
+          def exit_code(name):
+              """Return the last recorded exit code of a load or benchmark run, or None."""
+              code = None
+              for line in read_lines(EVID / "exit-codes.tsv") or []:
+                  key, _, value = line.partition("\t")
+                  if key == name and value.strip().lstrip("-").isdigit():
+                      code = int(value)
+              return code
+
+
+          def save(name, record):
+              """Write one analysis record as JSON."""
+              ANALYSIS.mkdir(exist_ok=True)
+              (ANALYSIS / f"{name}.json").write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
+
+
+          def analysis(name):
+              """Return a saved analysis record, or None."""
+              return load_json(ANALYSIS / f"{name}.json")[0]
+
+
+          def median(values):
+              """Median of the values that are not None, or None."""
+              present = [v for v in values if v is not None]
+              return statistics.median(present) if present else None
+
+
+          def fmt(value, pattern="{:.1f}"):
+              """Format a number for the Markdown tables ("-" when missing)."""
+              return "-" if value is None else pattern.format(value)
+
+
+          def skipped():
+              """Units the time budget did not start: {name: reason} from skipped.tsv."""
+              out = {}
+              for line in read_lines(EVID / "skipped.tsv") or []:
+                  name, _, reason = line.partition("\t")
+                  out[name] = reason
+              return out
+
+
+          def failed_outcomes(record):
+              """Non-ok outcomes of every request of a run (warm-up included): {outcome: count}."""
+              outcomes = (record.get("all_phases") or {}).get("outcomes") or {}
+              return {k: v for k, v in sorted(outcomes.items()) if k != "ok" and v}
+
+
+          def all_requests_succeeded(record):
+              """Reasons why not every request of an M6a run succeeded (empty list: all did).
+
+              A request succeeds only with outcome `ok`: a predict call answered 200, or a
+              job the client saw COMPLETED within its poll timeout. Timeouts, failed jobs,
+              transport errors, bad responses, dropped arrivals and every HTTP error count
+              as failures, in the warm-up as well as in the measured window.
+              """
+              reasons = []
+              failed = failed_outcomes(record)
+              if failed:
+                  reasons.append("failed requests " + ", ".join(f"{k} {v}" for k, v in failed.items()))
+              req, errors = record.get("requests") or {}, record.get("errors") or {}
+              if not req.get("measured") or req.get("succeeded") != req.get("measured") or errors.get("total") != 0:
+                  reasons.append(f"{req.get('succeeded')}/{req.get('measured')} measured requests succeeded")
+              return reasons
+
+
+          def job_integrity(record):
+              """Server-side accounting of a jobs-mode run: (failures, pending notes).
+
+              Failures: an invalid run, FAILED jobs, or lost jobs (unfinished although the
+              queues were idle, or without a server record). Pending: jobs still queued or
+              processing at the drain deadline while the queues were busy; not lost, but the
+              run is not complete either.
+              """
+              jobs = record.get("jobs") or {}
+              failures = list(record.get("problems") or [])
+              if not jobs and not failures:
+                  failures.append("no job accounting")
+              final = jobs.get("final_status") or {}
+              if final.get("FAILED"):
+                  failures.append(f"{final['FAILED']} job(s) FAILED")
+              if jobs.get("lost"):
+                  failures.append(f"{jobs['lost']} job(s) lost (e.g. {', '.join(jobs.get('lost_examples') or [])})")
+              pending = []
+              if jobs.get("pending_at_drain_deadline"):
+                  pending.append(f"{jobs['pending_at_drain_deadline']} job(s) still queued at the drain deadline")
+              return failures, pending
+
+
+          def cmd_docker_stats(raw, container):
+              """Check real `docker stats` JSON output with the M6c parser before its data is trusted."""
+              sys.path.insert(0, str(Path.cwd() / "scripts"))
+              import sample_resources as sr
+
+              text = Path(raw).read_text(encoding="utf-8") if Path(raw).exists() else ""
+              entries, problems = sr.parse_docker_output(text)
+              entry = sr.find_entry(entries, container)
+              if entry is None:
+                  return result("DOCKER-STATS", "FAIL", f"{container} not in the output; {'; '.join(problems) or 'no entries'}")
+              missing = sorted({"CPUPerc", "MemUsage", "MemPerc", "Name", "ID", "PIDs", "Container"} - set(entry))
+              status, values, detail = sr.docker_reading(entry)
+              if missing or status != "ok":
+                  return result("DOCKER-STATS", "FAIL", f"missing fields {missing}; M6c parser status {status} {detail}")
+              result("DOCKER-STATS", "PASS", f"real docker stats JSON parsed by the M6c parser; fields {sorted(entry)}; "
+                                             f"CPU {values['cpu_percent']}%, memory {values['memory_bytes'] / MIB:.1f} MiB "
+                                             f"of {values['memory_limit_bytes'] / MIB:.0f} MiB")
+
+
+          def cmd_job_ids(path):
+              """Print the job IDs the client saw accepted (202) in an M6a jobs-mode CSV."""
+              for row in read_csv(path) or []:
+                  if row.get("job_id"):
+                      print(row["job_id"])
+
+
+          def cmd_m6a(directory, name, kind, value):
+              """Check one M6a run: valid files, consistent counts and, in jobs mode, every job accounted for."""
+              base = EVID / directory
+              problems = []
+              record = {"name": name, "kind": kind, "value": float(value), "exit_code": exit_code(name),
+                        "problems": problems}
+              if record["exit_code"] not in (0, 1):
+                  problems.append(f"load generator exit code {record['exit_code']} (0 or 1 expected)")
+              summary, error = load_json(base / f"{name}.json")
+              rows = read_csv(base / f"{name}.csv")
+              if summary is None:
+                  problems.append(error)
+                  save(name, record)
+                  return print(f"{name}: {'; '.join(problems)}")
+              if rows is None:
+                  problems.append("CSV missing or unreadable")
+              if summary.get("interrupted") is not False:
+                  problems.append("the run was interrupted")
+              cfg = summary.get("config", {})
+              mode = "predict" if kind == "predict" else "jobs"
+              key, want = ("concurrency", int(float(value))) if mode == "predict" else ("rate_per_s", float(value))
+              if cfg.get("mode") != mode or cfg.get(key) != want:
+                  problems.append(f"config mode={cfg.get('mode')} {key}={cfg.get(key)}, expected {mode} {want}")
+              req, outcomes, errors = summary["requests"], summary["outcomes"], summary["errors"]
+              if rows is not None and len(rows) != req["total"]:
+                  problems.append(f"CSV has {len(rows)} rows, JSON requests.total is {req['total']}")
+              if sum(outcomes.values()) != req["measured"]:
+                  problems.append("outcomes do not add up to the measured requests")
+              parts = errors["http_429"] + errors["http_5xx"] + errors["timeouts"] + errors["failed_jobs"] + errors["other"]
+              if errors["total"] != req["measured"] - req["succeeded"] or parts != errors["total"]:
+                  problems.append("error counts do not add up")
+              every = Counter(r["outcome"] for r in rows or [])
+              record.update(requests=req, outcomes=outcomes, errors=errors, throughput=summary["throughput"],
+                            all_phases={"rows": len(rows or []), "outcomes": dict(every),
+                                        "not_ok": sum(v for k, v in every.items() if k != "ok"),
+                                        "http_429": every["http_429"], "http_5xx": every["http_5xx"],
+                                        "poll_timeouts": every["poll_timeout"]},
+                            client_latency=summary["client_latency"], server_latency=summary.get("server_latency"),
+                            backlog=summary.get("backlog"), polling=summary.get("polling"),
+                            generator=summary.get("generator"))
+              if mode == "jobs" and rows is not None:
+                  client_ids = [r["job_id"] for r in rows if r["job_id"]]
+                  server_ids = read_lines(base / f"{name}.server-jobs.txt") or []
+                  states = {}
+                  for line in read_lines(base / f"{name}.states.tsv") or []:
+                      fields = (line.split("\t") + ["", ""])[:3]
+                      states[fields[0]] = fields[1].strip()
+                  everything = sorted(set(client_ids) | set(server_ids))
+                  unfinished = [j for j in everything if states.get(j) not in TERMINAL]
+                  drain_line = (read_lines(base / f"{name}.drain.txt") or [""])[-1]
+                  drain = dict(item.split("=", 1) for item in drain_line.split() if "=" in item)
+                  if not drain:
+                      problems.append("drain status missing")
+                  # Unfinished with busy queues: still pending. Unfinished with idle queues, or
+                  # with no server record at all: lost.
+                  busy = drain.get("queues_idle") == "0"
+                  pending = [j for j in unfinished if busy and states.get(j) in ("QUEUED", "PROCESSING")]
+                  lost = [j for j in unfinished if j not in pending]
+                  ok_ids = [r["job_id"] for r in rows if r["outcome"] == "ok"]
+                  record["jobs"] = {
+                      "submitted": len(rows), "accepted_by_client": len(client_ids),
+                      "created_on_server": len(server_ids),
+                      "created_but_unknown_to_client": len(set(server_ids) - set(client_ids)),
+                      "accepted_but_not_on_server": len(set(client_ids) - set(server_ids)),
+                      "final_status": dict(Counter(states.get(j) or "MISSING" for j in everything)),
+                      "not_finished": len(unfinished), "not_finished_examples": unfinished[:5],
+                      "pending_at_drain_deadline": len(pending), "lost": len(lost), "lost_examples": lost[:5],
+                      "drain": drain,
+                      "client_ok_but_not_completed": sum(1 for j in ok_ids if states.get(j) != "COMPLETED"),
+                      # Completed on the server only after the client's poll timeout: reported,
+                      # never counted as a successful request (the client saw a timeout).
+                      "completed_after_client_poll_timeout": sum(
+                          1 for r in rows if r["outcome"] == "poll_timeout" and states.get(r["job_id"]) == "COMPLETED"),
+                  }
+                  jobs = record["jobs"]
+                  if len(set(client_ids)) != len(client_ids):
+                      problems.append("duplicate job IDs in the CSV")
+                  if jobs["accepted_but_not_on_server"]:
+                      problems.append(f"{jobs['accepted_but_not_on_server']} accepted job(s) have no server record")
+                  if jobs["client_ok_but_not_completed"]:
+                      problems.append(f"{jobs['client_ok_but_not_completed']} job(s) the client saw COMPLETED are not")
+              save(name, record)
+              print(f"{name}: {'ok' if not problems else '; '.join(problems)}")
+
+
+          def cmd_s1():
+              """S1 verdict: every batch setting ran 3 valid, passing M6b runs on a worker proven to use it."""
+              repeats, requests = int(os.environ["M6B_REPEATS"]), int(os.environ["M6B_REQUESTS"])
+              details, failed, skips, not_run = [], False, skipped(), False
+              for size in (int(b) for b in env_list("BATCH_SIZES")):
+                  name, base, problems = f"s1-batch{size}", EVID / "s1", []
+                  if name in skips:
+                      details.append(f"batch {size}: skipped ({skips[name]})")
+                      not_run = True
+                      continue
+                  report, error = load_json(base / f"batch{size}.json")
+                  rows = read_csv(base / f"batch{size}.csv")
+                  config = (read_lines(base / f"batch{size}-config.txt") or ["not checked"])[-1]
+                  logged = (read_lines(base / f"batch{size}-log-max.txt") or [""])[-1]
+                  log_max = int(logged) if logged.isdigit() and int(logged) > 0 else None
+                  rc = exit_code(name)
+                  if config != "ok":
+                      problems.append(f"worker setting: {config}")
+                  if rc != 0:
+                      problems.append(f"M6b exit code {rc}")
+                  runs = []
+                  if report is None:
+                      problems.append(error)
+                  else:
+                      runs = report.get("runs", [])
+                      if report.get("interrupted") is not False:
+                          problems.append("interrupted")
+                      if report.get("config", {}).get("declared_batch_size") != size:
+                          problems.append("declared batch size differs")
+                      if len(runs) != repeats or any(r["requests"] != requests for r in runs):
+                          problems.append(f"{len(runs)} runs (expected {repeats} x {requests} requests)")
+                      if rows is None or len(rows) != sum(r["requests"] for r in runs):
+                          problems.append("CSV rows do not match the runs")
+                  if log_max is not None and log_max > size:
+                      problems.append(f"the worker log shows a batch of {log_max}")
+                  reached = Counter(str(r["batch_metrics"]["reached_configured_max"]) for r in runs)
+                  record = {
+                      "batch_size": size, "exit_code": rc, "problems": problems, "config_check": config,
+                      "largest_batch_in_worker_log": log_max,
+                      "runs": [{"run": r["run"], "succeeded": r["succeeded"], "failed": r["failed"],
+                                "latency_ms": r["latency_ms"], "throughput_rps": r["throughput_rps"],
+                                "batch_status": r["batch_metrics"]["status"],
+                                "observed_mean_batch_size": r["batch_metrics"]["observed_mean_batch_size"],
+                                "observed_max_batch_bucket": r["batch_metrics"]["observed_max_batch_bucket"],
+                                "reached_configured_max": r["batch_metrics"]["reached_configured_max"],
+                                "verdict": r["batch_metrics"]["verdict"]} for r in runs],
+                      "aggregate": report.get("aggregate") if report else None,
+                  }
+                  save(name, record)
+                  failed = failed or bool(problems)
+                  p50 = median([r["latency_ms"]["p50_ms"] for r in runs])
+                  rps = median([r["throughput_rps"] for r in runs])
+                  details.append(f"batch {size}: " + ("; ".join(problems) if problems else
+                                 f"median p50 {fmt(p50)} ms, {fmt(rps)} req/s, reached proven/not/unknown "
+                                 f"{reached['True']}/{reached['False']}/{reached['None']}"))
+              result("S1-BATCHING", "FAIL" if failed else ("INCONCLUSIVE" if not_run else "PASS"), " | ".join(details))
+
+
+          def mib(value):
+              """Bytes to MiB, keeping None."""
+              return None if value is None else value / MIB
+
+
+          def scenario(names):
+              """Collect the per-run analyses of one scenario; return (records, missing names)."""
+              records, missing = [], []
+              for name in names:
+                  record = analysis(name)
+                  (missing.append(name) if record is None else records.append(record))
+              return records, missing
+
+
+          def cmd_s2():
+              """S2 verdict and the highest sustained rate.
+
+              FAIL: invalid outputs, any HTTP 429 or 5xx (the raised limiter must never bind),
+              FAILED or lost jobs. INCONCLUSIVE: a rate skipped by the time budget, without a
+              backlog verdict, with jobs still pending at the drain deadline, or no tested rate
+              sustained. A rate is sustained only if every request of every phase succeeded (no
+              timeout, failed job or other error), every job it created COMPLETED and
+              backlog.bounded is true. A job that completed only after the client's poll timeout
+              is reported but is a failed request, never a success.
+              """
+              names = [f"s2-rate{r}" for r in env_list("S2_RATES")]
+              records, missing = scenario(names)
+              skips = skipped()
+              problems = [f"{n} not run" for n in missing if n not in skips]
+              open_items = [f"{n} skipped ({skips[n]})" for n in missing if n in skips]
+              details, rates = [], []
+              for rec in records:
+                  failures, pending = job_integrity(rec)
+                  jobs, phases = rec.get("jobs") or {}, rec.get("all_phases") or {}
+                  if phases.get("http_429") or phases.get("http_5xx"):
+                      failures.append(f"HTTP 429 {phases.get('http_429')}, 5xx {phases.get('http_5xx')}")
+                  backlog = (rec.get("backlog") or {}).get("bounded")
+                  if backlog is None:
+                      open_items.append(f"{rec['value']:g}/s: no backlog verdict "
+                                        f"({(rec.get('backlog') or {}).get('reason', 'no backlog report')})")
+                  open_items += [f"{rec['value']:g}/s: {p}" for p in pending]
+                  why_not = all_requests_succeeded(rec)
+                  late = jobs.get("completed_after_client_poll_timeout")
+                  if late:
+                      why_not.append(f"{late} job(s) completed only after the client's poll timeout")
+                  if (jobs.get("final_status") or {}).get("COMPLETED", 0) != jobs.get("created_on_server"):
+                      why_not.append(f"not every created job COMPLETED ({jobs.get('final_status')})")
+                  if backlog is not True:
+                      why_not.append(f"backlog bounded={json.dumps(backlog)}")
+                  if failures or pending:
+                      why_not.append("job accounting failed or incomplete")
+                  rates.append({"rate": rec["value"], "sustained": not why_not, "why_not": why_not})
+                  problems += [f"{rec['name']}: {f}" for f in failures]
+                  tp, server = rec.get("throughput") or {}, rec.get("server_latency") or {}
+                  req = rec.get("requests") or {}
+                  details.append(f"{rec['value']:g}/s: {'sustained' if not why_not else 'not sustained (' + '; '.join(why_not) + ')'}"
+                                 f", {req.get('succeeded')}/{req.get('measured')} ok, completed "
+                                 f"{fmt(tp.get('completed_per_s'), '{:.2f}')}/s, server p95 {fmt(server.get('p95_ms'))} ms")
+              sustained = [r["rate"] for r in rates if r["sustained"]]
+              highest = max(sustained) if sustained else None
+              if highest is None:
+                  open_items.append("no tested rate was sustained")
+              save("s2", {"highest_sustained_rate": highest, "rates": rates, "problems": problems,
+                          "open": open_items})
+              text = (f"highest sustained rate (every request ok, every job COMPLETED, backlog bounded): "
+                      f"{'none' if highest is None else f'{highest:g} jobs/s'}; " + " | ".join(details))
+              # backlog.bounded and every request's outcome are inspected explicitly.
+              status = "FAIL" if problems else ("INCONCLUSIVE" if open_items else "PASS")
+              result("S2-SUSTAINED", status, "; ".join(problems + open_items + [text]))
+
+
+          def cmd_s3():
+              """S3 verdict: shedding with 429, every other burst request ok, accepted jobs completed, recovery ok."""
+              burst, recovery = analysis("s3-burst"), analysis("s3-recovery")
+              skips = skipped()
+              not_started = [n for n in ("s3-restart", "s3-burst", "s3-recovery") if n in skips]
+              if burst is None or recovery is None:
+                  if not_started:
+                      result("S3-BURST", "INCONCLUSIVE", "skipped: " + "; ".join(f"{n} ({skips[n]})" for n in not_started))
+                  else:
+                      result("S3-BURST", "FAIL", "burst or recovery run missing")
+                  return
+              b_fail, b_pending = job_integrity(burst)
+              r_fail, r_pending = job_integrity(recovery)
+              problems = [f"burst: {p}" for p in b_fail] + [f"recovery: {p}" for p in r_fail]
+              open_items = [f"burst: {p}" for p in b_pending] + [f"recovery: {p}" for p in r_pending]
+              b_jobs, b_phase = burst.get("jobs") or {}, burst.get("all_phases") or {}
+              accepted, shed = b_jobs.get("accepted_by_client", 0), b_phase.get("http_429", 0)
+              completed = (b_jobs.get("final_status") or {}).get("COMPLETED", 0)
+              if shed < 1:
+                  problems.append("no HTTP 429: shedding not observed")
+              if accepted < 1:
+                  problems.append("no job accepted")
+              # The limiter may answer 429; every other burst request must succeed.
+              other = {k: v for k, v in failed_outcomes(burst).items() if k != "http_429"}
+              if other:
+                  problems.append("burst requests failed other than with HTTP 429: "
+                                  + ", ".join(f"{k} {v}" for k, v in other.items()))
+              if not b_pending and completed != b_jobs.get("created_on_server"):
+                  problems.append(f"accepted jobs not all COMPLETED ({b_jobs.get('final_status')})")
+              r_req, r_jobs = recovery.get("requests") or {}, recovery.get("jobs") or {}
+              problems += [f"recovery: {p}" for p in all_requests_succeeded(recovery)]
+              if not r_pending and (r_jobs.get("final_status") or {}).get("COMPLETED", 0) != r_jobs.get("created_on_server"):
+                  problems.append(f"recovery: jobs not all COMPLETED ({r_jobs.get('final_status')})")
+              latency = burst.get("client_latency") or {}
+              detail = (f"burst of {b_phase.get('rows')}: {accepted} accepted, {shed} HTTP 429, {completed} completed, "
+                        f"p50/p95 completion {fmt(latency.get('p50_ms'))}/{fmt(latency.get('p95_ms'))} ms; recovery "
+                        f"{r_req.get('succeeded')}/{r_req.get('measured')} completed")
+              status = "FAIL" if problems else ("INCONCLUSIVE" if open_items else "PASS")
+              result("S3-BURST", status, "; ".join(problems + open_items + [detail]))
+
+
+          def cmd_s4():
+              """S4 verdict: every prediction of every concurrency succeeded; latencies and throughput reported.
+
+              FAIL when any request (warm-up included) timed out or failed in any other way, or
+              when not every measured request succeeded. INCONCLUSIVE when a concurrency was
+              skipped by the time budget.
+              """
+              names = [f"s4-conc{c}" for c in env_list("S4_CONCURRENCY")]
+              records, missing = scenario(names)
+              skips = skipped()
+              problems = [f"{n} not run" for n in missing if n not in skips]
+              open_items = [f"{n} skipped ({skips[n]})" for n in missing if n in skips]
+              details = []
+              for rec in records:
+                  issues = list(rec.get("problems") or []) + all_requests_succeeded(rec)
+                  problems += [f"{rec['name']}: {i}" for i in issues]
+                  lat, tp, req = rec.get("client_latency") or {}, rec.get("throughput") or {}, rec.get("requests") or {}
+                  details.append(f"concurrency {rec['value']:g}: {req.get('succeeded')}/{req.get('measured')} ok, "
+                                 f"p50/p95/p99 {fmt(lat.get('p50_ms'))}/{fmt(lat.get('p95_ms'))}/{fmt(lat.get('p99_ms'))} ms, "
+                                 f"{fmt(tp.get('completed_per_s'), '{:.2f}')} req/s")
+              status = "FAIL" if problems else ("INCONCLUSIVE" if open_items else "PASS")
+              result("S4-PREDICT", status, "; ".join(problems + open_items + [" | ".join(details)]))
+
+
+          def expected_samplers():
+              """The sampler runs the workflow plans, in order."""
+              return ([f"s1-batch{b}" for b in env_list("BATCH_SIZES")] + [f"s2-rate{r}" for r in env_list("S2_RATES")]
+                      + [f"s4-conc{c}" for c in env_list("S4_CONCURRENCY")] + ["s3-burst"])
+
+
+          def resource_evidence():
+              """RESOURCE-EVIDENCE verdict and per-sampler records for the summary."""
+              codes = {}
+              for line in read_lines(EVID / "resources" / "samplers.tsv") or []:
+                  name, _, rc = line.partition("\t")
+                  codes[name] = int(rc) if rc.strip().lstrip("-").isdigit() else None
+              max_missing, max_skipped = float(os.environ["MAX_MISSING_FRACTION"]), float(os.environ["MAX_SKIPPED_FRACTION"])
+              failures, quality, samplers, skips = [], [], [], skipped()
+              docker_ok = any(line.startswith("DOCKER-STATS\tPASS") for line in read_lines(EVID / "results.tsv") or [])
+              if not docker_ok:
+                  failures.append("docker stats JSON format not verified on this runner")
+              for name in expected_samplers():
+                  if name in skips:
+                      quality.append(f"{name}: not sampled, the run was skipped")
+                      continue
+                  report, error = load_json(EVID / "resources" / f"{name}.json")
+                  rows = read_csv(EVID / "resources" / f"{name}.csv")
+                  if report is None:
+                      failures.append(f"{name}: {error}")
+                      continue
+                  if codes.get(name) != 0:
+                      failures.append(f"{name}: sampler exit code {codes.get(name)}")
+                  if rows is None or len(rows) != report.get("sample_count"):
+                      failures.append(f"{name}: CSV rows differ from the JSON sample count")
+                  ticks, skipped_ticks = report.get("ticks", 0), report.get("skipped_ticks", 0)
+                  if ticks + skipped_ticks and skipped_ticks / (ticks + skipped_ticks) > max_skipped:
+                      quality.append(f"{name}: {skipped_ticks} of {ticks + skipped_ticks} ticks skipped")
+                  for key, target in report.get("targets", {}).items():
+                      if target["samples"] and target["missing_samples"] / target["samples"] > max_missing:
+                          quality.append(f"{name} {key}: {target['missing_samples']}/{target['samples']} samples missing")
+                  samplers.append((name, report))
+              status = "FAIL" if failures else ("INCONCLUSIVE" if quality else "PASS")
+              detail = "; ".join(failures + quality) or (f"{len(samplers)} sampler runs complete; at most "
+                                                        f"{max_missing:.0%} missing samples and {max_skipped:.0%} skipped ticks")
+              result("RESOURCE-EVIDENCE", status, detail)
+              return samplers
+
+
+          def consistency():
+              """SUMMARY consistency: (issues, skipped runs); every expected analysis exists and agrees."""
+              issues, not_run, skips = [], [], skipped()
+              names = ([f"s1-batch{b}" for b in env_list("BATCH_SIZES")] + [f"s2-rate{r}" for r in env_list("S2_RATES")]
+                       + [f"s4-conc{c}" for c in env_list("S4_CONCURRENCY")] + ["s3-burst", "s3-recovery"])
+              for name in names:
+                  record = analysis(name)
+                  if record is None and name in skips:
+                      not_run.append(f"{name}: skipped ({skips[name]})")
+                  elif record is None:
+                      issues.append(f"{name}: no analysis (scenario not run)")
+                  elif record.get("problems"):
+                      issues.append(f"{name}: {'; '.join(record['problems'])}")
+              return issues, not_run
+
+
+          def cmd_summary():
+              """Write summary.md and record RESOURCE-EVIDENCE and SUMMARY."""
+              samplers = resource_evidence()
+              issues, not_run = consistency()
+              meta = load_json(EVID / "metadata.json")[0] or {}
+              out = []
+              add = out.append
+              add("# M6 benchmark summary")
+              add("")
+              add(f"- Source commit: `{meta.get('target_sha')}`; workflow commit: `{meta.get('workflow_sha')}`; "
+                  f"run {meta.get('run_id')} (attempt {meta.get('run_attempt')})")
+              add(f"- Runner: {meta.get('runner_image')}, {meta.get('cpus')} CPUs ({meta.get('cpu_model')}), "
+                  f"{meta.get('mem_total_gib')} GiB RAM; Docker {meta.get('docker')}; Python {meta.get('python')}")
+              add("- Every service and the load generators share this one runner. The numbers are measurements "
+                  "of this setup, not targets or production capacity.")
+              add("")
+              add("## S1: gRPC dynamic batching (standalone worker, 2 CPUs, concurrency 16)")
+              add("")
+              add("Latency per independent run (never pooled). Batch sizes come from the worker's `ml_batch_size` "
+                  "histogram: \"reached\" is true only when proven, null when the buckets cannot tell.")
+              add("")
+              add("| Setting | Run | p50 ms | p95 ms | p99 ms | req/s | mean batch | largest batch bucket | reached | status |")
+              add("|---|---|---|---|---|---|---|---|---|---|")
+              for size in env_list("BATCH_SIZES"):
+                  rec = analysis(f"s1-batch{size}") or {"runs": []}
+                  for run in rec["runs"]:
+                      lat, bucket = run["latency_ms"], run["observed_max_batch_bucket"]
+                      bucket_text = "-" if not bucket else f"({bucket['greater_than']}, {bucket['at_most']}]"
+                      add(f"| {size} | {run['run']} | {fmt(lat['p50_ms'])} | {fmt(lat['p95_ms'])} | {fmt(lat['p99_ms'])} "
+                          f"| {fmt(run['throughput_rps'])} | {fmt(run['observed_mean_batch_size'], '{:.2f}')} "
+                          f"| {bucket_text} | {json.dumps(run['reached_configured_max'])} | {run['batch_status']} |")
+                  if not rec["runs"]:
+                      add(f"| {size} | - | - | - | - | - | - | - | - | not run |")
+              add("")
+              add("## S2: sustained jobs (POST /v1/jobs and polling, 4 schedulers, limiter raised)")
+              add("")
+              add("| Rate/s | offered/s | completed/s | ok / measured | failed requests (all phases) "
+                  "| poll timeouts (completed later) | 429 | 5xx | client p50/p95/p99 ms | server p50/p95/p99 ms "
+                  "| jobs created / not finished | backlog bounded | sustained |")
+              add("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+              s2 = analysis("s2") or {}
+              verdicts = {r["rate"]: r["sustained"] for r in s2.get("rates", [])}
+              for rate in env_list("S2_RATES"):
+                  rec = analysis(f"s2-rate{rate}")
+                  if rec is None:
+                      add(f"| {rate} | not run | | | | | | | | | | | |")
+                      continue
+                  tp, c, s = rec.get("throughput") or {}, rec.get("client_latency") or {}, rec.get("server_latency") or {}
+                  req, j, ph = rec.get("requests") or {}, rec.get("jobs") or {}, rec.get("all_phases") or {}
+                  add(f"| {rate} | {fmt(tp.get('offered_per_s'), '{:.2f}')} | {fmt(tp.get('completed_per_s'), '{:.2f}')} "
+                      f"| {req.get('succeeded')} / {req.get('measured')} | {ph.get('not_ok')} "
+                      f"| {ph.get('poll_timeouts')} ({j.get('completed_after_client_poll_timeout')}) "
+                      f"| {ph.get('http_429')} | {ph.get('http_5xx')} "
+                      f"| {fmt(c.get('p50_ms'))}/{fmt(c.get('p95_ms'))}/{fmt(c.get('p99_ms'))} "
+                      f"| {fmt(s.get('p50_ms'))}/{fmt(s.get('p95_ms'))}/{fmt(s.get('p99_ms'))} "
+                      f"| {j.get('created_on_server')} / {j.get('not_finished')} "
+                      f"| {json.dumps((rec.get('backlog') or {}).get('bounded'))} "
+                      f"| {json.dumps(verdicts.get(rec['value']))} |")
+              highest = s2.get("highest_sustained_rate")
+              add("")
+              add(f"Highest sustained rate (every request ok, every job COMPLETED, backlog bounded): "
+                  f"**{'none' if highest is None else f'{highest:g} jobs/s'}** (tested: {', '.join(env_list('S2_RATES'))}).")
+              add("Client latency includes polling every "
+                  f"{os.environ['S2_POLL_INTERVAL_S']} s; server latency is the job's updated_at - created_at. "
+                  "Latencies cover successful requests only; a job that completed after the client's "
+                  f"{os.environ['POLL_TIMEOUT_S']} s poll timeout is a failed request.")
+              add("")
+              add("## S3: rate-limiter burst (default limiter: 10 tokens, 2/s per client address)")
+              add("")
+              burst, recovery = analysis("s3-burst"), analysis("s3-recovery")
+              if burst and recovery:
+                  bj, bp = burst.get("jobs") or {}, burst.get("all_phases") or {}
+                  lat = burst.get("client_latency") or {}
+                  add(f"- Burst: {bp.get('rows')} submissions in {os.environ['S3_BURST_DURATION_S']} s; "
+                      f"{bj.get('accepted_by_client')} accepted, {bp.get('http_429')} answered HTTP 429, "
+                      f"{bp.get('http_5xx')} HTTP 5xx; final job states {bj.get('final_status')}.")
+                  add(f"- Accepted jobs, client completion latency p50/p95: {fmt(lat.get('p50_ms'))}/{fmt(lat.get('p95_ms'))} ms.")
+                  rr = recovery.get("requests") or {}
+                  add(f"- Recovery after {os.environ['S3_REFILL_WAIT_S']} s: {rr.get('succeeded')}/{rr.get('measured')} "
+                      "jobs accepted and completed.")
+              else:
+                  add("- Not run.")
+              add("")
+              add("## S4: synchronous HTTP baseline (POST /v1/predict, the API's own unbatched model)")
+              add("")
+              add("Not comparable with S1: S4 goes through FastAPI and one model call per request in the API container "
+                  "(1 CPU); S1 measures the gRPC worker's dynamic batching.")
+              add("")
+              add("| Concurrency | p50 ms | p95 ms | p99 ms | req/s | ok / measured | failed requests (all phases) | 429 | 5xx |")
+              add("|---|---|---|---|---|---|---|---|---|")
+              for conc in env_list("S4_CONCURRENCY"):
+                  rec = analysis(f"s4-conc{conc}")
+                  if rec is None:
+                      add(f"| {conc} | not run | | | | | | | |")
+                      continue
+                  c, tp, req, ph = (rec.get("client_latency") or {}, rec.get("throughput") or {},
+                                    rec.get("requests") or {}, rec.get("all_phases") or {})
+                  add(f"| {conc} | {fmt(c.get('p50_ms'))} | {fmt(c.get('p95_ms'))} | {fmt(c.get('p99_ms'))} "
+                      f"| {fmt(tp.get('completed_per_s'), '{:.2f}')} | {req.get('succeeded')} / {req.get('measured')} "
+                      f"| {ph.get('not_ok')} | {ph.get('http_429')} | {ph.get('http_5xx')} |")
+              add("")
+              add(f"## Resources (M6c, every {os.environ['SAMPLE_INTERVAL_S']} s)")
+              add("")
+              add("CPU is % of one core (100 = one full core). Memory: Docker's container usage, or the process RSS "
+                  "for /metrics targets.")
+              add("")
+              add("| Run | Target | valid/samples | CPU mean % | CPU peak % | memory mean MiB | memory peak MiB | skipped ticks |")
+              add("|---|---|---|---|---|---|---|---|")
+              for name, report in samplers:
+                  for key, t in report.get("targets", {}).items():
+                      add(f"| {name} | {key} | {t['valid_samples']}/{t['samples']} | {fmt(t['cpu_percent']['mean'])} "
+                          f"| {fmt(t['cpu_percent']['peak'])} | {fmt(mib(t['memory_bytes']['mean']))} "
+                          f"| {fmt(mib(t['memory_bytes']['peak']))} "
+                          f"| {report.get('skipped_ticks')} |")
+              add("")
+              status = "FAIL" if issues else ("INCONCLUSIVE" if not_run else "PASS")
+              result("SUMMARY", status, "; ".join(issues + not_run) or "summary.md written; every planned run has a "
+                     "consistent analysis (CSV rows, outcome and error totals, job accounting)")
+              add("## Checks so far")
+              add("")
+              add("| Check | Result | Detail |")
+              add("|---|---|---|")
+              for line in read_lines(EVID / "results.tsv") or []:
+                  check, st, detail = (line.split("\t", 2) + ["", ""])[:3]
+                  add(f"| {check} | {st} | {detail.replace('|', '/')} |")
+              add("")
+              add("SECRET-SCAN and the overall verdict follow in the job summary.")
+              (EVID / "summary.md").write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+          # Time budget. Every wait is bounded by a timeout from the workflow env, so each
+          # unit of work has a computable worst case; lib.sh's `admit` starts a unit only
+          # when that worst case fits before its step's and the job's deadline. Helper
+          # commands are counted one by one, each at its cap plus its SIGKILL grace
+          # (HELPER_TIMEOUT_S + HELPER_KILL_AFTER_S for docker, redis-cli and rabbitmqctl
+          # calls, PY_TIMEOUT_S + HELPER_KILL_AFTER_S for `py`); the comments in `budget`
+          # list every capped call a unit can make.
+          STOP_GRACE_S = 20  # `docker stop -t 20` of the S1 worker, on top of its helper cap
+          CURL_METRICS_S = 5  # curl --max-time of the S1 worker's metrics reads
+          CURL_PROCESS_METRICS_S = 3  # curl --max-time of has_process_metrics
+          S1_READY_INTERVAL_S, STACK_WAIT_INTERVAL_S, DRAIN_INTERVAL_S = 5, 3, 5  # wait_until intervals
+          HEALTHY_WORKERS_CALLS = 3  # healthy_workers: TIME, SCAN and one pipelined HMGET
+          DRAIN_CHECK_CALLS = 2  # account_jobs' drained: queues_idle and job_states
+          LOCAL_SLACK_S = 10  # local text tools (sed, awk, sort, comm, paste, tee) on small files; not under `timeout`
+
+
+          def num(name):
+              """Return a numeric workflow setting."""
+              return float(os.environ[name])
+
+
+          def m6a_limit(warmup, duration, poll_timeout):
+              """The `timeout` limit of one M6a run, in seconds.
+
+              M6a starts its last request at warmup + duration; that POST or predict call
+              ends within REQUEST_TIMEOUT_S and a job's polling within poll_timeout (M6a cuts
+              each GET to the remaining poll deadline), so a healthy run ends before this
+              limit; LOAD_START_MARGIN_S covers start-up (health check, images) and output.
+              """
+              return warmup + duration + num("REQUEST_TIMEOUT_S") + poll_timeout + num("LOAD_START_MARGIN_S")
+
+
+          def wait_bound(timeout, interval, calls_per_check):
+              """Longest a lib.sh wait_until can take, in seconds.
+
+              The last failing check ends before the deadline; one interval of sleep and one
+              more check follow, so the wait ends at most interval + one check after its
+              timeout. A check makes `calls_per_check` helper calls, each capped (hcap).
+              """
+              return timeout + interval + calls_per_check * helper_call()
+
+
+          def helper_call():
+              """Longest one `hcap` call can take: SIGTERM at HELPER_TIMEOUT_S, SIGKILL HELPER_KILL_AFTER_S later."""
+              return num("HELPER_TIMEOUT_S") + num("HELPER_KILL_AFTER_S")
+
+
+          def budget(kind):
+              """Return (worst-case seconds, run limit in seconds) of one unit of work.
+
+              Units: s1-batch (one batch setting of S1), stack, s2-run (one rate), s4-run (one
+              concurrency), s3-restart, s3-burst, s3-recovery. The worst case adds the run
+              limit, the `timeout --kill-after` grace of its main command (M6b, M6a or compose
+              up), every bounded wait, the sampler stop and each capped helper call the unit
+              can make (cap + SIGKILL grace), plus LOCAL_SLACK_S for local text tools.
+              """
+              h, p = helper_call(), num("PY_TIMEOUT_S") + num("HELPER_KILL_AFTER_S")
+              kill, poll = num("KILL_AFTER_S"), num("POLL_TIMEOUT_S")
+              sampler_stop = num("SAMPLER_STOP_WAIT_S") + 6  # stop-file wait, SIGTERM grace, SIGKILL
+              # account_jobs: job_keys, py job-ids, the drain wait, then job_states, queues and
+              # queues_idle once more.
+              accounting = h + p + wait_bound(num("DRAIN_TIMEOUT_S"), DRAIN_INTERVAL_S, DRAIN_CHECK_CALLS) + 3 * h
+              if kind == "s1-batch":
+                  # docker rm, run, exec (settings), logs, stats, logs --timestamps, stop (+ its
+                  # grace) and rm: 8 capped calls; py docker-stats; two metrics reads; the SERVING
+                  # wait (one docker exec per check); M6b; the sampler stop.
+                  limit = num("M6B_LIMIT_S")
+                  worst = (wait_bound(num("WORKER_READY_TIMEOUT_S"), S1_READY_INTERVAL_S, 1) + limit + kill
+                           + sampler_stop + 8 * h + STOP_GRACE_S + p + 2 * CURL_METRICS_S + LOCAL_SLACK_S)
+              elif kind == "stack":
+                  # compose up (the limit); compose config, compose ps, rabbitmq-diagnostics, redis
+                  # INFO, api_limiter, docker ps, queue_field twice (consumers message, DLQ) and
+                  # queues: 9 capped calls; one cip and one has_process_metrics per worker and
+                  # scheduler; the healthy-worker and consumer waits.
+                  limit = num("STACK_UP_TIMEOUT_S")
+                  scraped = 1 + int(num("SCHEDULERS"))
+                  worst = (limit + kill + wait_bound(num("STACK_READY_WAIT_S"), STACK_WAIT_INTERVAL_S, HEALTHY_WORKERS_CALLS)
+                           + wait_bound(num("STACK_READY_WAIT_S"), STACK_WAIT_INTERVAL_S, 1)
+                           + (9 + scraped) * h + scraped * CURL_PROCESS_METRICS_S + LOCAL_SLACK_S)
+              elif kind == "s2-run":
+                  # job_keys before the run, M6a, account_jobs, the sampler stop, py m6a.
+                  limit = m6a_limit(num("S2_WARMUP_S"), num("S2_DURATION_S"), poll)
+                  worst = h + limit + kill + accounting + sampler_stop + p + LOCAL_SLACK_S
+              elif kind == "s4-run":
+                  # M6a, the sampler stop, py m6a.
+                  limit = m6a_limit(num("S4_WARMUP_S"), num("S4_DURATION_S"), 0)
+                  worst = limit + kill + sampler_stop + p + LOCAL_SLACK_S
+              elif kind == "s3-restart":
+                  # compose up of the API (the limit), api_limiter, the refill wait.
+                  limit = num("API_RESTART_TIMEOUT_S")
+                  worst = limit + kill + h + num("S3_REFILL_WAIT_S") + LOCAL_SLACK_S
+              elif kind == "s3-burst":
+                  # job_keys, M6a, account_jobs; the S3 sampler's stop and py m6a burst (they
+                  # run after the recovery when it is admitted).
+                  limit = m6a_limit(0, num("S3_BURST_DURATION_S"), poll)
+                  worst = h + limit + kill + accounting + sampler_stop + p + LOCAL_SLACK_S
+              elif kind == "s3-recovery":
+                  # job_keys, the refill wait, M6a, account_jobs, py m6a recovery. The sampler
+                  # stop is counted here as well (conservative: it runs once, after the recovery).
+                  limit = m6a_limit(0, num("S3_RECOVERY_DURATION_S"), poll)
+                  worst = (h + num("S3_REFILL_WAIT_S") + limit + kill + accounting + sampler_stop + p
+                           + LOCAL_SLACK_S)
+              else:
+                  raise ValueError(f"unknown budget unit {kind!r}")
+              return int(math.ceil(worst)), int(math.ceil(limit))
+
+
+          def cmd_budget(kind):
+              """Print "WORST LIMIT" in seconds for lib.sh's `admit`; exits non-zero for an unknown unit."""
+              try:
+                  print(*budget(kind))
+              except (KeyError, ValueError) as exc:
+                  print(f"budget: {exc}", file=sys.stderr)
+                  sys.exit(2)
+
+
+          COMMANDS = {"budget": cmd_budget, "docker-stats": cmd_docker_stats, "job-ids": cmd_job_ids, "m6a": cmd_m6a,
+                      "s1": cmd_s1, "s2": cmd_s2, "s3": cmd_s3, "s4": cmd_s4, "summary": cmd_summary}
+
+          CHECKS = {"docker-stats": "DOCKER-STATS", "s1": "S1-BATCHING", "s2": "S2-SUSTAINED", "s3": "S3-BURST",
+                    "s4": "S4-PREDICT", "summary": "SUMMARY"}
+
+
+          def main(argv):
+              """Run one subcommand; an analysis error becomes a recorded failure, never a silent pass."""
+              command, args = argv[1], argv[2:]
+              try:
+                  COMMANDS[command](*args)
+              except Exception as exc:  # recorded, then the workflow continues to gather evidence
+                  reason = f"analysis error {type(exc).__name__}: {exc}"
+                  print(reason, file=sys.stderr)
+                  if command == "m6a":
+                      directory, name, kind, value = args
+                      save(name, {"name": name, "kind": kind, "value": float(value), "exit_code": exit_code(name),
+                                  "problems": [reason]})
+                  elif command in CHECKS:
+                      result(CHECKS[command], "FAIL", reason)
+
+
+          if __name__ == "__main__":
+              main(sys.argv)
+          PYEOF
+          python3 -m py_compile "$PY"
+          echo "Helper library and analysis script written."
+
+      - name: Verify the exact target commit
+        timeout-minutes: 1
+        run: |
+          source "$LIB"
+          head="$(git rev-parse HEAD)"
+          echo "HEAD: $head"
+          problems=()
+          [[ "$head" == "$TARGET_SHA" ]] || problems+=("checked-out commit $head is not $TARGET_SHA")
+          for sha in $REQUIRED_SHAS; do
+            git merge-base --is-ancestor "$sha" HEAD || problems+=("$sha is not in the history")
+          done
+          [[ -z "$(git status --porcelain)" ]] || problems+=("working tree is not clean")
+          for f in Dockerfile .dockerignore docker-compose.yml rabbitmq.conf requirements.txt requirements-core.txt \
+                   requirements-ml.txt scripts/load_test.py scripts/benchmark_dynamic_batching.py \
+                   scripts/sample_resources.py app/workers/inference_server.py app/api/rate_limit.py; do
+            [[ -f "$f" ]] || problems+=("missing $f")
+          done
+          git log -1 --format='%H %s' > "$EVID/commit.txt"
+          if (( ${#problems[@]} )); then result SOURCE FAIL "$(IFS='; '; echo "${problems[*]}")"; exit 1; fi
+          result SOURCE PASS "$head contains M3R, T2, M5B1, M6a and M6b"
+
+      - name: Resource gate (before any build)
+        timeout-minutes: 1
+        run: |
+          source "$LIB"
+          cpus=$(nproc)
+          mem_total_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+          mem_avail_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          free_root=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          free_docker=$(df -BG --output=avail "$docker_root" | tail -1 | tr -dc '0-9')
+          {
+            echo "cpus=$cpus"
+            echo "cpu_model=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)"
+            echo "mem_total_gib=$(( mem_total_kib / 1048576 ))"
+            echo "mem_available_gib=$(( mem_avail_kib / 1048576 ))"
+            echo "free_disk_root_gib=$free_root"
+            echo "docker_root=$docker_root free_gib=$free_docker"
+          } | tee "$EVID/resources-before.txt"
+          df -h > "$EVID/df-before.txt"; free -m > "$EVID/free-before.txt"
+          reasons=()
+          (( cpus >= MIN_CPUS )) || reasons+=("cpus $cpus < $MIN_CPUS")
+          (( mem_total_kib >= MIN_MEM_TOTAL_GIB * 1048576 )) || reasons+=("total memory below $MIN_MEM_TOTAL_GIB GiB")
+          (( mem_avail_kib >= MIN_MEM_AVAILABLE_GIB * 1048576 )) || reasons+=("available memory below $MIN_MEM_AVAILABLE_GIB GiB")
+          (( free_root >= MIN_FREE_DISK_GIB )) || reasons+=("free disk on / ${free_root} GiB < $MIN_FREE_DISK_GIB GiB")
+          (( free_docker >= MIN_FREE_DISK_GIB )) || reasons+=("free disk for Docker ${free_docker} GiB < $MIN_FREE_DISK_GIB GiB")
+          if (( ${#reasons[@]} > 0 )); then
+            result RESOURCES NO-GO "$(IFS='; '; echo "${reasons[*]}")"
+            echo "::error::NO-GO: ${reasons[*]} (no preinstalled tools are deleted to make room)"
+            exit 1
+          fi
+          result RESOURCES PASS "cpus=$cpus, memory $(( mem_total_kib / 1048576 )) GiB, free disk ${free_root} GiB"
+
+      - name: Generate per-run credentials (masked, never printed)
+        timeout-minutes: 1
+        run: |
+          umask 077
+          redis_password="$(openssl rand -hex 24)"
+          rabbitmq_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$redis_password"
+          echo "::add-mask::$rabbitmq_password"
+          printf 'REDIS_PASSWORD=%s\nRABBITMQ_USER=%s\nRABBITMQ_PASSWORD=%s\n' \
+            "$redis_password" bench "$rabbitmq_password" > .env
+          # Kept outside the evidence for the secret scan, after .env is removed.
+          printf '%s\n%s\n' "$redis_password" "$rabbitmq_password" > "$WORK/secrets.txt"
+          echo "Wrote .env and the secret-scan list (mode 600)."
+
+      - name: Set up Python 3.11
+        timeout-minutes: 3
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install the benchmark client dependencies (no torch)
+        timeout-minutes: 5
+        run: |
+          source "$LIB"
+          # Exactly what M6a, M6b and M6c import on the host, with the project's own pins.
+          mapfile -t pins < <(grep -hE '^(grpcio|protobuf|prometheus-client|python-dotenv|httpx|Pillow)([<>=!~]|$)' \
+                                requirements-core.txt requirements-ml.txt requirements.txt)
+          printf '%s\n' "${pins[@]}" | tee "$EVID/client-requirements.txt"
+          (( ${#pins[@]} == 6 )) || { echo "::error::expected 6 pinned client packages, found ${#pins[@]}"; exit 1; }
+          python -m venv "$VENV"
+          "$VENV/bin/pip" install "${pins[@]}"
+          "$VENV/bin/pip" check
+          "$VENV/bin/pip" freeze > "$EVID/client-pip-freeze.txt"
+          for script in load_test benchmark_dynamic_batching sample_resources; do
+            "$VENV/bin/python" "scripts/$script.py" --help > /dev/null
+          done
+          "$VENV/bin/python" -c "import sys; sys.path.insert(0, 'scripts'); import benchmark_dynamic_batching, sample_resources; \
+          bad = [m for m in ('torch', 'redis', 'aio_pika') if m in sys.modules]; sys.exit(bool(bad))"
+          echo "Client scripts import without torch, Redis or RabbitMQ clients."
+
+      - name: Record metadata and the benchmark configuration
+        timeout-minutes: 2
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          source "$LIB"
+          {
+            docker version --format 'docker client {{.Client.Version}} / server {{.Server.Version}}'
+            docker compose version
+            "$VENV/bin/python" --version
+            uname -srm
+            echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          } | tee "$EVID/versions.txt"
+          "$VENV/bin/python" - <<'PY'
+          import json
+          import os
+          import platform
+          import subprocess
+
+          def out(*cmd):
+              return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+
+          env = os.environ
+          meminfo = dict(line.split(":", 1) for line in open("/proc/meminfo", encoding="utf-8"))
+          cpu_model = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo", encoding="utf-8")
+                            if l.startswith("model name")), "unknown")
+          meta = {
+              "target_sha": out("git", "rev-parse", "HEAD"), "workflow_sha": env.get("WORKFLOW_SHA"),
+              "workflow_ref": env.get("WORKFLOW_REF"), "run_id": env.get("GITHUB_RUN_ID"),
+              "run_attempt": env.get("GITHUB_RUN_ATTEMPT"), "repository": env.get("GITHUB_REPOSITORY"),
+              "runner_image": f"{env.get('ImageOS', 'unknown')} {env.get('ImageVersion', 'unknown')}",
+              "runner_os": env.get("RUNNER_OS"), "runner_arch": env.get("RUNNER_ARCH"),
+              "kernel": platform.release(), "cpus": os.cpu_count(), "cpu_model": cpu_model,
+              "mem_total_gib": round(int(meminfo["MemTotal"].split()[0]) / 1048576, 1),
+              "docker": out("docker", "version", "--format", "{{.Server.Version}}"),
+              "compose": out("docker", "compose", "version", "--short"), "python": platform.python_version(),
+          }
+          keys = ["BATCH_SIZES", "BATCH_MAX_WAIT_MS", "M6B_CONCURRENCY", "M6B_REQUESTS", "M6B_WARMUP", "M6B_REPEATS",
+                  "S2_RATES", "S2_WARMUP_S", "S2_DURATION_S", "S2_MAX_IN_FLIGHT", "S2_POLL_INTERVAL_S", "SCHEDULERS",
+                  "BENCH_RATE_LIMIT_CAPACITY", "BENCH_RATE_LIMIT_REFILL", "DEFAULT_RATE_LIMIT", "S3_BURST_RATE",
+                  "S3_BURST_DURATION_S", "S3_REFILL_WAIT_S", "S4_CONCURRENCY", "S4_WARMUP_S", "S4_DURATION_S",
+                  "POLL_TIMEOUT_S", "DRAIN_TIMEOUT_S", "SAMPLE_INTERVAL_S", "MAX_MISSING_FRACTION", "MAX_SKIPPED_FRACTION",
+                  "RABBITMQ_DIGEST", "REDIS_DIGEST"]
+          evid = env["EVID"]
+          with open(f"{evid}/metadata.json", "w", encoding="utf-8") as handle:
+              json.dump(meta, handle, indent=2)
+          with open(f"{evid}/scenario-config.json", "w", encoding="utf-8") as handle:
+              json.dump({key: env[key] for key in keys}, handle, indent=2)
+          print(json.dumps(meta, indent=2))
+          PY
+          # --quiet: validate without printing the interpolated (secret) values.
+          "${DC[@]}" config --quiet
+          echo "Compose configuration is valid."
+
+      - name: Build the core and ml images (recorded base image digest)
+        timeout-minutes: 20
+        run: |
+          source "$LIB"
+          base_tag=$(grep -m1 '^ARG PYTHON_IMAGE=' Dockerfile | cut -d= -f2)
+          timeout 120 docker pull --quiet "$base_tag"
+          base_ref=$(docker image inspect "$base_tag" --format '{{index .RepoDigests 0}}')
+          [[ "$base_ref" == *@sha256:* ]] || { echo "::error::no digest for $base_tag"; exit 1; }
+          echo "base image $base_tag -> $base_ref" | tee "$EVID/base-image.txt"
+          timeout 240 docker build --progress=plain --build-arg PYTHON_IMAGE="$base_ref" --target core \
+            -t ml-serving-core:m4 . > "$EVID/build-core.log" 2>&1 || { tail -50 "$EVID/build-core.log"; exit 1; }
+          timeout 780 docker build --progress=plain --build-arg PYTHON_IMAGE="$base_ref" --target ml \
+            -t ml-serving-ml:m4 . > "$EVID/build-ml.log" 2>&1 || { tail -50 "$EVID/build-ml.log"; exit 1; }
+          docker run --rm --network none ml-serving-core:m4 \
+            python -c "import importlib.util as u, sys; sys.exit(u.find_spec('torch') is not None)" \
+            || { echo "::error::core image contains torch"; exit 1; }
+          torch_version=$(docker run --rm --network none ml-serving-ml:m4 python -c "import torch; print(torch.__version__)")
+          [[ "$torch_version" == "2.14.1+cpu" ]] || { echo "::error::ml image torch is $torch_version"; exit 1; }
+          # The worker reads DYNAMIC_BATCH_MAX_SIZE from its environment (S1 depends on it).
+          seen=$(docker run --rm --network none -e DYNAMIC_BATCH_MAX_SIZE=16 ml-serving-ml:m4 \
+                   python -c "from app.core.config import settings as s; print(s.dynamic_batch_max_size)")
+          [[ "$seen" == 16 ]] || { echo "::error::DYNAMIC_BATCH_MAX_SIZE not honoured ($seen)"; exit 1; }
+          docker run --rm --network none ml-serving-ml:m4 pip freeze > "$EVID/ml-image-pip-freeze.txt"
+          docker run --rm --network none ml-serving-core:m4 pip freeze > "$EVID/core-image-pip-freeze.txt"
+          docker images --format '{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}' | grep ml-serving | tee "$EVID/images.tsv"
+          free_after=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "free disk after builds: ${free_after} GiB" | tee "$EVID/resources-after-build.txt"
+          if (( free_after < MIN_FREE_DISK_AFTER_BUILD_GIB )); then
+            result RESOURCES NO-GO "only ${free_after} GiB free after the builds"; exit 1
+          fi
+
+      - name: Pull Redis and RabbitMQ by digest
+        timeout-minutes: 4
+        run: |
+          source "$LIB"
+          images=$("${DC[@]}" config --images)
+          grep -qx 'rabbitmq:4-management' <<< "$images" || { result IMAGES FAIL "compose does not use rabbitmq:4-management"; exit 1; }
+          grep -qx 'redis:7-alpine' <<< "$images" || { result IMAGES FAIL "compose does not use redis:7-alpine"; exit 1; }
+          timeout 90 docker pull --quiet "rabbitmq@$RABBITMQ_DIGEST"
+          timeout 90 docker pull --quiet "redis@$REDIS_DIGEST"
+          docker tag "rabbitmq@$RABBITMQ_DIGEST" rabbitmq:4-management
+          docker tag "redis@$REDIS_DIGEST" redis:7-alpine
+          result IMAGES PASS "core and ml built from $TARGET_SHA on $(cut -d' ' -f5 "$EVID/base-image.txt"); brokers by digest"
+
+      - name: S1 - dynamic batching sweep (standalone worker per batch size)
+        timeout-minutes: 40
+        run: |
+          source "$LIB"
+          step_begin 40
+          health='import grpc, sys; from app.generated import inference_pb2 as pb, inference_pb2_grpc as rpc; r = rpc.InferenceStub(grpc.insecure_channel("127.0.0.1:50051")).Health(pb.HealthRequest(), timeout=3); sys.exit(0 if r.status == pb.SERVING else 1)'
+          serving() { hcap docker exec "$BATCH_WORKER" python -c "$health" > /dev/null 2>&1; }
+          for b in $BATCH_SIZES; do
+            name="s1-batch$b"; out="$EVID/s1/batch$b"
+            admit s1-batch "$name" || continue
+            log "S1: worker with DYNAMIC_BATCH_MAX_SIZE=$b"
+            hcap docker rm -f "$BATCH_WORKER" > /dev/null 2>&1 || true
+            # The Compose worker's image, CPU and memory limits and threads; no heartbeats,
+            # so it never joins a registry, and ports on loopback only: M6b is its only client.
+            hcap docker run -d --name "$BATCH_WORKER" --cpus 2 --memory 1g \
+              -p 127.0.0.1:50051:50051 -p 127.0.0.1:9100:9100 \
+              -e WORKER_GRPC_HOST=0.0.0.0 -e WORKER_GRPC_PORT=50051 -e METRICS_HOST=0.0.0.0 -e METRICS_PORT=9100 \
+              -e TORCH_NUM_THREADS=2 -e WORKER_HEARTBEAT_ENABLED=false \
+              -e DYNAMIC_BATCH_MAX_SIZE="$b" -e DYNAMIC_BATCH_MAX_WAIT_MS="$BATCH_MAX_WAIT_MS" \
+              ml-serving-ml:m4 python -m app.workers.inference_server > /dev/null
+            if ! wait_until "$WORKER_READY_TIMEOUT_S" 5 "batch-$b worker SERVING" serving; then
+              echo "worker did not become SERVING" > "$out-config.txt"
+              hcap docker logs "$BATCH_WORKER" > "$out-worker.log" 2>&1 || true
+              record_exit "$name" 99; continue
+            fi
+            seen=$(hcap docker exec "$BATCH_WORKER" python -c "from app.core.config import settings as s; print(s.dynamic_batch_max_size, s.dynamic_batch_max_wait_ms, s.worker_heartbeat_enabled)" || true)
+            logs=$(hcap docker logs "$BATCH_WORKER" 2>&1 || true)
+            if [[ "$seen" == "$b $BATCH_MAX_WAIT_MS False" ]] && grep -q "batches of up to $b images" <<< "$logs"; then
+              echo ok > "$out-config.txt"
+            else
+              echo "settings '$seen' or start-up log line do not show batch size $b" > "$out-config.txt"
+            fi
+            if [[ "$b" == "$(cut -d' ' -f1 <<< "$BATCH_SIZES")" ]]; then
+              hcap docker stats --no-stream --no-trunc --format '{{json .}}' "$BATCH_WORKER" > "$EVID/docker-stats-raw.jsonl" 2>&1 || true
+              py docker-stats "$EVID/docker-stats-raw.jsonl" "$BATCH_WORKER"
+            fi
+            curl -fsS --max-time 5 http://127.0.0.1:9100/metrics > "$out-metrics-before.txt" || true
+            sampler_start "$name" $(( UNIT_LIMIT + 120 )) --container "$BATCH_WORKER" --worker-metrics "batch-worker=http://127.0.0.1:9100/metrics"
+            rc=0
+            timeout --signal=INT --kill-after="$KILL_AFTER_S" "$UNIT_LIMIT" "$VENV/bin/python" scripts/benchmark_dynamic_batching.py \
+              --target 127.0.0.1:50051 --metrics-url http://127.0.0.1:9100/metrics --batch-size "$b" \
+              --declared-max-wait-ms "$BATCH_MAX_WAIT_MS" --concurrency "$M6B_CONCURRENCY" --requests "$M6B_REQUESTS" \
+              --warmup-requests "$M6B_WARMUP" --repeats "$M6B_REPEATS" --csv "$out.csv" --json "$out.json" \
+              > "$out.log" 2>&1 || rc=$?
+            record_exit "$name" "$rc"
+            tail -n 6 "$out.log" || true
+            sampler_stop "$name"
+            curl -fsS --max-time 5 http://127.0.0.1:9100/metrics > "$out-metrics-after.txt" || true
+            hcap docker logs --timestamps "$BATCH_WORKER" > "$out-worker.log" 2>&1 || true
+            # Largest "Running batch of N image(s)" line (warm-up included); 0 when not logged.
+            awk 'match($0, /Running batch of [0-9]+ image/) { split(substr($0, RSTART, RLENGTH), a, " "); if (a[4] + 0 > m) m = a[4] + 0 } END { print m + 0 }' \
+              "$out-worker.log" > "$out-log-max.txt"
+            timeout --kill-after="$HELPER_KILL_AFTER_S" $(( HELPER_TIMEOUT_S + 20 )) docker stop -t 20 "$BATCH_WORKER" > /dev/null || true
+            hcap docker rm -f "$BATCH_WORKER" > /dev/null 2>&1 || true
+          done
+          py s1
+
+      - name: Start the Compose stack (4 schedulers, benchmark limiter)
+        timeout-minutes: 17
+        run: |
+          source "$LIB"
+          step_begin 17
+          if ! admit stack stack; then
+            for r in $S2_RATES; do skip_unit "s2-rate$r" "not started: the stack was skipped"; done
+            for c in $S4_CONCURRENCY; do skip_unit "s4-conc$c" "not started: the stack was skipped"; done
+            for n in s3-restart s3-burst s3-recovery; do skip_unit "$n" "not started: the stack was skipped"; done
+            result STACK INCONCLUSIVE "skipped: its worst case did not fit the time budget (skipped.tsv)"; exit 1
+          fi
+          # Benchmark-only override, generated here and never committed: the API's
+          # limiter stays enabled with a capacity that does not bind at these rates.
+          cat > "$WORK/compose-ratelimit-override.yml" <<EOF
+          services:
+            api:
+              environment:
+                RATE_LIMIT_ENABLED: "true"
+                RATE_LIMIT_CAPACITY: "$BENCH_RATE_LIMIT_CAPACITY"
+                RATE_LIMIT_REFILL_PER_SECOND: "$BENCH_RATE_LIMIT_REFILL"
+          EOF
+          cp "$WORK/compose-ratelimit-override.yml" "$EVID/compose-ratelimit-override.yml"
+          hcap "${DC_BENCH[@]}" config --quiet
+          problems=()
+          timeout --kill-after="$KILL_AFTER_S" "$UNIT_LIMIT" "${DC_BENCH[@]}" up -d --wait --wait-timeout $(( UNIT_LIMIT - 60 )) --pull never --scale scheduler="$SCHEDULERS" \
+            || problems+=("docker compose up --wait failed")
+          hcap docker compose ps > "$EVID/compose-ps.txt" 2>&1 || true
+          rmq_version=$(hcap docker exec ml-serving-rabbitmq rabbitmq-diagnostics -q server_version | tail -1 | tr -d '[:space:]') || true
+          redis_version=$(rcli INFO server | awk -F: '/^redis_version:/ {print $2}' | tr -d '[:space:]') || true
+          echo "rabbitmq $rmq_version (rabbitmq@$RABBITMQ_DIGEST), redis $redis_version (redis@$REDIS_DIGEST)" | tee "$EVID/broker-versions.txt"
+          [[ "$rmq_version" == "$RABBITMQ_VERSION" && "$redis_version" == "$REDIS_VERSION" ]] || problems+=("broker versions $rmq_version/$redis_version")
+          limiter=$(api_limiter || true)
+          [[ "$limiter" == "True $BENCH_RATE_LIMIT_CAPACITY $BENCH_RATE_LIMIT_REFILL" ]] || problems+=("API limiter is '$limiter'")
+          mapfile -t schedulers < <(hcap docker ps --filter label=com.docker.compose.project=ml-serving \
+            --filter label=com.docker.compose.service=scheduler --format '{{.Names}}' | sort)
+          (( ${#schedulers[@]} == SCHEDULERS )) || problems+=("${#schedulers[@]} schedulers running")
+          one_worker() { [[ "$(healthy_workers)" == 1 ]]; }
+          wait_until "$STACK_READY_WAIT_S" 3 "one healthy worker registered" one_worker || problems+=("registry does not show one healthy worker")
+          consumers() { [[ "$(queue_field "$MAIN" 4)" == "$SCHEDULERS" ]]; }
+          wait_until "$STACK_READY_WAIT_S" 3 "$SCHEDULERS consumers on $MAIN" consumers || problems+=("main queue consumers $(queue_field "$MAIN" 4)")
+          [[ "$(queue_field "$DLQ" 2)" == 0 ]] || problems+=("$DLQ not empty")
+          queues | tee "$EVID/queues-baseline.tsv" || true
+          # Metrics are only exposed on the Compose network: read them at the container IPs.
+          targets=()
+          for c in "$API" "$WORKER" "${schedulers[@]}" ml-serving-worker-manager-1 ml-serving-maintenance-1 \
+                   ml-serving-redis ml-serving-rabbitmq; do
+            targets+=(--container "$c")
+          done
+          worker_ip=$(cip "$WORKER" || true)
+          targets+=(--worker-metrics "worker-1=http://$worker_ip:9100/metrics")
+          has_process_metrics "http://$worker_ip:9100/metrics" || problems+=("worker metrics at $worker_ip:9100 lack process_* metrics")
+          i=0
+          for s in "${schedulers[@]}"; do
+            i=$((i + 1)); ip=$(cip "$s" || true)
+            targets+=(--scheduler-metrics "scheduler-$i=http://$ip:9101/metrics")
+            has_process_metrics "http://$ip:9101/metrics" || problems+=("$s metrics at $ip:9101 lack process_* metrics")
+            echo "$s scheduler-$i $ip" >> "$EVID/metrics-targets.txt"
+          done
+          echo "$WORKER worker-1 $worker_ip" >> "$EVID/metrics-targets.txt"
+          targets+=(--allow-non-local)
+          printf '%s\n' "${targets[@]}" > "$WORK/compose-targets.args"
+          if (( ${#problems[@]} )); then result STACK FAIL "$(IFS='; '; echo "${problems[*]}")"; exit 1; fi
+          result STACK PASS "api, worker, $SCHEDULERS schedulers, manager, maintenance; limiter $limiter; metrics reachable"
+
+      - name: S2 - sustained jobs throughput (raised limiter)
+        timeout-minutes: 26
+        run: |
+          source "$LIB"
+          step_begin 26
+          mapfile -t targets < "$WORK/compose-targets.args"
+          for r in $S2_RATES; do
+            name="s2-rate$r"
+            admit s2-run "$name" || continue
+            job_keys > "$EVID/s2/$name.keys-before"
+            sampler_start "$name" $(( UNIT_LIMIT + DRAIN_TIMEOUT_S + 120 )) "${targets[@]}"
+            run_load "$name" "$UNIT_LIMIT" "$EVID/s2" --mode jobs --rate "$r" --warmup "$S2_WARMUP_S" \
+              --duration "$S2_DURATION_S" --max-in-flight "$S2_MAX_IN_FLIGHT" --poll-interval "$S2_POLL_INTERVAL_S" \
+              --poll-timeout "$POLL_TIMEOUT_S"
+            account_jobs "$EVID/s2" "$name"
+            sampler_stop "$name"
+            py m6a s2 "$name" sustained "$r"
+          done
+          py s2
+
+      - name: S4 - synchronous prediction baseline (raised limiter)
+        timeout-minutes: 10
+        run: |
+          source "$LIB"
+          step_begin 10
+          mapfile -t targets < "$WORK/compose-targets.args"
+          for c in $S4_CONCURRENCY; do
+            name="s4-conc$c"
+            admit s4-run "$name" || continue
+            sampler_start "$name" $(( UNIT_LIMIT + 120 )) "${targets[@]}"
+            run_load "$name" "$UNIT_LIMIT" "$EVID/s4" --mode predict --concurrency "$c" --warmup "$S4_WARMUP_S" \
+              --duration "$S4_DURATION_S"
+            sampler_stop "$name"
+            py m6a s4 "$name" predict "$c"
+          done
+          py s4
+
+      - name: S3 - rate-limiter burst (default limiter restored)
+        timeout-minutes: 20
+        run: |
+          source "$LIB"
+          step_begin 20
+          mapfile -t targets < "$WORK/compose-targets.args"
+          if ! admit s3-restart s3-restart; then
+            for n in s3-burst s3-recovery; do skip_unit "$n" "not started: s3-restart was skipped"; done
+            py s3; exit 0
+          fi
+          # Recreate only the API from docker-compose.yml alone: Compose's default limiter.
+          timeout --kill-after="$KILL_AFTER_S" "$UNIT_LIMIT" "${DC[@]}" up -d --wait --wait-timeout $(( UNIT_LIMIT - 30 )) --pull never --no-deps --force-recreate api \
+            || { result S3-BURST FAIL "the API did not restart with the default limiter"; exit 0; }
+          limiter=$(api_limiter || true)
+          echo "API limiter after restore: $limiter" | tee "$EVID/s3/limiter.txt"
+          [[ "$limiter" == "$DEFAULT_RATE_LIMIT" ]] || { result S3-BURST FAIL "API limiter is '$limiter', not '$DEFAULT_RATE_LIMIT'"; exit 0; }
+          sleep "$S3_REFILL_WAIT_S"
+          if ! admit s3-burst s3-burst; then
+            skip_unit s3-recovery "not started: s3-burst was skipped"
+            py s3; exit 0
+          fi
+          job_keys > "$EVID/s3/s3-burst.keys-before"
+          sampler_start s3-burst 900 "${targets[@]}"
+          run_load s3-burst "$UNIT_LIMIT" "$EVID/s3" --mode jobs --rate "$S3_BURST_RATE" --warmup 0 \
+            --duration "$S3_BURST_DURATION_S" --max-in-flight 32 --poll-timeout "$POLL_TIMEOUT_S" --max-error-rate 1
+          account_jobs "$EVID/s3" s3-burst
+          recovery=0
+          if admit s3-recovery s3-recovery; then
+            recovery=1
+            job_keys > "$EVID/s3/s3-recovery.keys-before"
+            sleep "$S3_REFILL_WAIT_S"
+            run_load s3-recovery "$UNIT_LIMIT" "$EVID/s3" --mode jobs --rate 1 --warmup 0 \
+              --duration "$S3_RECOVERY_DURATION_S" --poll-timeout "$POLL_TIMEOUT_S"
+            account_jobs "$EVID/s3" s3-recovery
+          fi
+          sampler_stop s3-burst
+          py m6a s3 s3-burst burst "$S3_BURST_RATE"
+          if (( recovery )); then py m6a s3 s3-recovery recovery 1; fi
+          py s3
+
+      - name: Collect evidence
+        if: ${{ always() }}
+        timeout-minutes: 3
+        run: |
+          source "$LIB" 2>/dev/null || exit 0
+          mkdir -p "$EVID/containers"
+          docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}' > "$EVID/containers.tsv" 2>&1 || true
+          for c in $(docker ps -a --format '{{.Names}}' | grep '^ml-serving-' || true); do
+            timeout 20 docker logs --timestamps "$c" > "$EVID/containers/$c.log" 2>&1 || true
+            # Templated fields only: a full `docker inspect` would include env values.
+            docker inspect -f '{{.Name}} status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$c" >> "$EVID/container-states.txt" 2>&1 || true
+          done
+          timeout 30 docker stats --no-stream --no-trunc --format '{{json .}}' > "$EVID/docker-stats-final.jsonl" 2>&1 || true
+          queues > "$EVID/queues-final.tsv" 2>&1 || true
+          df -h > "$EVID/df-after.txt"; free -m > "$EVID/free-after.txt"
+
+      - name: Tear down (background processes, containers, credentials)
+        if: ${{ always() }}
+        timeout-minutes: 4
+        run: |
+          [[ -n "${EVID:-}" && -d "$EVID" ]] || exit 0
+          problems=()
+          if [[ -f "$WORK/sampler-pids" ]]; then
+            while read -r name pid; do
+              if kill -0 "$pid" 2>/dev/null; then
+                touch "$WORK/stop-$name"; sleep 3
+                kill -TERM "$pid" 2>/dev/null || true; sleep 2; kill -KILL "$pid" 2>/dev/null || true
+                echo "::warning::sampler $name was still running at teardown and was stopped"
+              fi
+            done < "$WORK/sampler-pids"
+          fi
+          docker rm -f ml-serving-m6-batch-worker > /dev/null 2>&1 || true
+          [[ -f .env ]] && timeout 180 docker compose --profile app down -v --remove-orphans --timeout 60 || true
+          left=$(docker ps -aq --filter label=com.docker.compose.project=ml-serving | wc -l)
+          (( left == 0 )) || problems+=("$left Compose container(s) left")
+          [[ -z "$(docker ps -aq --filter name=^ml-serving-m6-batch-worker$)" ]] || problems+=("batch worker left")
+          if pgrep -f 'scripts/(sample_resources|load_test|benchmark_dynamic_batching)\.py' > /dev/null; then
+            problems+=("benchmark processes still running")
+          fi
+          rm -f .env
+          if (( ${#problems[@]} )); then
+            printf 'TEARDOWN\tFAIL\t%s\n' "$(IFS='; '; echo "${problems[*]}")" >> "$EVID/results.tsv"
+          else
+            printf 'TEARDOWN\tPASS\tno container, sampler or load process left; .env removed\n' >> "$EVID/results.tsv"
+          fi
+
+      - name: Write the benchmark summary
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          [[ -f "${PY:-/nonexistent}" ]] || exit 0
+          python_bin="$VENV/bin/python"; [[ -x "$python_bin" ]] || python_bin=python3
+          "$python_bin" "$PY" summary || echo "::warning::summary generation failed"
+
+      - name: Scan evidence for secrets
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          [[ -f "${WORK:-/nonexistent}/secrets.txt" && -d "$EVID" ]] || { echo "Nothing to scan."; exit 0; }
+          hits=0
+          while IFS= read -r secret; do
+            [[ -n "$secret" ]] || continue
+            while IFS= read -r file; do
+              echo "::warning::Removed $file from the evidence: it contained a credential."
+              rm -f -- "$file"; hits=1
+            done < <(grep -rlF -- "$secret" "$EVID" || true)
+          done < "$WORK/secrets.txt"
+          # Also any credential assignment or GitHub token, whatever its value.
+          while IFS= read -r file; do
+            echo "::warning::Removed $file from the evidence: it matched a credential pattern."
+            rm -f -- "$file"; hits=1
+          done < <(grep -rlE '(REDIS|RABBITMQ)_PASSWORD=|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}' "$EVID" || true)
+          if (( hits )); then
+            printf 'SECRET-SCAN\tFAIL\tcredential found in evidence; affected files removed\n' >> "$EVID/results.tsv"
+            exit 1
+          fi
+          printf 'SECRET-SCAN\tPASS\tno credential in the evidence\n' >> "$EVID/results.tsv"
+          echo "No credential found in the evidence."
+
+      - name: Upload evidence
+        if: ${{ always() }}
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m6-benchmark-${{ github.run_id }}
+          path: ${{ runner.temp }}/m6bench/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Verdict
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          rm -f "${WORK:-/nonexistent}/secrets.txt"
+          results="${EVID:-/nonexistent}/results.tsv"
+          {
+            echo "## M6 benchmark"
+            echo
+            echo "Source commit: \`$TARGET_SHA\`"
+            echo
+            echo "| Check | Result | Detail |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          all_pass=1
+          for check in SOURCE RESOURCES IMAGES DOCKER-STATS S1-BATCHING STACK S2-SUSTAINED S4-PREDICT S3-BURST \
+                       RESOURCE-EVIDENCE SUMMARY TEARDOWN SECRET-SCAN; do
+            line=""
+            if [[ -f "$results" ]]; then line=$(awk -F'\t' -v c="$check" '$1==c' "$results" | tail -1); fi
+            status=$(cut -f2 <<< "$line"); detail=$(cut -f3 <<< "$line")
+            [[ -n "$status" ]] || { status="NOT RUN"; detail="-"; }
+            [[ "$status" == PASS ]] || all_pass=0
+            printf '| %s | %s | %s |\n' "$check" "$status" "${detail//|/\\|}" >> "$GITHUB_STEP_SUMMARY"
+          done
+          if [[ -f "${EVID:-/nonexistent}/summary.md" ]]; then
+            { echo; cat "$EVID/summary.md"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if (( all_pass )); then
+            echo -e "\n**Overall: PASS**" >> "$GITHUB_STEP_SUMMARY"; echo "Overall: PASS"
+          else
+            echo -e "\n**Overall: NOT PASSED** (see the table and the evidence artifact)" >> "$GITHUB_STEP_SUMMARY"
+            echo "Overall: NOT PASSED"; exit 1
+          fi
