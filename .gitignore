@@ -40,3 +40,17 @@ Thumbs.db
 build/
 dist/
 *.egg-info/
+
+# Local databases and logs
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# Local development and credentials
+.claude/
+env/
+*.pem
+*.key
+kubeconfig
+*.bundle

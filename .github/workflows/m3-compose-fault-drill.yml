@@ -1,0 +1,897 @@
+# M3 real Docker Compose fault-tolerance drill (manual only).
+#
+# Builds the existing `core` and `ml` images from one pinned commit, runs the
+# 11 existing live integration tests in tests/test_remote_pipeline_integration.py
+# unchanged, then drills the containerized stack:
+#   Phase 1  docker kill of an inference worker during active inference
+#            -> gRPC failover inside the same attempt, no job lost
+#   Phase 2  docker kill of a scheduler while it provably holds a claimed job
+#            -> RabbitMQ redelivery to the other scheduler, BUSY until the
+#               lease expires, completed on attempt 2
+#   Phase 3  dead-lettering: a malformed message (published through the
+#            RabbitMQ management API) and a job whose image is missing
+#
+# Safety:
+# - Only `workflow_dispatch`, and the job runs only when the confirmation
+#   input is typed exactly. No push, pull_request or schedule trigger.
+# - GitHub-hosted ubuntu-24.04, read-only token, one run at a time, bounded
+#   job, step and polling timeouts.
+# - Fresh random credentials per run, masked before use, never printed or
+#   uploaded; uploaded evidence is scanned for them before upload.
+# - Nothing outside the disposable runner is contacted except package and
+#   image registries; no preinstalled tool is deleted to free disk space.
+# - Actions pinned to full commit SHAs; Redis and RabbitMQ pulled by digest
+#   and re-tagged to the tags docker-compose.yml expects (Compose unchanged).
+
+name: M3 Compose fault drill
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type RUN-M3-DRILL to start (uses about 30-45 runner minutes)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m3-compose-fault-drill
+  cancel-in-progress: false
+
+env:
+  # The reviewed commit under test, and the M3R commit it must contain.
+  TARGET_SHA: 84927932bf9ac5b4552871d5fcb01be5f7741b44
+  M3R_SHA: 5551bc9bd035005f792b9f6fa8dd46a1efd0a4b6
+  EXPECTED_TESTS: "11"
+  # Broker images by digest (Docker Hub multi-arch indexes, checked to exist
+  # with linux/amd64): rabbitmq:4.4.2-management and redis:7.4.12-alpine.
+  RABBITMQ_DIGEST: sha256:55a4d0c7057da93a9888eaba861745a673c863b6fd161e2bb01f0de4802c1df5
+  RABBITMQ_VERSION: "4.4.2"
+  REDIS_DIGEST: sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+  REDIS_VERSION: "7.4.12"
+  # Resource gate (checked before any build). NO-GO below these values.
+  MIN_CPUS: "2"
+  MIN_MEM_TOTAL_GIB: "6"
+  MIN_MEM_AVAILABLE_GIB: "4"
+  MIN_FREE_DISK_GIB: "8"
+  MIN_FREE_DISK_AFTER_BUILD_GIB: "2"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_NO_CACHE_DIR: "1"
+
+jobs:
+  drill:
+    if: ${{ inputs.confirm == 'RUN-M3-DRILL' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Prepare work directories
+        run: |
+          WORK="$RUNNER_TEMP/m3drill"
+          mkdir -p "$WORK/evidence"
+          {
+            echo "WORK=$WORK"
+            echo "EVID=$WORK/evidence"
+            echo "LIB=$WORK/lib.sh"
+            echo "VENV=$WORK/venv"
+            echo "NETRC=$WORK/rabbitmq.netrc"
+            echo "IMG=$WORK/drill.jpg"
+          } >> "$GITHUB_ENV"
+
+      - name: Check out the target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the exact target commit
+        run: |
+          head="$(git rev-parse HEAD)"
+          echo "HEAD: $head"
+          if [[ "$head" != "$TARGET_SHA" ]]; then
+            echo "::error::Checked-out commit $head is not the target $TARGET_SHA"; exit 1
+          fi
+          git merge-base --is-ancestor "$M3R_SHA" HEAD || { echo "::error::M3R commit $M3R_SHA is not in the history"; exit 1; }
+          if [[ -n "$(git status --porcelain)" ]]; then echo "::error::Working tree is not clean"; exit 1; fi
+          for f in Dockerfile .dockerignore docker-compose.yml rabbitmq.conf requirements.txt \
+                   requirements-core.txt requirements-ml.txt tests/test_remote_pipeline_integration.py \
+                   app/api/rate_limit.py app/workers/scheduler.py app/workers/inference_server.py; do
+            [[ -f "$f" ]] || { echo "::error::Missing $f"; exit 1; }
+          done
+          n="$(grep -c '^def test_' tests/test_remote_pipeline_integration.py)"
+          echo "Test functions in tests/test_remote_pipeline_integration.py: $n"
+          [[ "$n" == "$EXPECTED_TESTS" ]] || { echo "::error::Expected $EXPECTED_TESTS tests, found $n"; exit 1; }
+          git log -1 --format='%H %s' > "$EVID/commit.txt"
+
+      - name: Write the drill helper library
+        run: |
+          cat > "$LIB" <<'LIBEOF'
+          # Helpers shared by the drill steps (sourced; never committed).
+          DC=(docker compose --profile app --profile multi-worker)
+          MAIN=ml.jobs.image_classification
+          DLQ=ml.jobs.dead
+          D5=ml.jobs.delay.5000ms
+          D15=ml.jobs.delay.15000ms
+          WORKER1=ml-serving-inference-worker-1
+          WORKER2=ml-serving-inference-worker-2-1
+          S1=ml-serving-scheduler-1
+          S2=ml-serving-scheduler-2
+
+          log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+          now_epoch() { date -u +%s.%N; }
+          now_iso() { date -u +%Y-%m-%dT%H:%M:%S.%NZ; }
+
+          # wait_until TIMEOUT_S INTERVAL_S DESCRIPTION COMMAND... (bounded; returns 1 on timeout)
+          wait_until() {
+            local timeout=$1 interval=$2 what=$3; shift 3
+            local deadline=$(( $(date +%s) + timeout ))
+            until "$@"; do
+              if (( $(date +%s) >= deadline )); then log "TIMEOUT after ${timeout}s: $what"; return 1; fi
+              sleep "$interval"
+            done
+            log "OK: $what"
+          }
+
+          # Redis DB 0 inside the Redis container; it authenticates with its own
+          # REDISCLI_AUTH, so no password is passed or printed here.
+          rcli() { docker exec ml-serving-redis redis-cli "$@"; }
+
+          # One snapshot of the queues: name, ready, unacked, consumers (tab-separated).
+          queues() { docker exec ml-serving-rabbitmq rabbitmqctl -q list_queues name messages_ready messages_unacknowledged consumers; }
+          # queue_field QUEUE COLUMN (2 ready, 3 unacked, 4 consumers) -> value or "missing"
+          queue_field() { queues | awk -F'\t' -v q="$1" -v c="$2" '$1==q {print $c; f=1} END {if (!f) print "missing"}'; }
+          # Main and both delay queues empty (ready and unacked 0), from one snapshot.
+          queues_idle() {
+            queues | awk -F'\t' -v a="$MAIN" -v b="$D5" -v c="$D15" '
+              $1==a || $1==b || $1==c { seen++; if ($2 != 0 || $3 != 0) bad=1 }
+              END { exit (seen == 3 && !bad) ? 0 : 1 }'
+          }
+
+          # ml_inference_in_flight of one worker, or -1 if it cannot be read.
+          inflight() {
+            { docker exec "$1" python -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/metrics', timeout=2).read().decode())" 2>/dev/null || true; } \
+              | awk '/^ml_inference_in_flight /{print int($2); f=1} END {if (!f) print -1}'
+          }
+          # logs_contain CONTAINER SINCE PATTERN (here-string: no SIGPIPE under pipefail)
+          logs_contain() { grep -qE -- "$3" <<< "$(docker logs --since "$2" "$1" 2>&1)"; }
+
+          # Registry records with capacity > 0, state active and a heartbeat at most
+          # 10 s old by Redis TIME (the HEALTHY rule of the worker registry).
+          healthy_workers() {
+            local t now_ms count=0 key cap state hb
+            read -r -a t < <(rcli TIME | paste -sd' ')
+            now_ms=$(( t[0] * 1000 + t[1] / 1000 ))
+            while read -r key; do
+              [[ -n "$key" ]] || continue
+              read -r cap state hb < <(rcli HMGET "$key" capacity state last_heartbeat_ms | paste -sd' ')
+              if [[ "$cap" =~ ^[0-9]+$ && "$hb" =~ ^[0-9]+$ && "$state" == active ]] && (( cap > 0 && now_ms - hb <= 10000 )); then
+                count=$((count + 1))
+              fi
+            done < <(rcli --scan --pattern 'worker:*')
+            echo "$count"
+          }
+
+          # submit COUNT IDFILE: paced for the M3R limiter (10 burst, 2/s per client
+          # address); HTTP 429 is retried and counted, never dropped silently.
+          submit() {
+            local want=$1 out=$2 got=0 r429=0 tries=0 code
+            while (( got < want )); do
+              tries=$((tries + 1))
+              if (( tries > want * 5 )); then log "submit: too many attempts ($tries)"; return 1; fi
+              code=$(curl -sS -o "$WORK/resp.json" -w '%{http_code}' --max-time 15 \
+                       -F "file=@$IMG;type=image/jpeg" http://127.0.0.1:8000/v1/jobs) || code=000
+              case "$code" in
+                202) python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["job_id"])' "$WORK/resp.json" >> "$out"
+                     got=$((got + 1)); sleep 0.55 ;;
+                429) r429=$((r429 + 1)); sleep 1 ;;
+                *)   log "submit: unexpected HTTP $code"; return 1 ;;
+              esac
+            done
+            echo "$r429" > "$out.429"
+            log "submitted $got job(s); HTTP 429 responses retried: $r429"
+          }
+
+          # job_states IDFILE -> "STATUS<TAB>ATTEMPTS" per job, in file order.
+          job_states() { sed 's/.*/HMGET job:& status attempts/' "$1" | docker exec -i ml-serving-redis redis-cli | paste - -; }
+          count_status() { job_states "$1" | awk -F'\t' -v s="$2" '$1==s' | wc -l; }
+          all_terminal() {
+            local n done_n
+            n=$(wc -l < "$1")
+            done_n=$(job_states "$1" | awk -F'\t' '$1=="COMPLETED" || $1=="FAILED"' | wc -l)
+            [[ "$done_n" -eq "$n" ]]
+          }
+          images_left() { docker exec ml-serving-api-1 sh -c 'ls -A /data/images | wc -l'; }
+
+          # result PHASE STATUS DETAIL (STATUS: PASS, FAIL, INCONCLUSIVE, NO-GO)
+          result() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$EVID/results.tsv"; log "RESULT $1: $2 - $3"; }
+          LIBEOF
+          echo "Helper library written."
+
+      - name: Resource gate (before any build)
+        run: |
+          source "$LIB"
+          cpus=$(nproc)
+          mem_total_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+          mem_avail_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          free_root=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          free_docker=$(df -BG --output=avail "$docker_root" | tail -1 | tr -dc '0-9')
+          {
+            echo "cpus=$cpus"
+            echo "cpu_model=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)"
+            echo "mem_total_gib=$(( mem_total_kib / 1048576 ))"
+            echo "mem_available_gib=$(( mem_avail_kib / 1048576 ))"
+            echo "free_disk_root_gib=$free_root"
+            echo "docker_root=$docker_root free_gib=$free_docker"
+          } | tee "$EVID/resources-before.txt"
+          df -h > "$EVID/df-before.txt"; free -m > "$EVID/free-before.txt"
+          reasons=()
+          (( cpus >= MIN_CPUS )) || reasons+=("cpus $cpus < $MIN_CPUS")
+          (( mem_total_kib >= MIN_MEM_TOTAL_GIB * 1048576 )) || reasons+=("total memory below $MIN_MEM_TOTAL_GIB GiB")
+          (( mem_avail_kib >= MIN_MEM_AVAILABLE_GIB * 1048576 )) || reasons+=("available memory below $MIN_MEM_AVAILABLE_GIB GiB")
+          (( free_root >= MIN_FREE_DISK_GIB )) || reasons+=("free disk on / ${free_root} GiB < $MIN_FREE_DISK_GIB GiB")
+          (( free_docker >= MIN_FREE_DISK_GIB )) || reasons+=("free disk for Docker ${free_docker} GiB < $MIN_FREE_DISK_GIB GiB")
+          if (( ${#reasons[@]} > 0 )); then
+            result RESOURCES NO-GO "$(IFS='; '; echo "${reasons[*]}")"
+            echo "::error::NO-GO: ${reasons[*]} (no preinstalled tools are deleted to make room)"
+            exit 1
+          fi
+          result RESOURCES PASS "cpus=$cpus, free disk ${free_root} GiB"
+
+      - name: Generate per-run credentials (masked, never printed)
+        run: |
+          umask 077
+          redis_password="$(openssl rand -hex 24)"
+          rabbitmq_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$redis_password"
+          echo "::add-mask::$rabbitmq_password"
+          printf 'REDIS_PASSWORD=%s\nRABBITMQ_USER=%s\nRABBITMQ_PASSWORD=%s\n' \
+            "$redis_password" drill "$rabbitmq_password" > .env
+          printf 'machine 127.0.0.1 login %s password %s\n' drill "$rabbitmq_password" > "$NETRC"
+          echo "Wrote .env and the management-API netrc file (mode 600)."
+
+      - name: Record tool versions and validate Compose
+        run: |
+          source "$LIB"
+          {
+            docker version --format 'docker client {{.Client.Version}} / server {{.Server.Version}}'
+            docker compose version
+            docker buildx version
+            python3 --version
+          } | tee "$EVID/versions.txt"
+          # --quiet: validate without printing the interpolated (secret) values.
+          "${DC[@]}" config --quiet
+          echo "Compose configuration is valid."
+
+      - name: Build the core and ml images
+        timeout-minutes: 40
+        run: |
+          source "$LIB"
+          timeout 1200 docker build --progress=plain --target core -t ml-serving-core:m4 . > "$EVID/build-core.log" 2>&1 \
+            || { tail -50 "$EVID/build-core.log"; exit 1; }
+          timeout 1800 docker build --progress=plain --target ml -t ml-serving-ml:m4 . > "$EVID/build-ml.log" 2>&1 \
+            || { tail -50 "$EVID/build-ml.log"; exit 1; }
+          docker run --rm --network none --entrypoint python ml-serving-core:m4 \
+            -c "import importlib.util as u, sys; sys.exit(u.find_spec('torch') is not None)" \
+            || { echo "::error::core image contains torch"; exit 1; }
+          torch_version=$(docker run --rm --network none --entrypoint python ml-serving-ml:m4 -c "import torch; print(torch.__version__)")
+          [[ "$torch_version" == "2.14.1+cpu" ]] || { echo "::error::ml image torch is $torch_version"; exit 1; }
+          docker run --rm --network none --entrypoint test ml-serving-ml:m4 -f /app/app/api/rate_limit.py \
+            || { echo "::error::M3R code missing from the ml image"; exit 1; }
+          docker images --format '{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}' | grep ml-serving | tee "$EVID/images.tsv"
+          free_after=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "free disk after builds: ${free_after} GiB" | tee "$EVID/resources-after-build.txt"
+          if (( free_after < MIN_FREE_DISK_AFTER_BUILD_GIB )); then
+            result RESOURCES NO-GO "only ${free_after} GiB free after the builds"
+            echo "::error::NO-GO: only ${free_after} GiB free after the builds"; exit 1
+          fi
+          echo "core: torch-free; ml: torch $torch_version; M3R present."
+
+      - name: Start Redis and RabbitMQ (pinned images)
+        timeout-minutes: 8
+        run: |
+          source "$LIB"
+          # The tags docker-compose.yml expects, read from Compose itself.
+          images=$("${DC[@]}" config --images)
+          grep -qx 'rabbitmq:4-management' <<< "$images" || { result IMAGES FAIL "compose does not use rabbitmq:4-management"; exit 1; }
+          grep -qx 'redis:7-alpine' <<< "$images" || { result IMAGES FAIL "compose does not use redis:7-alpine"; exit 1; }
+          # Pull by digest, then tag locally, so Compose never resolves a moving tag.
+          timeout 300 docker pull --quiet "rabbitmq@$RABBITMQ_DIGEST"
+          timeout 300 docker pull --quiet "redis@$REDIS_DIGEST"
+          docker tag "rabbitmq@$RABBITMQ_DIGEST" "rabbitmq:$RABBITMQ_VERSION-management"
+          docker tag "rabbitmq@$RABBITMQ_DIGEST" rabbitmq:4-management
+          docker tag "redis@$REDIS_DIGEST" "redis:$REDIS_VERSION-alpine"
+          docker tag "redis@$REDIS_DIGEST" redis:7-alpine
+          timeout 300 docker compose up -d --wait --pull never redis rabbitmq
+          docker compose ps
+          rmq_version=$(docker exec ml-serving-rabbitmq rabbitmq-diagnostics -q server_version | tail -1 | tr -d '[:space:]')
+          redis_version=$(rcli INFO server | awk -F: '/^redis_version:/ {print $2}' | tr -d '[:space:]')
+          {
+            echo "rabbitmq image rabbitmq@$RABBITMQ_DIGEST server_version=$rmq_version"
+            echo "redis image redis@$REDIS_DIGEST redis_version=$redis_version"
+          } | tee "$EVID/broker-versions.txt"
+          if [[ "$rmq_version" != "$RABBITMQ_VERSION" || "$redis_version" != "$REDIS_VERSION" ]]; then
+            result IMAGES FAIL "RabbitMQ $rmq_version (want $RABBITMQ_VERSION), Redis $redis_version (want $REDIS_VERSION)"; exit 1
+          fi
+          result IMAGES PASS "RabbitMQ $rmq_version, Redis $redis_version, pulled by digest"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install the test environment (CPU-only torch)
+        timeout-minutes: 20
+        run: |
+          source "$LIB"
+          python -m venv "$VENV"
+          # Plain PyPI would install the CUDA build on Linux (several GB):
+          # install the CPU pair first and pin it, as the Dockerfile does.
+          "$VENV/bin/pip" install --index-url https://download.pytorch.org/whl/cpu \
+            "torch==2.14.1+cpu" "torchvision==0.29.1+cpu"
+          printf 'torch==2.14.1+cpu\ntorchvision==0.29.1+cpu\n' > "$WORK/cpu-constraints.txt"
+          "$VENV/bin/pip" install -r requirements.txt -c "$WORK/cpu-constraints.txt"
+          "$VENV/bin/pip" check
+          "$VENV/bin/python" -c "import torch, sys; print('torch', torch.__version__); sys.exit(torch.version.cuda is not None)"
+          "$VENV/bin/pip" freeze > "$EVID/pip-freeze.txt"
+
+      - name: Declare the production RabbitMQ topology
+        run: |
+          source "$LIB"
+          # The DLQ tests count the production `ml.jobs.dead` with a passive
+          # declare, which fails on a fresh broker. Declare the topology with
+          # the project's own function, exactly as the API and scheduler do.
+          "$VENV/bin/python" - <<'PY'
+          import asyncio
+
+          import aio_pika
+
+          from app.core.config import settings
+          from app.services.job_queue import JobTopology, declare_job_topology
+
+
+          async def main() -> None:
+              connection = await aio_pika.connect(
+                  host=settings.rabbitmq_host,
+                  port=settings.rabbitmq_port,
+                  virtualhost=settings.rabbitmq_vhost,
+                  login=settings.rabbitmq_user,
+                  password=settings.rabbitmq_password,
+                  timeout=10,
+              )
+              try:
+                  channel = await connection.channel()
+                  await declare_job_topology(channel, JobTopology.from_settings(settings))
+              finally:
+                  await connection.close()
+
+
+          asyncio.run(main())
+          print("Production topology declared.")
+          PY
+          queues | tee "$EVID/queues-baseline.tsv"
+          [[ "$(queue_field "$DLQ" 2)" == 0 ]] || { echo "::error::$DLQ is not empty on a fresh broker"; exit 1; }
+
+      - name: Run the 11 existing live integration tests
+        timeout-minutes: 25
+        run: |
+          source "$LIB"
+          set +e
+          timeout 1320 "$VENV/bin/python" -m pytest tests/test_remote_pipeline_integration.py \
+            -v -rfEs -p no:cacheprovider --junitxml="$EVID/pytest-junit.xml" 2>&1 | tee "$EVID/pytest.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          counts=$(python3 - "$EVID/pytest-junit.xml" <<'PY' || echo "unreadable"
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse(sys.argv[1]).getroot()
+          suite = root if root.tag == "testsuite" else root.find("testsuite")
+          print(" ".join(f"{k}={suite.get(k, '0')}" for k in ("tests", "failures", "errors", "skipped")))
+          PY
+          )
+          echo "pytest exit=$rc junit: $counts"
+          leftover_db15=$(rcli -n 15 DBSIZE)
+          leftover_queues=$(queues | awk -F'\t' '$1 ~ /^ml\.jobs\.test/' | wc -l)
+          leftover_exchanges=$(docker exec ml-serving-rabbitmq rabbitmqctl -q list_exchanges name | awk -F'\t' '$1 ~ /^ml\.jobs\.test/' | wc -l)
+          dlq=$(queue_field "$DLQ" 2)
+          echo "after tests: Redis DB 15 keys=$leftover_db15, test queues=$leftover_queues, test exchanges=$leftover_exchanges, $DLQ ready=$dlq"
+          if [[ $rc -eq 0 && "$counts" == "tests=$EXPECTED_TESTS failures=0 errors=0 skipped=0" \
+                && "$leftover_db15" == 0 && "$leftover_queues" == 0 && "$leftover_exchanges" == 0 && "$dlq" == 0 ]]; then
+            result TESTS PASS "$counts; no leftovers"
+          else
+            result TESTS FAIL "exit=$rc; $counts; db15=$leftover_db15; test queues=$leftover_queues; test exchanges=$leftover_exchanges; dlq=$dlq"
+            exit 1
+          fi
+
+      - name: Start the application stack (no schedulers yet)
+        timeout-minutes: 12
+        run: |
+          source "$LIB"
+          timeout 600 "${DC[@]}" up -d --wait --no-build --pull never \
+            worker-manager inference-worker inference-worker-2 api maintenance
+          "${DC[@]}" ps
+          curl -fsS --max-time 5 http://127.0.0.1:8000/health > /dev/null
+          two_healthy() { [[ "$(healthy_workers)" -eq 2 ]]; }
+          wait_until 90 3 "2 HEALTHY workers in the registry" two_healthy
+          [[ "$(queue_field "$MAIN" 4)" == 0 ]] || { echo "::error::unexpected consumer on $MAIN"; exit 1; }
+          docker run --rm --network none -u "$(id -u):$(id -g)" -v "$WORK:/out" --entrypoint python ml-serving-ml:m4 \
+            -c "from PIL import Image; Image.effect_noise((640, 480), 64).convert('RGB').save('/out/drill.jpg', quality=90)"
+          ls -l "$IMG"
+
+      - name: "Phase 1: kill an inference worker during active inference"
+        timeout-minutes: 15
+        run: |
+          source "$LIB"
+          trap 'result PHASE1 FAIL "unexpected error at step line $LINENO"' ERR
+          P1="$WORK/p1.ids"; : > "$P1"
+          submit 120 "$P1"
+          backlog_ready() { [[ "$(queue_field "$MAIN" 2)" == 120 ]]; }
+          wait_until 60 2 "120 messages ready with no consumer" backlog_ready
+
+          P1_START=$(now_iso)
+          timeout 180 "${DC[@]}" up -d --no-recreate --no-build --pull never --scale scheduler=2 scheduler
+          two_consumers() { [[ "$(queue_field "$MAIN" 4)" == 2 ]]; }
+          wait_until 90 1 "2 scheduler consumers on $MAIN" two_consumers
+
+          killed=""; t_kill=""; deadline=$(( $(date +%s) + 60 ))
+          while [[ -z "$killed" ]] && (( $(date +%s) < deadline )); do
+            for c in "$WORKER1" "$WORKER2"; do
+              v=$(inflight "$c")
+              if [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 1 )); then
+                t_kill=$(now_epoch); docker kill "$c" > /dev/null
+                killed=$c; log "killed $c with $v call(s) in flight"; break
+              fi
+            done
+          done
+          if [[ -z "$killed" ]]; then
+            result PHASE1 INCONCLUSIVE "no worker had a call in flight within 60 s"; exit 1
+          fi
+          echo "$killed" > "$WORK/phase1.killed"
+          if [[ "$killed" == "$WORKER1" ]]; then killed_addr="inference-worker:50051"; else killed_addr="inference-worker-2:50051"; fi
+
+          if ! wait_until 300 5 "all 120 phase-1 jobs finished" all_terminal "$P1"; then
+            job_states "$P1" | sort | uniq -c
+            result PHASE1 FAIL "not all jobs finished within 300 s"; exit 1
+          fi
+          wait_until 60 3 "main and delay queues empty" queues_idle || true
+          job_states "$P1" | sort | uniq -c | tee "$EVID/p1-summary.txt"
+          docker logs --timestamps --since "$P1_START" "$S1" > "$EVID/p1-scheduler-1.log" 2>&1
+          docker logs --timestamps --since "$P1_START" "$S2" > "$EVID/p1-scheduler-2.log" 2>&1
+
+          analysis=$(python3 - "$killed_addr" "$t_kill" "$EVID/p1-scheduler-1.log" "$EVID/p1-scheduler-2.log" <<'PY'
+          import re
+          import sys
+          from datetime import datetime, timezone
+
+          addr, t_kill, files = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
+          start_re = re.compile(r"Job (\S+): attempt (\d+)/\d+ started\.")
+          over_re = re.compile(r"Job (\S+): worker (\S+) failed \((\w+)\); failing over to worker (\S+)\.")
+
+
+          def ts(line):
+              stamp = line.split(" ", 1)[0].rstrip("Z")
+              whole, _, frac = stamp.partition(".")
+              base = datetime.strptime(whole, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+              return base + (float("0." + frac) if frac else 0.0)
+
+
+          mid_call = window = other = 0
+          for path in files:
+              last_start = {}
+              for line in open(path, encoding="utf-8", errors="replace"):
+                  if m := start_re.search(line):
+                      last_start[m.group(1)] = ts(line)
+                  elif m := over_re.search(line):
+                      job, failed, error = m.group(1), m.group(2), m.group(3)
+                      if failed != addr or error != "WorkerUnavailableError":
+                          other += 1
+                      elif job in last_start and last_start[job] < t_kill <= ts(line):
+                          mid_call += 1
+                      else:
+                          window += 1
+          print(f"{mid_call} {window} {other}")
+          PY
+          )
+          read -r mid_call window_failovers other_failovers <<< "$analysis"
+          n=$(wc -l < "$P1"); completed=$(count_status "$P1" COMPLETED); failed=$(count_status "$P1" FAILED)
+          retried=$(job_states "$P1" | awk -F'\t' '$2 != 1' | wc -l)
+          dlq=$(queue_field "$DLQ" 2); images=$(images_left)
+          state=$(docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}' "$killed")
+          detail="submitted=$n completed=$completed failed=$failed attempts>1=$retried; failovers from $killed_addr: mid-call=$mid_call, after-kill=$window_failovers; other=$other_failovers; dlq=$dlq images=$images; killed $killed ($state); 429s=$(cat "$P1.429")"
+          echo "$detail" | tee "$EVID/p1-result.txt"
+          if [[ "$completed" != "$n" || "$failed" != 0 || "$dlq" != 0 || "$images" != 0 ]] || ! queues_idle; then
+            result PHASE1 FAIL "$detail"; exit 1
+          elif (( mid_call < 1 )); then
+            result PHASE1 INCONCLUSIVE "no failover of a call that was running at the kill; $detail"; exit 1
+          fi
+          result PHASE1 PASS "$detail"
+
+      - name: "Phase 2: kill a scheduler while it holds a claimed job"
+        timeout-minutes: 18
+        run: |
+          source "$LIB"
+          trap 'result PHASE2 FAIL "unexpected error at step line $LINENO"' ERR
+          killed=$(cat "$WORK/phase1.killed")
+          docker start "$killed" > /dev/null   # no-op if it is already running
+          container_healthy() { [[ "$(docker inspect -f '{{.State.Health.Status}}' "$1")" == healthy ]]; }
+          wait_until 300 5 "$killed healthy again" container_healthy "$killed"
+          two_healthy() { [[ "$(healthy_workers)" -eq 2 ]]; }
+          wait_until 60 3 "2 HEALTHY workers in the registry" two_healthy
+
+          timeout 150 "${DC[@]}" stop scheduler
+          no_consumers() { [[ "$(queue_field "$MAIN" 4)" == 0 ]]; }
+          wait_until 30 1 "no consumer on $MAIN" no_consumers
+          P2="$WORK/p2.ids"; : > "$P2"
+          submit 60 "$P2"
+          backlog_ready() { [[ "$(queue_field "$MAIN" 2)" == 60 ]]; }
+          wait_until 60 2 "60 messages ready" backlog_ready
+
+          P2_START=$(now_iso)
+          timeout 120 "${DC[@]}" start scheduler
+          two_consumers() { [[ "$(queue_field "$MAIN" 4)" == 2 ]]; }
+          wait_until 60 1 "2 scheduler consumers" two_consumers
+          working() { logs_contain "$1" "$P2_START" 'attempt 1/3 started\.'; }
+          wait_until 60 1 "scheduler 1 processing" working "$S1"
+          wait_until 60 1 "scheduler 2 processing" working "$S2"
+
+          # Resolved BEFORE the pause, so the pause stays short: scheduler 2's
+          # IP and the Erlang PIDs of its RabbitMQ connections (list_connections
+          # `pid` is the value list_channels reports in its `connection` column).
+          s2_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$S2")
+          if [[ ! "$s2_ip" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+            result PHASE2 INCONCLUSIVE "scheduler 2 has no single IPv4 address: '$s2_ip'"; exit 1
+          fi
+          connections=$(docker exec ml-serving-rabbitmq rabbitmqctl -q list_connections pid peer_host)
+          printf '%s\n' "$connections" > "$EVID/p2-connections-before-pause.tsv"
+          s2_pids=$(awk -F'\t' -v ip="$s2_ip" '$2 == ip {print $1}' <<< "$connections" | paste -sd' ')
+          if [[ -z "$s2_pids" ]]; then
+            result PHASE2 INCONCLUSIVE "no RabbitMQ connection from scheduler 2 ($s2_ip)"; exit 1
+          fi
+          log "scheduler 2: ip=$s2_ip, RabbitMQ connection pid(s): $s2_pids"
+
+          # hold_proved: one poll of the complete proof; sets the proof variables.
+          # Scheduler 2 must have exactly one consumer channel (on its own
+          # connections) with one unACKed message, its last started job must be
+          # a phase-2 job with no later log line, and Redis must show that job
+          # PROCESSING on attempt 1 with a lease.
+          proof="not evaluated"
+          hold_proved() {
+            local channels s2_log
+            channels=$(docker exec ml-serving-rabbitmq rabbitmqctl -q list_channels connection consumer_count messages_unacknowledged)
+            printf '%s\n' "$channels" > "$EVID/p2-channels-before-kill.tsv"
+            read -r s2_consumer_channels s2_unacked < <(awk -F'\t' -v pids="$s2_pids" '
+              BEGIN { n = split(pids, p, " "); for (i = 1; i <= n; i++) want[p[i]] = 1 }
+              ($1 in want) && $2 ~ /^[0-9]+$/ && $2 > 0 { c++; u = $3 }
+              END { print c + 0, (c == 1 ? u : "-") }' <<< "$channels")
+            s2_log=$(docker logs --timestamps --since "$P2_START" "$S2" 2>&1)
+            held=$(grep -oE 'Job [0-9a-f-]{36}: attempt 1/3 started\.' <<< "$s2_log" | tail -1 | awk '{print $2}' | tr -d ':' || true)
+            finished_lines=0; in_p2=no; h_status=-; h_attempts=-; h_token_len=0
+            if [[ -n "$held" ]]; then
+              finished_lines=$(grep -cE "Job $held: (completed\.|.*acknowledging\.|.*delaying\.|.*requeueing\.|.*failed|attempts exhausted)" <<< "$s2_log" || true)
+              if grep -qx "$held" "$P2"; then in_p2=yes; fi
+              # "-" stands in for a missing field so the three values cannot shift.
+              read -r h_status h_attempts h_token_len < <(rcli HMGET "job:$held" status attempts lease_token \
+                | awk 'NR<3 {printf "%s ", ($0 == "" ? "-" : $0)} NR==3 {print length($0)}')
+            fi
+            proof="s2 ip=$s2_ip pids=[$s2_pids] consumer_channels=$s2_consumer_channels unacked=$s2_unacked; held=${held:--} in_p2=$in_p2 later_lines=$finished_lines; redis=$h_status/$h_attempts lease_token_len=$h_token_len"
+            [[ "$s2_consumer_channels" == 1 && "$s2_unacked" == 1 && -n "$held" && "$in_p2" == yes && "$finished_lines" == 0 \
+               && "$h_status" == PROCESSING && "$h_attempts" == 1 && "${h_token_len:-0}" -ge 1 ]]
+          }
+
+          # Freeze both workers briefly so each scheduler stays inside a claimed
+          # gRPC call while the hold is proved. Heartbeats run every 3 s and a
+          # worker is unhealthy after 10 s, so a pause of 7 s or more could test
+          # heartbeat failure instead: that makes the phase INCONCLUSIVE.
+          # Workers are unpaused on every exit path (success, error, signal).
+          unpause_workers() {
+            local c
+            for c in "$WORKER1" "$WORKER2"; do
+              if [[ "$(docker inspect -f '{{.State.Paused}}' "$c" 2>/dev/null)" == true ]]; then docker unpause "$c" > /dev/null || true; fi
+            done
+            return 0
+          }
+          us_now() { echo "${EPOCHREALTIME//[!0-9]/}"; }
+          trap unpause_workers EXIT
+          trap 'unpause_workers; exit 143' TERM INT
+          pause_start_us=$(us_now); t_pause=$(now_epoch)
+          docker pause "$WORKER1" "$WORKER2" > /dev/null
+          # Bounded poll instead of a fixed sleep: a new poll starts only within
+          # 3.5 s of the pause (one poll takes about 1-3 s).
+          proved=no
+          while (( $(us_now) - pause_start_us < 3500000 )); do
+            if hold_proved; then proved=yes; break; fi
+            sleep 0.2
+          done
+          elapsed_ms=$(( ($(us_now) - pause_start_us) / 1000 ))
+          echo "$proof; proved=$proved after ${elapsed_ms} ms of pause" | tee "$EVID/p2-hold-proof.txt"
+          if [[ "$proved" != yes ]]; then
+            unpause_workers
+            result PHASE2 INCONCLUSIVE "could not prove that scheduler 2 holds a claimed job within the pause: $proof"; exit 1
+          fi
+          if (( elapsed_ms >= 6000 )); then
+            unpause_workers
+            result PHASE2 INCONCLUSIVE "hold proved only after ${elapsed_ms} ms of pause; scheduler 2 not killed"; exit 1
+          fi
+
+          t_kill=$(now_epoch)
+          docker kill "$S2" > /dev/null
+          lease_expiry=$(rcli HGET "job:$held" lease_expires_at)   # final value: no renewals after the kill
+          unpause_workers
+          t_unpause=$(now_epoch)
+          read -r pause_s pause_ok < <(python3 -c "import sys; d = float(sys.argv[2]) - float(sys.argv[1]); print(round(d, 2), 'yes' if d < 7 else 'no')" "$t_pause" "$t_unpause")
+          log "killed $S2 holding job $held; workers paused for ${pause_s}s; lease expires at $lease_expiry"
+          # Gone: none of its connection PIDs remain and no connection comes from its IP (a restart would reconnect).
+          s2_gone() {
+            [[ "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}' "$S2")" == "exited 137 0" ]] || return 1
+            local live
+            live=$(docker exec ml-serving-rabbitmq rabbitmqctl -q list_connections pid peer_host)
+            ! awk -F'\t' -v pids="$s2_pids" -v ip="$s2_ip" '
+              BEGIN { n = split(pids, p, " "); for (i = 1; i <= n; i++) want[p[i]] = 1 }
+              ($1 in want) || $2 == ip { found = 1 }
+              END { exit !found }' <<< "$live"
+          }
+          if ! wait_until 30 1 "scheduler 2's RabbitMQ connections closed" s2_gone; then
+            s2_now=$(docker inspect -f 'status={{.State.Status}} restarts={{.RestartCount}}' "$S2")
+            result PHASE2 INCONCLUSIVE "scheduler 2 still connected 30 s after the kill ($s2_now)"; exit 1
+          fi
+
+          held_done() { [[ "$(rcli HGET "job:$held" status)" == COMPLETED ]]; }
+          if ! wait_until 150 2 "held job $held COMPLETED" held_done; then
+            result PHASE2 FAIL "held job $held not completed within 150 s"; exit 1
+          fi
+          if ! wait_until 300 5 "all 60 phase-2 jobs finished" all_terminal "$P2"; then
+            result PHASE2 FAIL "not all jobs finished within 300 s"; exit 1
+          fi
+          wait_until 60 3 "main and delay queues empty" queues_idle || true
+          job_states "$P2" | sort | uniq -c | tee "$EVID/p2-summary.txt"
+          docker logs --timestamps --since "$P2_START" "$S1" > "$EVID/p2-scheduler-1.log" 2>&1
+          docker logs --timestamps --since "$P2_START" "$S2" > "$EVID/p2-scheduler-2.log" 2>&1
+
+          analysis=$(python3 - "$held" "$t_kill" "$lease_expiry" "$EVID/p2-scheduler-1.log" "$EVID/p2-scheduler-2.log" "$t_pause" "$t_unpause" <<'PY'
+          import sys
+          from datetime import datetime, timezone
+
+          job, t_kill, lease, s1, s2 = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4], sys.argv[5]
+          t_pause, t_unpause = float(sys.argv[6]), float(sys.argv[7])
+          # Signs that the pause was seen as a worker/registry failure.
+          side_effect_texts = ("no inference worker available", "worker registry unavailable")
+
+
+          def ts(line):
+              stamp = line.split(" ", 1)[0].rstrip("Z")
+              whole, _, frac = stamp.partition(".")
+              base = datetime.strptime(whole, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+              return base + (float("0." + frac) if frac else 0.0)
+
+
+          busy, attempt2, completed = [], None, None
+          for line in open(s1, encoding="utf-8", errors="replace"):
+              if f"Job {job}: another worker holds the lease; delaying." in line and ts(line) >= t_kill:
+                  busy.append(ts(line))
+              elif f"Job {job}: attempt 2/3 started." in line:
+                  attempt2 = ts(line)
+              elif f"Job {job}: completed." in line:
+                  completed = ts(line)
+          s2_completed = any(f"Job {job}: completed." in line for line in open(s2, encoding="utf-8", errors="replace"))
+          side_effects = 0
+          for path in (s1, s2):
+              for line in open(path, encoding="utf-8", errors="replace"):
+                  if any(text in line for text in side_effect_texts) and t_pause <= ts(line) <= t_unpause + 3:
+                      side_effects += 1
+          ok = (
+              len(busy) >= 1
+              and attempt2 is not None
+              and attempt2 >= lease
+              and min(busy) < attempt2
+              and completed is not None
+              and completed >= attempt2
+              and not s2_completed
+          )
+          recovery = f"{completed - t_kill:.1f}" if completed else "n/a"
+          after_lease = f"{attempt2 - lease:.1f}" if attempt2 else "n/a"
+          print(f"{'OK' if ok else 'NO'} busy_after_kill={len(busy)} attempt2_minus_lease_s={after_lease} "
+                f"kill_to_completed_s={recovery} completed_by_scheduler2={s2_completed} pause_side_effects={side_effects}")
+          PY
+          )
+          side_effects=$(grep -oE 'pause_side_effects=[0-9]+' <<< "$analysis" | cut -d= -f2 || true)
+          n=$(wc -l < "$P2"); completed=$(count_status "$P2" COMPLETED); failed=$(count_status "$P2" FAILED)
+          read -r h_status h_attempts < <(rcli HMGET "job:$held" status attempts | paste -sd' ')
+          retried=$(job_states "$P2" | awk -F'\t' '$2 != 1' | wc -l)
+          dlq=$(queue_field "$DLQ" 2); images=$(images_left)
+          s2_state=$(docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}' "$S2")
+          detail="submitted=$n completed=$completed failed=$failed attempts>1=$retried; held=$held $h_status attempts=$h_attempts; $analysis; pause=${pause_s}s; dlq=$dlq images=$images; $S2 ($s2_state)"
+          echo "$detail" | tee "$EVID/p2-result.txt"
+          if [[ "$completed" != "$n" || "$failed" != 0 || "$dlq" != 0 || "$images" != 0 \
+                || "$h_status" != COMPLETED || "$h_attempts" != 2 || "$retried" != 1 ]] || ! queues_idle; then
+            result PHASE2 FAIL "$detail"; exit 1
+          elif [[ "$pause_ok" != yes ]]; then
+            result PHASE2 INCONCLUSIVE "workers were paused ${pause_s}s (must stay below 7 s, the heartbeat margin); $detail"; exit 1
+          elif [[ "$side_effects" != 0 ]]; then
+            result PHASE2 INCONCLUSIVE "a scheduler reported no available worker or an unavailable registry during the pause window (+3 s); $detail"; exit 1
+          elif [[ "$analysis" != OK* ]]; then
+            result PHASE2 INCONCLUSIVE "redelivery to scheduler 1 and lease recovery not proved from its log; $detail"; exit 1
+          fi
+          result PHASE2 PASS "$detail"
+
+      - name: "Phase 3: dead-lettering (missing image, malformed message)"
+        timeout-minutes: 10
+        run: |
+          source "$LIB"
+          trap 'result PHASE3 FAIL "unexpected error at step line $LINENO"' ERR
+          timeout 150 "${DC[@]}" stop scheduler
+          no_consumers() { [[ "$(queue_field "$MAIN" 4)" == 0 ]]; }
+          wait_until 30 1 "no consumer on $MAIN" no_consumers
+          [[ "$(queue_field "$DLQ" 2)" == 0 ]] || { result PHASE3 FAIL "$DLQ not empty before phase 3"; exit 1; }
+
+          # 3a: a submitted job whose image disappears before processing.
+          P3="$WORK/p3.ids"; : > "$P3"
+          submit 1 "$P3"; job=$(cat "$P3")
+          ref=$(rcli HGET "job:$job" image_ref)
+          [[ "$ref" =~ ^[0-9a-f-]{36}\.[a-z]+$ ]] || { result PHASE3 FAIL "unexpected image_ref '$ref'"; exit 1; }
+          docker exec ml-serving-api-1 rm -- "/data/images/$ref"
+          docker exec ml-serving-api-1 test ! -e "/data/images/$ref"
+          P3_START=$(now_iso)
+          timeout 120 "${DC[@]}" start scheduler
+          job_failed() { [[ "$(rcli HGET "job:$job" status)" == FAILED ]]; }
+          wait_until 60 1 "job $job FAILED" job_failed || { result PHASE3 FAIL "missing-image job not FAILED"; exit 1; }
+          dlq_is() { [[ "$(queue_field "$DLQ" 2)" == "$1" ]]; }
+          wait_until 30 1 "1 message in $DLQ" dlq_is 1 || { result PHASE3 FAIL "$DLQ did not reach 1"; exit 1; }
+
+          # 3b: a malformed job message (valid JSON, required fields missing),
+          # published through the RabbitMQ management API like a real job.
+          malformed_job=$(python3 -c 'import uuid; print(uuid.uuid4())')
+          message_id="m3-malformed-$malformed_job"
+          body=$(python3 - "$malformed_job" "$message_id" <<'PY'
+          import json
+          import sys
+
+          payload = json.dumps({"schema_version": 1, "job_id": sys.argv[1]})
+          print(json.dumps({
+              "properties": {"delivery_mode": 2, "content_type": "application/json", "message_id": sys.argv[2]},
+              "routing_key": "image_classification",
+              "payload": payload,
+              "payload_encoding": "string",
+          }))
+          PY
+          )
+          response=$(curl -sS --fail --max-time 10 --netrc-file "$NETRC" -H 'content-type: application/json' \
+                       -X POST --data "$body" 'http://127.0.0.1:15672/api/exchanges/%2F/ml.jobs/publish')
+          routed=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("routed"))' "$response")
+          [[ "$routed" == True ]] || { result PHASE3 FAIL "malformed message not routed: $response"; exit 1; }
+          wait_until 30 1 "2 messages in $DLQ" dlq_is 2 || { result PHASE3 FAIL "$DLQ did not reach 2"; exit 1; }
+
+          # Inspect the dead letters without removing them (requeued after reading).
+          curl -sS --fail --max-time 10 --netrc-file "$NETRC" -H 'content-type: application/json' -X POST \
+            --data '{"count": 10, "ackmode": "ack_requeue_true", "encoding": "auto", "truncate": 50000}' \
+            'http://127.0.0.1:15672/api/queues/%2F/ml.jobs.dead/get' > "$EVID/p3-dead-letters.json"
+          dead_check=$(python3 - "$EVID/p3-dead-letters.json" "$job" "$message_id" "$MAIN" <<'PY'
+          import json
+          import sys
+
+          messages, job, malformed_id, main = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3], sys.argv[4]
+
+
+          def rejected_once(message):
+              deaths = (message.get("properties", {}).get("headers") or {}).get("x-death") or []
+              return len(deaths) == 1 and deaths[0].get("queue") == main and deaths[0].get("reason") == "rejected" and deaths[0].get("count") == 1
+
+
+          ids = [m.get("properties", {}).get("message_id") for m in messages]
+          job_msgs = [m for m in messages if m.get("properties", {}).get("message_id") == job]
+          bad_msgs = [m for m in messages if m.get("properties", {}).get("message_id") == malformed_id]
+          ok = (
+              len(messages) == 2
+              and len(job_msgs) == 1 and json.loads(job_msgs[0]["payload"]).get("job_id") == job and rejected_once(job_msgs[0])
+              and len(bad_msgs) == 1 and rejected_once(bad_msgs[0])
+          )
+          print(("OK" if ok else "NO") + f" dead_letters={len(messages)}")
+          PY
+          )
+          docker logs --timestamps --since "$P3_START" "$S1" > "$EVID/p3-scheduler-1.log" 2>&1
+          docker logs --timestamps --since "$P3_START" "$S2" > "$EVID/p3-scheduler-2.log" 2>&1
+          logs="$EVID/p3-scheduler-1.log $EVID/p3-scheduler-2.log"
+          missing_lines=$(cat $logs | grep -c "Job $job: image missing; failing permanently\." || true)
+          retry_lines=$(cat $logs | grep -cE "Job $job: attempt [23]/" || true)
+          malformed_lines=$(cat $logs | grep -c "Rejecting malformed job message" || true)
+          read -r j_status j_attempts < <(rcli HMGET "job:$job" status attempts | paste -sd' ')
+          j_error=$(rcli HGET "job:$job" error)
+          malformed_record=$(rcli EXISTS "job:$malformed_job")
+          wait_until 15 1 "$DLQ still 2 after inspection" dlq_is 2 || true
+          detail="missing-image job $job: $j_status attempts=$j_attempts error='$j_error' log=$missing_lines retries=$retry_lines; malformed: routed=$routed log=$malformed_lines redis_record=$malformed_record; $dead_check; dlq=$(queue_field "$DLQ" 2)"
+          echo "$detail" | tee "$EVID/p3-result.txt"
+          if [[ "$j_status" == FAILED && "$j_attempts" == 1 && "$j_error" == "Job image is no longer available." \
+                && "$missing_lines" == 1 && "$retry_lines" == 0 && "$malformed_lines" -ge 1 && "$malformed_record" == 0 \
+                && "$dead_check" == OK* && "$(queue_field "$DLQ" 2)" == 2 ]] && queues_idle; then
+            result PHASE3 PASS "$detail"
+          else
+            result PHASE3 FAIL "$detail"; exit 1
+          fi
+
+      - name: Collect evidence
+        if: ${{ always() }}
+        run: |
+          source "$LIB" 2>/dev/null || exit 0
+          # Defensive: never leave a worker paused (e.g. after a step timeout).
+          for c in $(docker ps --filter status=paused --format '{{.Names}}' | grep '^ml-serving-' || true); do
+            docker unpause "$c" > /dev/null 2>&1 || true
+            echo "::warning::Unpaused $c during evidence collection."
+          done
+          mkdir -p "$EVID/containers"
+          docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}' > "$EVID/containers.tsv" 2>&1 || true
+          for c in $(docker ps -a --format '{{.Names}}' | grep '^ml-serving-' || true); do
+            docker logs --timestamps "$c" > "$EVID/containers/$c.log" 2>&1 || true
+            # Templated fields only: a full `docker inspect` would include env values.
+            docker inspect -f '{{.Name}} status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$c" >> "$EVID/container-states.txt" 2>&1 || true
+          done
+          docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}' > "$EVID/stats.tsv" 2>&1 || true
+          queues > "$EVID/queues-final.tsv" 2>&1 || true
+          df -h > "$EVID/df-after.txt"; free -m > "$EVID/free-after.txt"
+
+      - name: Scan evidence for secrets
+        if: ${{ always() }}
+        run: |
+          [[ -f .env && -d "${EVID:-/nonexistent}" ]] || { echo "Nothing to scan."; exit 0; }
+          hits=0
+          while IFS= read -r secret; do
+            [[ -n "$secret" ]] || continue
+            while IFS= read -r file; do
+              echo "::warning::Removed $file from the evidence: it contained a credential."
+              rm -f -- "$file"; hits=1
+            done < <(grep -rlF -- "$secret" "$EVID" || true)
+          done < <(grep -E '^(REDIS_PASSWORD|RABBITMQ_PASSWORD)=' .env | cut -d= -f2-)
+          if (( hits )); then
+            printf 'SECRET-SCAN\tFAIL\tcredential found in evidence; affected files removed\n' >> "$EVID/results.tsv"
+            exit 1
+          fi
+          printf 'SECRET-SCAN\tPASS\tno credential in the evidence\n' >> "$EVID/results.tsv"
+          echo "No credential found in the evidence."
+
+      - name: Upload evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m3-compose-fault-drill-${{ github.run_id }}
+          path: ${{ runner.temp }}/m3drill/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Tear down the runner stack
+        if: ${{ always() }}
+        run: |
+          docker compose --profile app --profile multi-worker down -v --remove-orphans --timeout 60 || true
+          rm -f .env "${NETRC:-/nonexistent}"
+
+      - name: Verdict
+        if: ${{ always() }}
+        run: |
+          results="${EVID:-/nonexistent}/results.tsv"
+          {
+            echo "## M3 Compose fault drill"
+            echo
+            echo "Target commit: \`$TARGET_SHA\`"
+            echo
+            echo "| Check | Result | Detail |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          all_pass=1
+          for check in RESOURCES IMAGES TESTS PHASE1 PHASE2 PHASE3 SECRET-SCAN; do
+            line=""
+            if [[ -f "$results" ]]; then line=$(awk -F'\t' -v c="$check" '$1==c' "$results" | tail -1); fi
+            status=$(cut -f2 <<< "$line"); detail=$(cut -f3 <<< "$line")
+            [[ -n "$status" ]] || { status="NOT RUN"; detail="-"; }
+            [[ "$status" == PASS ]] || all_pass=0
+            printf '| %s | %s | %s |\n' "$check" "$status" "${detail//|/\\|}" >> "$GITHUB_STEP_SUMMARY"
+          done
+          if (( all_pass )); then
+            echo -e "\n**Overall: PASS**" >> "$GITHUB_STEP_SUMMARY"; echo "Overall: PASS"
+          else
+            echo -e "\n**Overall: NOT PASSED** (see the table and the evidence artifact)" >> "$GITHUB_STEP_SUMMARY"
+            echo "Overall: NOT PASSED"; exit 1
+          fi
