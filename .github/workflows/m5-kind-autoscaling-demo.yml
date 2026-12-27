@@ -1,0 +1,950 @@
+# M5 Kind autoscaling demo (manual only).
+#
+# Builds the existing `core` and `ml` images from one pinned commit, creates a
+# throwaway one-node Kind cluster from k8s/kind-cluster.yaml, deploys the
+# committed manifests (k8s/ and k8s/autoscaling/) unchanged, installs KEDA
+# 2.21.2 core from its official release file, and runs the M5B4d controlled
+# backlog test from k8s/README.md section 8.4:
+#   1. hold the schedulers at 0 so jobs wait in RabbitMQ as ready messages
+#   2. submit 20 jobs through the API (rate limiter on, paced 0.55 s apart)
+#   3. SCALE-UP    KEDA/HPA scale the inference workers from 1 to 2
+#   4. JOBS        schedulers back to 3; all 20 jobs complete on attempt 1
+#   5. DISTRIBUTION per-worker Predict counters (reported as measured)
+#   6. SCALE-DOWN  the HPA returns to 1 worker after the queue stays empty
+#   7. FINAL-JOB   one more job completes with 1 worker
+#   8. RESTORE     ScaledObject paused at 1 again; live objects match the files
+#
+# Safety:
+# - Only `workflow_dispatch`, and the job runs only when the confirmation
+#   input is typed exactly. No push, pull_request or schedule trigger.
+# - GitHub-hosted ubuntu-24.04, read-only token, one run at a time, bounded
+#   job, step and polling timeouts.
+# - Fresh random credentials per run, masked before use, never printed or
+#   uploaded; uploaded evidence is scanned for them before upload. No
+#   Kubernetes Secret is ever printed.
+# - Kind, kubectl and the KEDA manifest are downloaded at pinned versions and
+#   checked against pinned SHA-256 values; actions are pinned to full commit
+#   SHAs; Redis and RabbitMQ are pulled by digest and re-tagged to the tags
+#   the manifests use (manifests unchanged).
+# - The cluster exists only on the disposable runner and is deleted at the
+#   end. Nothing outside the runner is contacted except package, image and
+#   release download sites. No preinstalled tool is deleted.
+
+name: M5 Kind autoscaling demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type RUN-M5-AUTOSCALE to start (uses about 20-30 runner minutes)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m5-kind-autoscaling-demo
+  cancel-in-progress: false
+
+env:
+  # The commit under test and the commits it must contain.
+  TARGET_SHA: ab43fe48f4467fac6f8dd5d09f255843417d87d5
+  M3R_SHA: 5551bc9bd035005f792b9f6fa8dd46a1efd0a4b6
+  T2_SHA: 02892f37b91f3f1686579d415408686064024b29
+  M5B1_SHA: b5ebe1859caa35630a2efd4873327a56ce5e6399
+  # M5B4: k8s/autoscaling/ (KEDA ScaledObject and TriggerAuthentication).
+  M5B4_SHA: d34f93271d47b53cd6c5ec8c891376a724d64126
+  # Broker images by digest (the same digests as the M3 drill):
+  # rabbitmq:4.4.2-management and redis:7.4.12-alpine.
+  RABBITMQ_DIGEST: sha256:55a4d0c7057da93a9888eaba861745a673c863b6fd161e2bb01f0de4802c1df5
+  RABBITMQ_VERSION: "4.4.2"
+  REDIS_DIGEST: sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+  REDIS_VERSION: "7.4.12"
+  # Tools, pinned by version and by the SHA-256 from the official checksum files
+  # (kind-linux-amd64.sha256sum of the v0.33.0 release; dl.k8s.io kubectl.sha256).
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  KUBECTL_VERSION: v1.36.4
+  KUBECTL_SHA256: 8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a
+  # The Kubernetes version of the node image in k8s/kind-cluster.yaml.
+  K8S_SERVER_VERSION: v1.36.4
+  KEDA_VERSION: "2.21.2"
+  KEDA_URL: https://github.com/kedacore/keda/releases/download/v2.21.2/keda-2.21.2-core.yaml
+  KEDA_SHA256: b012c7786cf7800800de03aacd4b76615ca8c3bd08e12ba7d0f52040982ae57c
+  # Test size and time bounds.
+  BURST_JOBS: "20"
+  SUBMIT_PACE_S: "0.55"
+  # Maintenance republishes a job that stays QUEUED for 300 s: the scheduler
+  # hold must end well before that.
+  HOLD_GUARD_S: "240"
+  SCALE_UP_TIMEOUT_S: "180"
+  JOBS_TIMEOUT_S: "300"
+  SCALE_DOWN_TIMEOUT_S: "600"
+  # Resource gate (checked before any build). NO-GO below these values. Two
+  # workers, three schedulers, the control plane and KEDA request about
+  # 2 CPUs, so a 2-vCPU runner cannot schedule the second worker.
+  MIN_CPUS: "4"
+  MIN_MEM_TOTAL_GIB: "12"
+  MIN_MEM_AVAILABLE_GIB: "8"
+  MIN_FREE_DISK_GIB: "12"
+  MIN_FREE_DISK_AFTER_LOAD_GIB: "3"
+
+jobs:
+  demo:
+    if: ${{ inputs.confirm == 'RUN-M5-AUTOSCALE' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Prepare work directories
+        run: |
+          WORK="$RUNNER_TEMP/m5demo"
+          mkdir -p "$WORK/evidence/pods" "$WORK/bin"
+          {
+            echo "WORK=$WORK"
+            echo "EVID=$WORK/evidence"
+            echo "LIB=$WORK/lib.sh"
+            echo "IMG=$WORK/demo.jpg"
+          } >> "$GITHUB_ENV"
+          # Pinned kind and kubectl (installed below) come before any preinstalled copy.
+          echo "$WORK/bin" >> "$GITHUB_PATH"
+
+      - name: Check out the target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the exact target commit
+        run: |
+          head="$(git rev-parse HEAD)"
+          echo "HEAD: $head"
+          if [[ "$head" != "$TARGET_SHA" ]]; then
+            echo "::error::Checked-out commit $head is not the target $TARGET_SHA"; exit 1
+          fi
+          for c in "$M3R_SHA" "$T2_SHA" "$M5B1_SHA" "$M5B4_SHA"; do
+            git merge-base --is-ancestor "$c" HEAD || { echo "::error::Commit $c is not in the history"; exit 1; }
+          done
+          if [[ -n "$(git status --porcelain)" ]]; then echo "::error::Working tree is not clean"; exit 1; fi
+          for f in Dockerfile .dockerignore requirements.txt requirements-core.txt requirements-ml.txt \
+                   k8s/kind-cluster.yaml k8s/kustomization.yaml k8s/namespace.yaml \
+                   k8s/autoscaling/kustomization.yaml k8s/autoscaling/inference-worker-scaler.yaml \
+                   app/api/rate_limit.py app/services/worker_selector.py app/workers/scheduler.py \
+                   app/workers/inference_server.py; do
+            [[ -f "$f" ]] || { echo "::error::Missing $f"; exit 1; }
+          done
+          git log -1 --format='%H %s' > "$EVID/commit.txt"
+
+      - name: Write the demo helper library
+        run: |
+          cat > "$LIB" <<'LIBEOF'
+          # Helpers shared by the demo steps (sourced; never committed).
+          NS=ml-serving
+          NODE=ml-serving-control-plane
+          MAIN=ml.jobs.image_classification
+          DLQ=ml.jobs.dead
+          D5=ml.jobs.delay.5000ms
+          D15=ml.jobs.delay.15000ms
+          SO=inference-worker
+          HPA=keda-hpa-inference-worker
+          # k8s/README.md step 4: the Namespace, both ConfigMaps, Redis and RabbitMQ only.
+          INFRA='app.kubernetes.io/name notin (image-data,worker-manager,inference-worker,scheduler,maintenance,api)'
+          PF_PID="$WORK/port-forward.pid"
+          STATE="$WORK/state.env"
+
+          log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+
+          # wait_until TIMEOUT_S INTERVAL_S DESCRIPTION COMMAND... (bounded; returns 1 on timeout)
+          wait_until() {
+            local timeout=$1 interval=$2 what=$3; shift 3
+            local deadline=$(( $(date +%s) + timeout ))
+            until "$@"; do
+              if (( $(date +%s) >= deadline )); then log "TIMEOUT after ${timeout}s: $what"; return 1; fi
+              sleep "$interval"
+            done
+            log "OK: $what"
+          }
+
+          # Values shared between steps (numbers and pod names only).
+          state_set() { echo "$1=$2" >> "$STATE"; }
+          if [[ -f "$STATE" ]]; then source "$STATE"; fi
+
+          k() { kubectl -n "$NS" "$@"; }
+          # Bounded read-only query for polling loops: empty output instead of an error.
+          kq() { timeout 15 kubectl -n "$NS" --request-timeout=10s "$@" 2>/dev/null || true; }
+
+          # Redis DB 0 inside the Redis pod; it authenticates with its own
+          # REDISCLI_AUTH (k8s/redis.yaml), so no password is passed or printed.
+          rcli() { k exec redis-0 -c redis -- redis-cli "$@"; }
+
+          # One snapshot of the queues: name, ready, unacked, consumers (tab-separated).
+          queues() { k exec rabbitmq-0 -c rabbitmq -- rabbitmqctl -q list_queues name messages_ready messages_unacknowledged consumers; }
+          # queue_field QUEUE COLUMN (2 ready, 3 unacked, 4 consumers) -> value or "missing"
+          queue_field() { queues | awk -F'\t' -v q="$1" -v c="$2" '$1==q {print $c; f=1} END {if (!f) print "missing"}'; }
+          # Main and both delay queues empty (ready and unacked 0), from one snapshot.
+          queues_idle() {
+            queues | awk -F'\t' -v a="$MAIN" -v b="$D5" -v c="$D15" '
+              $1==a || $1==b || $1==c { seen++; if ($2 != 0 || $3 != 0) bad=1 }
+              END { exit (seen == 3 && !bad) ? 0 : 1 }'
+          }
+
+          worker_pods() { kq get pods -l app.kubernetes.io/name=inference-worker -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'; }
+          worker_pod_count() { worker_pods | grep -c . || true; }
+          terminating_worker_pods() { kq get pods -l app.kubernetes.io/name=inference-worker -o jsonpath='{range .items[?(@.metadata.deletionTimestamp)]}{.metadata.name}{"\n"}{end}'; }
+          # "SPEC READY" of the inference-worker Deployment ("? 0" if unreadable).
+          deploy_counts() {
+            local s a="" b=""
+            s=$(kq get deployment inference-worker -o jsonpath='{.spec.replicas} {.status.readyReplicas}')
+            read -r a b <<< "$s" || true
+            echo "${a:-?} ${b:-0}"
+          }
+          hpa_desired() { kq get hpa "$HPA" -o jsonpath='{.status.desiredReplicas}'; }
+          # so_status TYPE -> status of one ScaledObject condition (Ready, Active, Paused).
+          so_status() { kq get scaledobject "$SO" -o "jsonpath={.status.conditions[?(@.type==\"$1\")].status}"; }
+
+          # ml_inference_requests_total{code="OK"} of one worker pod (one per
+          # answered Predict call); 0 if the series does not exist yet, -1 if
+          # the metrics endpoint cannot be read.
+          ok_count() {
+            local text
+            text=$(timeout 20 kubectl -n "$NS" exec "$1" -c inference-worker -- python -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/metrics', timeout=3).read().decode())" 2>/dev/null) || { echo -1; return 0; }
+            awk '/^ml_inference_requests_total\{code="OK"\} / {v=int($2); f=1} END {print f ? v : 0}' <<< "$text"
+          }
+
+          # Registry records with capacity > 0, state active and a heartbeat at most
+          # 10 s old by Redis TIME (the HEALTHY rule of the worker registry); -1 on error.
+          healthy_workers() {
+            local t=() now_ms count=0 key cap state hb
+            read -r -a t < <(rcli TIME 2>/dev/null | paste -sd' ') || true
+            [[ "${t[0]:-}" =~ ^[0-9]+$ && "${t[1]:-}" =~ ^[0-9]+$ ]] || { echo -1; return 0; }
+            now_ms=$(( t[0] * 1000 + t[1] / 1000 ))
+            while read -r key; do
+              [[ -n "$key" ]] || continue
+              cap=""; state=""; hb=""
+              read -r cap state hb < <(rcli HMGET "$key" capacity state last_heartbeat_ms | paste -sd' ') || true
+              if [[ "$cap" =~ ^[0-9]+$ && "$hb" =~ ^[0-9]+$ && "$state" == active ]] && (( cap > 0 && now_ms - hb <= 10000 )); then
+                count=$((count + 1))
+              fi
+            done < <(rcli --scan --pattern 'worker:*' 2>/dev/null || true)
+            echo "$count"
+          }
+          worker_records() { { rcli --scan --pattern 'worker:*' 2>/dev/null || true; } | grep -c . || true; }
+          # Registry snapshot: every worker:* hash (ids, addresses, load, state; no secrets).
+          registry_dump() {
+            local key
+            while read -r key; do
+              [[ -n "$key" ]] || continue
+              echo "== $key"; rcli HGETALL "$key" | paste - -
+            done < <(rcli --scan --pattern 'worker:*' 2>/dev/null || true)
+          }
+
+          # API access through kubectl port-forward. Every request enters the API
+          # pod from the same local address, so all share one rate-limit bucket.
+          api_ok() { curl -fsS -o /dev/null --max-time 3 http://127.0.0.1:8000/health; }
+          pf_stop() {
+            if [[ -f "$PF_PID" ]]; then kill "$(cat "$PF_PID")" 2>/dev/null || true; fi
+            rm -f "$PF_PID"
+          }
+          pf_start() {
+            pf_stop
+            nohup kubectl -n "$NS" port-forward svc/api 8000:8000 >> "$EVID/port-forward.log" 2>&1 &
+            echo $! > "$PF_PID"
+            wait_until 30 1 "API /health reachable through the port-forward" api_ok
+          }
+          pf_ensure() {
+            api_ok && return 0
+            echo "$(date -u +%FT%TZ) port-forward restarted" >> "$EVID/port-forward-restarts.txt"
+            pf_start
+          }
+
+          # submit COUNT IDFILE [PACE_S]: paced for the M3R limiter (10 burst, 2/s per
+          # client address); HTTP 429 is retried and counted, never dropped silently.
+          # A failed connection restarts the port-forward (at most 3 times).
+          submit() {
+            local want=$1 out=$2 pace=${3:-0.55} got=0 r429=0 tries=0 restarts=0 code
+            while (( got < want )); do
+              tries=$((tries + 1))
+              if (( tries > want * 5 )); then log "submit: too many attempts ($tries)"; return 1; fi
+              code=$(curl -sS -o "$WORK/resp.json" -w '%{http_code}' --max-time 15 \
+                       -F "file=@$IMG;type=image/jpeg" http://127.0.0.1:8000/v1/jobs) || code=000
+              case "$code" in
+                202) python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["job_id"])' "$WORK/resp.json" >> "$out"
+                     got=$((got + 1)); sleep "$pace" ;;
+                429) r429=$((r429 + 1)); sleep 1 ;;
+                000) restarts=$((restarts + 1))
+                     if (( restarts > 3 )); then log "submit: connection failed $restarts times"; return 1; fi
+                     log "submit: connection failed; restarting the port-forward"
+                     pf_start || return 1 ;;
+                *)   log "submit: unexpected HTTP $code"; return 1 ;;
+              esac
+            done
+            echo "$r429" > "$out.429"
+            echo "$restarts" > "$out.restarts"
+            log "submitted $got job(s); HTTP 429 responses retried: $r429; port-forward restarts: $restarts"
+          }
+
+          # job_states IDFILE -> "STATUS<TAB>ATTEMPTS" per job, in file order.
+          job_states() { sed 's/.*/HMGET job:& status attempts/' "$1" | k exec -i redis-0 -c redis -- redis-cli | paste - -; }
+          count_status() { job_states "$1" | awk -F'\t' -v s="$2" '$1==s' | wc -l; }
+          all_terminal() {
+            local n done_n
+            n=$(wc -l < "$1")
+            done_n=$(job_states "$1" | awk -F'\t' '$1=="COMPLETED" || $1=="FAILED"' | wc -l)
+            [[ "$n" -gt 0 && "$done_n" -eq "$n" ]]
+          }
+          images_left() { k exec deploy/api -c api -- sh -c 'ls -A /data/images | wc -l'; }
+
+          # result CHECK STATUS DETAIL (STATUS: PASS, FAIL, INCONCLUSIVE, NO-GO)
+          result() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$EVID/results.tsv"; log "RESULT $1: $2 - $3"; }
+          result_of() { awk -F'\t' -v c="$1" '$1==c {s=$2} END {print s}' "$EVID/results.tsv" 2>/dev/null || true; }
+
+          # Timeline: one CSV row about every 3-5 s until $WORK/sampler.stop exists
+          # (at most 30 min). Read-only queries only.
+          sampler_loop() {
+            local out="$EVID/timeline.csv" end=$(( $(date +%s) + 1800 ))
+            local spec ready desired metric act paused q pods mem
+            [[ -f "$out" ]] || echo "time_utc,deploy_spec,deploy_ready,hpa_desired,hpa_metric,so_active,so_paused,main_ready,main_unacked,main_consumers,worker_pods,runner_mem_available_mib" > "$out"
+            while [[ ! -f "$WORK/sampler.stop" ]] && (( $(date +%s) < end )); do
+              spec=""; ready=""
+              read -r spec ready <<< "$(deploy_counts)" || true
+              desired=$(hpa_desired)
+              metric=$(kq get hpa "$HPA" -o jsonpath='{.status.currentMetrics[0].external.current.averageValue}')
+              act=$(so_status Active); paused=$(so_status Paused)
+              q=$( { timeout 15 kubectl -n "$NS" exec rabbitmq-0 -c rabbitmq -- rabbitmqctl -q list_queues name messages_ready messages_unacknowledged consumers 2>/dev/null || true; } \
+                   | awk -F'\t' -v m="$MAIN" '$1==m {print $2","$3","$4; f=1} END {if (!f) print ",,"}')
+              pods=$(kq get pods -l app.kubernetes.io/name=inference-worker -o jsonpath='{range .items[*]}{.metadata.name}|{.status.phase}|{.status.containerStatuses[0].ready}|{.metadata.deletionTimestamp}{" "}{end}')
+              pods=${pods% }; pods=${pods// /;}
+              mem=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+              echo "$(date -u +%FT%TZ),$spec,$ready,$desired,$metric,$act,$paused,$q,$pods,$mem" >> "$out"
+              sleep 3
+            done
+          }
+          sampler_start() {
+            if [[ -f "$WORK/sampler.pid" ]] && kill -0 "$(cat "$WORK/sampler.pid")" 2>/dev/null; then return 0; fi
+            rm -f "$WORK/sampler.stop"
+            nohup bash -c 'source "$LIB"; sampler_loop' >> "$EVID/sampler.log" 2>&1 &
+            echo $! > "$WORK/sampler.pid"
+            log "timeline sampler running (pid $(cat "$WORK/sampler.pid"))"
+          }
+          # Highest Deployment spec.replicas seen in the timeline (0 if none).
+          timeline_max_spec() { awk -F',' 'NR > 1 && $2 ~ /^[0-9]+$/ && $2 > m {m = $2} END {print m + 0}' "$EVID/timeline.csv" 2>/dev/null || echo 0; }
+          LIBEOF
+          echo "Helper library written."
+
+      - name: Resource gate (before any build)
+        run: |
+          source "$LIB"
+          cpus=$(nproc)
+          mem_total_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+          mem_avail_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          free_root=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          free_docker=$(df -BG --output=avail "$docker_root" | tail -1 | tr -dc '0-9')
+          {
+            echo "cpus=$cpus"
+            echo "cpu_model=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)"
+            echo "mem_total_gib=$(( mem_total_kib / 1048576 ))"
+            echo "mem_available_gib=$(( mem_avail_kib / 1048576 ))"
+            echo "free_disk_root_gib=$free_root"
+            echo "docker_root=$docker_root free_gib=$free_docker"
+          } | tee "$EVID/resources-before.txt"
+          df -h > "$EVID/df-before.txt"; free -m > "$EVID/free-before.txt"
+          reasons=()
+          (( cpus >= MIN_CPUS )) || reasons+=("cpus $cpus < $MIN_CPUS")
+          (( mem_total_kib >= MIN_MEM_TOTAL_GIB * 1048576 )) || reasons+=("total memory below $MIN_MEM_TOTAL_GIB GiB")
+          (( mem_avail_kib >= MIN_MEM_AVAILABLE_GIB * 1048576 )) || reasons+=("available memory below $MIN_MEM_AVAILABLE_GIB GiB")
+          (( free_root >= MIN_FREE_DISK_GIB )) || reasons+=("free disk on / ${free_root} GiB < $MIN_FREE_DISK_GIB GiB")
+          (( free_docker >= MIN_FREE_DISK_GIB )) || reasons+=("free disk for Docker ${free_docker} GiB < $MIN_FREE_DISK_GIB GiB")
+          if (( ${#reasons[@]} > 0 )); then
+            result RESOURCES NO-GO "$(IFS='; '; echo "${reasons[*]}")"
+            echo "::error::NO-GO: ${reasons[*]} (no preinstalled tools are deleted to make room)"
+            exit 1
+          fi
+          result RESOURCES PASS "cpus=$cpus, memory $(( mem_total_kib / 1048576 )) GiB, free disk ${free_root} GiB"
+
+      - name: Generate per-run credentials (masked, never printed)
+        run: |
+          umask 077
+          # Hex only: KEDA builds an AMQP URL from the RabbitMQ password, which
+          # must not contain special characters (k8s/README.md 8.1).
+          redis_password="$(openssl rand -hex 24)"
+          rabbitmq_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$redis_password"
+          echo "::add-mask::$rabbitmq_password"
+          printf 'REDIS_PASSWORD=%s\nRABBITMQ_USER=%s\nRABBITMQ_PASSWORD=%s\n' \
+            "$redis_password" demo "$rabbitmq_password" > .env
+          echo "Wrote .env (mode 600); it becomes the Secret ml-serving-secrets."
+
+      - name: Install pinned kind and kubectl (SHA-256 checked)
+        timeout-minutes: 5
+        run: |
+          source "$LIB"
+          bin="$WORK/bin"
+          curl -fsSL --retry 3 --max-time 120 -o "$bin/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VERSION/kind-linux-amd64"
+          echo "$KIND_SHA256  $bin/kind" | sha256sum -c -
+          curl -fsSL --retry 3 --max-time 120 -o "$bin/kubectl" \
+            "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl"
+          echo "$KUBECTL_SHA256  $bin/kubectl" | sha256sum -c -
+          chmod 755 "$bin/kind" "$bin/kubectl"
+          [[ "$(command -v kind)" == "$bin/kind" && "$(command -v kubectl)" == "$bin/kubectl" ]] \
+            || { echo "::error::pinned kind/kubectl are not first on PATH"; exit 1; }
+          {
+            docker version --format 'docker client {{.Client.Version}} / server {{.Server.Version}}'
+            echo "docker storage driver: $(docker info --format '{{.Driver}}')"
+            kind version
+            kubectl version --client
+            python3 --version
+          } | tee "$EVID/versions.txt"
+          grep -q "kind $KIND_VERSION " "$EVID/versions.txt" || { echo "::error::unexpected kind version"; exit 1; }
+          grep -q "Client Version: $KUBECTL_VERSION" "$EVID/versions.txt" || { echo "::error::unexpected kubectl version"; exit 1; }
+
+      - name: Check the manifests' image references
+        run: |
+          source "$LIB"
+          rendered="$WORK/rendered-k8s.yaml"
+          kubectl kustomize k8s/ > "$rendered"
+          kubectl kustomize k8s/autoscaling/ > "$WORK/rendered-autoscaling.yaml"
+          images=$(awk '$1 == "image:" || ($1 == "-" && $2 == "image:") {print $NF}' "$rendered" | LC_ALL=C sort -u | paste -sd' ')
+          echo "images in k8s/: $images" | tee "$EVID/manifest-images.txt"
+          want="ml-serving-core:m4 ml-serving-ml:m4 rabbitmq:$RABBITMQ_VERSION-management redis:$REDIS_VERSION-alpine"
+          [[ "$images" == "$want" ]] || { result IMAGES FAIL "manifests use '$images', expected '$want'"; exit 1; }
+          n_image=$(grep -cE '^\s+(- )?image: ' "$rendered" || true)
+          n_never=$(grep -cE '^\s+imagePullPolicy: Never$' "$rendered" || true)
+          echo "image lines: $n_image, imagePullPolicy Never: $n_never" | tee -a "$EVID/manifest-images.txt"
+          [[ "$n_image" -gt 0 && "$n_image" == "$n_never" ]] || { result IMAGES FAIL "not every container uses imagePullPolicy: Never"; exit 1; }
+
+      - name: Build the core and ml images
+        timeout-minutes: 35
+        run: |
+          source "$LIB"
+          timeout 1200 docker build --progress=plain --target core -t ml-serving-core:m4 . > "$EVID/build-core.log" 2>&1 \
+            || { tail -50 "$EVID/build-core.log"; result IMAGES FAIL "core build failed"; exit 1; }
+          timeout 1800 docker build --progress=plain --target ml -t ml-serving-ml:m4 . > "$EVID/build-ml.log" 2>&1 \
+            || { tail -50 "$EVID/build-ml.log"; result IMAGES FAIL "ml build failed"; exit 1; }
+          docker run --rm --network none --entrypoint python ml-serving-core:m4 \
+            -c "import importlib.util as u, sys; sys.exit(u.find_spec('torch') is not None)" \
+            || { result IMAGES FAIL "core image contains torch"; exit 1; }
+          torch_version=$(docker run --rm --network none --entrypoint python ml-serving-ml:m4 -c "import torch; print(torch.__version__)")
+          [[ "$torch_version" == "2.14.1+cpu" ]] || { result IMAGES FAIL "ml image torch is $torch_version"; exit 1; }
+          # Every app/*.py in both images must be byte-identical to the target
+          # commit (covers M3R, T2 and M5B1 at once).
+          sums='find app -type f -name "*.py" -not -path "*/__pycache__/*" -print0 | LC_ALL=C sort -z | xargs -0 sha256sum'
+          host_sums=$(sh -c "$sums")
+          list="cd /app && $sums"
+          n_files=$(grep -c . <<< "$host_sums")
+          (( n_files > 0 )) || { result IMAGES FAIL "no app/*.py files in the checkout"; exit 1; }
+          for img in ml-serving-core:m4 ml-serving-ml:m4; do
+            img_sums=$(docker run --rm --network none --entrypoint sh "$img" -c "$list")
+            if [[ "$img_sums" != "$host_sums" ]]; then
+              diff <(echo "$host_sums") <(echo "$img_sums") > "$EVID/app-code-diff-${img//:/-}.txt" || true
+              result IMAGES FAIL "$img app/ code differs from $TARGET_SHA"; exit 1
+            fi
+          done
+          echo "$host_sums" > "$EVID/app-code-sha256.txt"
+          docker images --format '{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}' | grep ml-serving | tee "$EVID/images.tsv"
+          echo "core: torch-free; ml: torch $torch_version; $n_files app/*.py files identical to the target in both images."
+          echo "N_APP_FILES=$n_files" >> "$WORK/state.env"
+
+      - name: Pull Redis and RabbitMQ by digest
+        timeout-minutes: 8
+        run: |
+          source "$LIB"
+          timeout 300 docker pull --quiet "rabbitmq@$RABBITMQ_DIGEST"
+          timeout 300 docker pull --quiet "redis@$REDIS_DIGEST"
+          docker tag "rabbitmq@$RABBITMQ_DIGEST" "rabbitmq:$RABBITMQ_VERSION-management"
+          docker tag "redis@$REDIS_DIGEST" "redis:$REDIS_VERSION-alpine"
+          echo "rabbitmq@$RABBITMQ_DIGEST -> rabbitmq:$RABBITMQ_VERSION-management" | tee "$EVID/broker-images.txt"
+          echo "redis@$REDIS_DIGEST -> redis:$REDIS_VERSION-alpine" | tee -a "$EVID/broker-images.txt"
+
+      - name: Create the Kind cluster (throwaway, on this runner only)
+        timeout-minutes: 10
+        run: |
+          source "$LIB"
+          if ! timeout 540 kind create cluster --config k8s/kind-cluster.yaml --wait 180s > "$EVID/kind-create.log" 2>&1; then
+            cat "$EVID/kind-create.log"; result CLUSTER FAIL "kind create cluster failed"; exit 1
+          fi
+          cat "$EVID/kind-create.log"
+          server=$(kubectl version -o json | python3 -c 'import json, sys; print(json.load(sys.stdin)["serverVersion"]["gitVersion"])')
+          kubectl get nodes -o wide | tee "$EVID/nodes.txt"
+          kubectl wait --for=condition=Ready "node/$NODE" --timeout=120s
+          if [[ "$server" != "$K8S_SERVER_VERSION" ]]; then
+            result CLUSTER FAIL "server $server, expected $K8S_SERVER_VERSION"; exit 1
+          fi
+          result CLUSTER PASS "kind $KIND_VERSION, one node $NODE Ready, Kubernetes $server"
+
+      - name: Load the four images into Kind
+        timeout-minutes: 15
+        run: |
+          source "$LIB"
+          # docker save --platform keeps only the linux/amd64 image, so a
+          # multi-platform index or attestation manifest cannot break the load
+          # (the M5B2 problem with `kind load docker-image`).
+          plat=()
+          if grep -q -- '--platform' <<< "$(docker image save --help 2>&1)"; then plat=(--platform linux/amd64); fi
+          present() { docker exec "$NODE" crictl images | awk -v r="$1" -v t="$2" '($1 == r || $1 == "docker.io/library/" r) && $2 == t {f = 1} END {exit !f}'; }
+          for ref in ml-serving-core:m4 ml-serving-ml:m4 "redis:$REDIS_VERSION-alpine" "rabbitmq:$RABBITMQ_VERSION-management"; do
+            archive="$WORK/image.tar"
+            log "loading $ref"
+            timeout 600 docker save "${plat[@]}" -o "$archive" "$ref"
+            timeout 600 kind load image-archive "$archive" --name ml-serving
+            rm -f "$archive"
+            present "${ref%%:*}" "${ref#*:}" || { result IMAGES FAIL "$ref not found in the node after loading"; exit 1; }
+          done
+          docker exec "$NODE" crictl images | tee "$EVID/node-images.txt"
+          free_after=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "free disk after loading: ${free_after} GiB" | tee "$EVID/resources-after-load.txt"
+          if (( free_after < MIN_FREE_DISK_AFTER_LOAD_GIB )); then
+            result IMAGES NO-GO "only ${free_after} GiB free after loading"; exit 1
+          fi
+          result IMAGES PASS "built from the target ($N_APP_FILES app files identical), brokers by digest; all 4 in the node"
+
+      - name: Deploy Redis, RabbitMQ and the application (committed manifests)
+        timeout-minutes: 20
+        run: |
+          source "$LIB"
+          kubectl apply -f k8s/namespace.yaml
+          # Prints only "secret/ml-serving-secrets created"; values are never shown.
+          kubectl create secret generic ml-serving-secrets -n "$NS" --from-env-file=.env
+          # k8s/README.md steps 4-5: infrastructure first, then the application in stages.
+          kubectl apply -k k8s/ -l "$INFRA"
+          k rollout status statefulset/redis --timeout=300s
+          k rollout status statefulset/rabbitmq --timeout=300s
+          redis_v=$(k exec redis-0 -c redis -- redis-server --version | sed -n 's/.* v=\([0-9.]*\).*/\1/p')
+          rmq_v=$(k exec rabbitmq-0 -c rabbitmq -- rabbitmq-diagnostics -q server_version | tail -1 | tr -d '[:space:]')
+          echo "redis $redis_v, rabbitmq $rmq_v" | tee "$EVID/broker-versions.txt"
+          if [[ "$redis_v" != "$REDIS_VERSION" || "$rmq_v" != "$RABBITMQ_VERSION" ]]; then
+            result DEPLOY FAIL "Redis $redis_v (want $REDIS_VERSION), RabbitMQ $rmq_v (want $RABBITMQ_VERSION)"; exit 1
+          fi
+          kubectl apply -k k8s/ -l app.kubernetes.io/name=worker-manager
+          k rollout status deployment/worker-manager --timeout=120s
+          kubectl apply -k k8s/ -l app.kubernetes.io/name=inference-worker
+          k rollout status deployment/inference-worker --timeout=300s
+          kubectl apply -k k8s/ -l 'app.kubernetes.io/name in (image-data,scheduler,maintenance)'
+          k rollout status deployment/scheduler --timeout=240s
+          k rollout status deployment/maintenance --timeout=120s
+          kubectl apply -k k8s/ -l app.kubernetes.io/name=api
+          k rollout status deployment/api --timeout=240s
+          # The whole committed set; must already match the cluster.
+          kubectl apply -k k8s/ | tee "$EVID/apply-all.txt"
+          set +e; kubectl diff -k k8s/ > "$EVID/diff-k8s-after-deploy.txt" 2>&1; drc=$?; set -e
+          k get pods -o wide | tee "$EVID/pods-after-deploy.txt"
+          pods=$(k get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase} {.status.containerStatuses[0].ready} {.status.containerStatuses[0].restartCount}{"\n"}{end}')
+          echo "$pods" > "$EVID/pod-readiness-after-deploy.txt"
+          n_ready=$(awk '$2 == "Running" && $3 == "true"' <<< "$pods" | wc -l)
+          n_pods=$(grep -c . <<< "$pods")
+          restarts=$(awk '{s += $4} END {print s + 0}' <<< "$pods")
+          one_healthy() { [[ "$(healthy_workers)" == 1 ]]; }
+          wait_until 90 3 "1 HEALTHY worker in the registry" one_healthy || true
+          healthy=$(healthy_workers)
+          pf_start
+          # kubectl diff (0 = no difference, 1 = difference) is recorded, not required.
+          if [[ "$n_pods" == 9 && "$n_ready" == 9 && "$healthy" == 1 ]]; then
+            result DEPLOY PASS "9/9 pods Running and Ready ($restarts restarts), 1 HEALTHY worker, /health 200, kubectl diff -k k8s/ rc=$drc"
+          else
+            result DEPLOY FAIL "pods $n_ready/$n_pods ready (want 9/9), healthy workers $healthy, kubectl diff rc=$drc"; exit 1
+          fi
+          # The test image: random noise, made with the ml image's Pillow.
+          docker run --rm --network none -u "$(id -u):$(id -g)" -v "$WORK:/out" --entrypoint python ml-serving-ml:m4 \
+            -c "from PIL import Image; Image.effect_noise((640, 480), 64).convert('RGB').save('/out/demo.jpg', quality=90)"
+          ls -l "$IMG"
+
+      - name: Install KEDA and activate the committed ScaledObject
+        timeout-minutes: 12
+        run: |
+          source "$LIB"
+          curl -fsSL --retry 3 --max-time 120 -o "$WORK/keda-core.yaml" "$KEDA_URL"
+          echo "$KEDA_SHA256  $WORK/keda-core.yaml" | sha256sum -c -
+          kubectl apply --server-side -f "$WORK/keda-core.yaml" > "$EVID/keda-apply.txt"
+          kubectl -n keda rollout status deployment/keda-operator --timeout=300s
+          kubectl -n keda rollout status deployment/keda-metrics-apiserver --timeout=300s
+          kubectl wait --for=condition=Available apiservice/v1beta1.external.metrics.k8s.io --timeout=180s
+          # k8s/README.md 8.2: the committed objects, paused at 1 worker.
+          kubectl apply -k k8s/autoscaling/
+          spec=$(k get scaledobject "$SO" -o jsonpath='{.spec.minReplicaCount} {.spec.maxReplicaCount} {.spec.pollingInterval} {.spec.triggers[0].type} {.spec.triggers[0].metadata.mode} {.spec.triggers[0].metadata.value} {.metadata.annotations.autoscaling\.keda\.sh/paused-replicas}')
+          echo "live ScaledObject (min max polling type mode value paused): $spec" | tee "$EVID/scaledobject-spec.txt"
+          [[ "$spec" == "1 2 5 rabbitmq QueueLength 5 1" ]] || { result KEDA FAIL "ScaledObject is '$spec', expected '1 2 5 rabbitmq QueueLength 5 1'"; exit 1; }
+          paused_true() { [[ "$(so_status Paused)" == True ]]; }
+          wait_until 90 3 "ScaledObject Paused=True" paused_true || { result KEDA FAIL "ScaledObject not Paused=True"; exit 1; }
+          # Own command, so a failed kubectl stops the step instead of reading as "no HPA".
+          hpas=$(k get hpa -o name)
+          [[ -z "$hpas" ]] || { result KEDA FAIL "an HPA exists while paused"; exit 1; }
+          # k8s/README.md 8.3: unpause (start autoscaling).
+          k annotate scaledobject "$SO" autoscaling.keda.sh/paused-replicas-
+          hpa_ready() { [[ -n "$(hpa_desired)" && "$(so_status Ready)" == True && "$(so_status Paused)" != True ]]; }
+          wait_until 120 3 "HPA $HPA created and ScaledObject Ready" hpa_ready || { result KEDA FAIL "no HPA or ScaledObject not Ready after unpausing"; exit 1; }
+          metric_name=$(k get hpa "$HPA" -o jsonpath='{.spec.metrics[0].external.metric.name}')
+          raw_path="/apis/external.metrics.k8s.io/v1beta1/namespaces/$NS/$metric_name?labelSelector=scaledobject.keda.sh%2Fname%3D$SO"
+          metric_ok() { kubectl get --raw "$raw_path" > "$WORK/metric.json" 2>/dev/null; }
+          wait_until 120 5 "external metric $metric_name readable" metric_ok || { result KEDA FAIL "external metric $metric_name not readable (RabbitMQ authentication?)"; exit 1; }
+          value=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["items"][0]["value"])' "$WORK/metric.json")
+          hpa_bounds=$(k get hpa "$HPA" -o jsonpath='{.spec.minReplicas} {.spec.maxReplicas}')
+          read -r wspec wready <<< "$(deploy_counts)" || true
+          k get scaledobject,triggerauthentication,hpa | tee "$EVID/keda-objects-active.txt"
+          if [[ "$value" == 0 && "$hpa_bounds" == "1 2" && "$wspec" == 1 && "$wready" == 1 ]]; then
+            result KEDA PASS "KEDA $KEDA_VERSION Ready; paused: no HPA; unpaused: $HPA min/max $hpa_bounds, metric $metric_name = 0, worker 1/1"
+          else
+            result KEDA FAIL "metric value '$value', HPA min/max '$hpa_bounds', worker $wspec/$wready"; exit 1
+          fi
+
+      - name: Record the baseline and start the timeline
+        timeout-minutes: 3
+        run: |
+          source "$LIB"
+          pod=$(worker_pods | head -1)
+          base=$(ok_count "$pod")
+          [[ "$base" -ge 0 ]] || { echo "::error::cannot read the metrics of $pod"; exit 1; }
+          printf '%s\t%s\n' "$pod" "$base" | tee "$EVID/counters-before.tsv"
+          state_set WORKER1 "$pod"
+          state_set WORKER1_BASE "$base"
+          queues | tee "$EVID/queues-baseline.tsv"
+          registry_dump > "$EVID/registry-baseline.txt"
+          [[ "$(queue_field "$MAIN" 2)" == 0 ]] || { echo "::error::$MAIN is not empty before the test"; exit 1; }
+          [[ "$(queue_field "$DLQ" 2)" == 0 ]] || { echo "::error::$DLQ is not empty before the test"; exit 1; }
+          sampler_start
+          sleep 6
+          tail -2 "$EVID/timeline.csv"
+
+      - name: Hold the schedulers, submit the burst, watch scale-up
+        timeout-minutes: 8
+        run: |
+          source "$LIB"
+          # Whatever happens in this step, the schedulers come back.
+          trap 'kubectl -n "$NS" scale deployment scheduler --replicas=3 > /dev/null 2>&1 || true' EXIT
+          : > "$WORK/burst.ids"
+          k scale deployment scheduler --replicas=0
+          no_schedulers() { [[ -z "$(kq get pods -l app.kubernetes.io/name=scheduler -o name)" && "$(queue_field "$MAIN" 4)" == 0 ]]; }
+          if ! wait_until 120 3 "no scheduler pod and no consumer on $MAIN" no_schedulers; then
+            result SCALE-UP FAIL "the schedulers did not stop"; exit 1
+          fi
+          pf_ensure
+          t_first=$(date +%s)
+          state_set T_FIRST_SUBMIT "$t_first"
+          if ! submit "$BURST_JOBS" "$WORK/burst.ids" "$SUBMIT_PACE_S"; then
+            result SCALE-UP FAIL "submission failed after $(wc -l < "$WORK/burst.ids") job(s)"; exit 1
+          fi
+          t_burst=$(date +%s)
+          n_ids=$(wc -l < "$WORK/burst.ids")
+          r429=$(cat "$WORK/burst.ids.429")
+          all_ready() { [[ "$(queue_field "$MAIN" 2)" == "$n_ids" ]]; }
+          wait_until 20 2 "$n_ids ready messages on $MAIN" all_ready || true
+          ready_msgs=$(queue_field "$MAIN" 2)
+          log "burst: $n_ids accepted in $(( t_burst - t_first )) s, HTTP 429 retried $r429, ready messages $ready_msgs"
+          # Wait for 2 Ready workers, never past the hold guard.
+          end=$(( $(date +%s) + SCALE_UP_TIMEOUT_S ))
+          guard=$(( t_first + HOLD_GUARD_S ))
+          (( end <= guard )) || end=$guard
+          t_desired2=""; t_ready2=""; max_desired=0
+          while (( $(date +%s) < end )); do
+            desired=$(hpa_desired)
+            if [[ "$desired" =~ ^[0-9]+$ ]] && (( desired > max_desired )); then max_desired=$desired; fi
+            if [[ -z "$t_desired2" && "$desired" == 2 ]]; then t_desired2=$(date +%s); log "HPA desired 2"; fi
+            spec=""; ready=""
+            read -r spec ready <<< "$(deploy_counts)" || true
+            if [[ "$desired" == 2 && "$ready" == 2 && "$(healthy_workers)" == 2 ]]; then t_ready2=$(date +%s); break; fi
+            sleep 3
+          done
+          k get hpa "$HPA" -o wide | tee "$EVID/hpa-at-scale-up.txt" || true
+          registry_dump > "$EVID/registry-at-scale-up.txt" || true
+          worker_pods > "$EVID/worker-pods-at-scale-up.txt"
+          # Release the hold (also done by the trap if anything above failed).
+          k scale deployment scheduler --replicas=3
+          t_release=$(date +%s)
+          hold=$(( t_release - t_first ))
+          state_set T_RELEASE "$t_release"
+          detail="$n_ids jobs accepted (429 retried: $r429), $ready_msgs ready messages, hold ${hold} s"
+          if [[ "$ready_msgs" != "$BURST_JOBS" || "$n_ids" != "$BURST_JOBS" ]]; then
+            result SCALE-UP INCONCLUSIVE "$detail; expected $BURST_JOBS ready messages"
+          # Times count from the first submission. Checking starts after the burst
+          # (about 11 s), so they are upper bounds; timeline.csv has the sequence.
+          elif [[ -n "$t_ready2" ]] && (( max_desired <= 2 )); then
+            result SCALE-UP PASS "$detail; HPA desired 2 within $(( t_desired2 - t_first )) s, 2/2 Ready and 2 HEALTHY in the registry within $(( t_ready2 - t_first )) s of the first submission"
+          elif (( max_desired > 2 )); then
+            result SCALE-UP FAIL "$detail; HPA desired $max_desired, above the committed maximum 2"
+          elif [[ -z "$t_desired2" ]]; then
+            result SCALE-UP FAIL "$detail; the HPA never asked for 2 workers"
+          else
+            result SCALE-UP INCONCLUSIVE "$detail; HPA desired 2 within $(( t_desired2 - t_first )) s, but 2 Ready and HEALTHY workers were not seen before the time limit"
+          fi
+          if (( hold >= 300 )); then echo "::warning::scheduler hold ${hold} s reached the 300 s stale-job threshold"; fi
+
+      - name: Process the backlog (JOBS) and count the distribution
+        timeout-minutes: 12
+        run: |
+          source "$LIB"
+          k rollout status deployment/scheduler --timeout=180s
+          declare -A last=()
+          sample_counters() {
+            local p v
+            while read -r p; do
+              [[ -n "$p" ]] || continue
+              v=$(ok_count "$p")
+              if (( v >= 0 )); then last[$p]=$v; fi
+            done < <(worker_pods)
+          }
+          end=$(( $(date +%s) + JOBS_TIMEOUT_S ))
+          terminal=0
+          while (( $(date +%s) < end )); do
+            sample_counters
+            if all_terminal "$WORK/burst.ids"; then terminal=1; break; fi
+            sleep 3
+          done
+          sample_counters
+          # Logs of every worker pod now, before scale-down removes one.
+          while read -r p; do
+            [[ -n "$p" ]] || continue
+            kq logs "$p" -c inference-worker --timestamps > "$EVID/pods/$p.after-jobs.log"
+          done < <(worker_pods)
+          paste "$WORK/burst.ids" <(job_states "$WORK/burst.ids") > "$EVID/jobs-burst.tsv"
+          completed=$(awk -F'\t' '$2 == "COMPLETED"' "$EVID/jobs-burst.tsv" | wc -l)
+          first_try=$(awk -F'\t' '$2 == "COMPLETED" && $3 == 1' "$EVID/jobs-burst.tsv" | wc -l)
+          failed=$(awk -F'\t' '$2 == "FAILED"' "$EVID/jobs-burst.tsv" | wc -l)
+          wait_until 60 3 "main and delay queues idle" queues_idle || true
+          no_images() { [[ "$(images_left)" == 0 ]]; }
+          wait_until 60 3 "job images deleted" no_images || true
+          idle=0; queues_idle && idle=1
+          dlq=$(queue_field "$DLQ" 2)
+          left=$(images_left)
+          queues | tee "$EVID/queues-after-jobs.tsv"
+          state_set T_IDLE "$(date +%s)"
+          detail="$completed/$BURST_JOBS COMPLETED ($first_try on attempt 1), $failed FAILED, queues idle=$idle, $DLQ ready=$dlq, images left=$left"
+          if [[ "$failed" != 0 || "$dlq" != 0 ]] || (( terminal == 1 && completed != BURST_JOBS )); then
+            result JOBS FAIL "$detail"
+          elif (( terminal == 0 )); then
+            result JOBS FAIL "$detail; not all jobs finished within ${JOBS_TIMEOUT_S} s"
+          elif [[ "$first_try" == "$BURST_JOBS" && "$idle" == 1 && "$left" == 0 ]]; then
+            result JOBS PASS "$detail"
+          else
+            result JOBS INCONCLUSIVE "$detail"
+          fi
+          # DISTRIBUTION: Predict counter increase per worker pod.
+          : > "$EVID/counters-after.tsv"
+          sum=0; busy=0; unread=0; split=""
+          for p in "${!last[@]}"; do
+            base=0
+            if [[ "$p" == "$WORKER1" ]]; then base=$WORKER1_BASE; fi
+            v=${last[$p]}
+            d=$(( v - base ))
+            printf '%s\t%s\t%s\n' "$p" "$v" "$d" >> "$EVID/counters-after.tsv"
+            sum=$(( sum + d ))
+            if (( d > 0 )); then busy=$((busy + 1)); fi
+            split="$split $p=$d"
+          done
+          if [[ -z "${last[$WORKER1]+x}" ]]; then unread=1; fi
+          detail="per-worker OK Predict increase:${split:- none}; sum $sum of $BURST_JOBS"
+          if [[ "$(result_of SCALE-UP)" != PASS ]]; then
+            result DISTRIBUTION INCONCLUSIVE "$detail; no confirmed scale-up to 2 workers"
+          elif (( unread == 0 && sum == BURST_JOBS && busy >= 2 )); then
+            result DISTRIBUTION PASS "$detail; both workers processed jobs"
+          else
+            result DISTRIBUTION INCONCLUSIVE "$detail (reported as measured)"
+          fi
+
+      - name: Watch scale-down to 1 worker
+        timeout-minutes: 14
+        run: |
+          source "$LIB"
+          sampler_start
+          if [[ "$(result_of SCALE-UP)" != PASS ]]; then
+            result SCALE-DOWN INCONCLUSIVE "not applicable: no confirmed scale-up"; exit 0
+          fi
+          end=$(( $(date +%s) + SCALE_DOWN_TIMEOUT_S ))
+          t_desired1=""; t_done=""
+          declare -A following=()
+          while (( $(date +%s) < end )); do
+            desired=$(hpa_desired)
+            if [[ -z "$t_desired1" && "$desired" == 1 ]]; then t_desired1=$(date +%s); log "HPA desired 1"; fi
+            # Keep the full log of a worker pod that is being removed.
+            while read -r p; do
+              [[ -n "$p" && -z "${following[$p]+x}" ]] || continue
+              following[$p]=1
+              log "worker pod $p is terminating; keeping its log"
+              nohup kubectl -n "$NS" logs -f --timestamps "$p" -c inference-worker > "$EVID/pods/$p.terminating.log" 2>&1 &
+            done < <(terminating_worker_pods)
+            spec=""; ready=""
+            read -r spec ready <<< "$(deploy_counts)" || true
+            if [[ "$desired" == 1 && "$spec" == 1 && "$ready" == 1 && "$(worker_pod_count)" == 1 ]]; then t_done=$(date +%s); break; fi
+            sleep 3
+          done
+          one_record() { [[ "$(worker_records)" == 1 && "$(healthy_workers)" == 1 ]]; }
+          t_registry=""
+          if [[ -n "$t_done" ]] && wait_until 90 3 "1 worker record left in the registry" one_record; then t_registry=$(date +%s); fi
+          registry_dump > "$EVID/registry-after-scale-down.txt" || true
+          k get hpa "$HPA" -o wide | tee "$EVID/hpa-after-scale-down.txt" || true
+          completed=$(count_status "$WORK/burst.ids" COMPLETED)
+          max_spec=$(timeline_max_spec)
+          # Seconds after the queues went idle (upper bounds: 3 s checks), or "not seen".
+          since_idle() { if [[ -n "$1" ]]; then echo "$(( $1 - T_IDLE )) s"; else echo "not seen"; fi; }
+          detail="after the queues went idle: HPA desired 1 within $(since_idle "$t_desired1")"
+          detail="$detail; 1/1 and the pod gone within $(since_idle "$t_done")"
+          detail="$detail; registry back to 1 record within $(since_idle "$t_registry")"
+          detail="$detail; burst jobs still COMPLETED: $completed; max replicas in the timeline: $max_spec"
+          if (( max_spec > 2 )) || [[ "$completed" != "$BURST_JOBS" && "$(result_of JOBS)" == PASS ]]; then
+            result SCALE-DOWN FAIL "$detail"
+          elif [[ -n "$t_done" && -n "$t_registry" ]]; then
+            result SCALE-DOWN PASS "$detail"
+          else
+            result SCALE-DOWN INCONCLUSIVE "$detail (limit ${SCALE_DOWN_TIMEOUT_S} s)"
+          fi
+
+      - name: One more job with 1 worker (FINAL-JOB)
+        timeout-minutes: 5
+        run: |
+          source "$LIB"
+          : > "$WORK/final.ids"
+          pf_ensure
+          read -r spec0 ready0 <<< "$(deploy_counts)" || true
+          if ! submit 1 "$WORK/final.ids" 0; then result FINAL-JOB FAIL "submission failed"; exit 0; fi
+          max_spec=0
+          done_ok() {
+            local s r
+            read -r s r <<< "$(deploy_counts)" || true
+            if [[ "$s" =~ ^[0-9]+$ ]] && (( s > max_spec )); then max_spec=$s; fi
+            all_terminal "$WORK/final.ids"
+          }
+          wait_until 120 2 "final job finished" done_ok || true
+          read -r status attempts <<< "$(job_states "$WORK/final.ids")" || true
+          paste "$WORK/final.ids" <(job_states "$WORK/final.ids") > "$EVID/jobs-final.tsv"
+          detail="status $status, attempts $attempts, workers before $spec0/$ready0, max during $max_spec"
+          if [[ "$status" == COMPLETED && "$attempts" == 1 && "$spec0" == 1 && "$max_spec" -le 1 ]]; then
+            result FINAL-JOB PASS "$detail"
+          elif [[ "$status" == COMPLETED && "$attempts" == 1 ]]; then
+            result FINAL-JOB INCONCLUSIVE "$detail (expected 1 worker throughout)"
+          else
+            result FINAL-JOB FAIL "$detail"
+          fi
+
+      - name: Pause again at 1 worker and compare with the files (RESTORE)
+        timeout-minutes: 6
+        run: |
+          source "$LIB"
+          # k8s/README.md 8.3: pause at 1 worker (the committed state).
+          k annotate scaledobject "$SO" autoscaling.keda.sh/paused-replicas="1" --overwrite
+          paused_true() { [[ "$(so_status Paused)" == True ]]; }
+          wait_until 90 3 "ScaledObject Paused=True" paused_true || true
+          one_worker() { local s r; read -r s r <<< "$(deploy_counts)" || true; [[ "$s" == 1 && "$r" == 1 && "$(worker_pod_count)" == 1 ]]; }
+          wait_until 180 3 "inference-worker 1/1" one_worker || true
+          set +e
+          kubectl diff -k k8s/autoscaling/ > "$EVID/diff-autoscaling-final.txt" 2>&1; arc=$?
+          kubectl diff -k k8s/ > "$EVID/diff-k8s-final.txt" 2>&1; krc=$?
+          set -e
+          paused=$(so_status Paused)
+          hpa_left=$(kq get hpa -o name | paste -sd' ')
+          read -r s r <<< "$(deploy_counts)" || true
+          detail="Paused=$paused, worker $s/$r, kubectl diff -k k8s/autoscaling/ rc=$arc, kubectl diff -k k8s/ rc=$krc, HPA: ${hpa_left:-none}"
+          if [[ "$paused" == True && "$s" == 1 && "$r" == 1 && "$arc" == 0 ]]; then
+            result RESTORE PASS "$detail"
+          else
+            result RESTORE FAIL "$detail"
+          fi
+
+      - name: Collect evidence
+        if: ${{ always() }}
+        timeout-minutes: 8
+        run: |
+          source "$LIB" 2>/dev/null || exit 0
+          touch "$WORK/sampler.stop"
+          pf_stop
+          sleep 4
+          if kubectl cluster-info > /dev/null 2>&1; then
+            kubectl --request-timeout=20s get nodes -o wide > "$EVID/nodes-final.txt" 2>&1 || true
+            kubectl --request-timeout=20s describe node "$NODE" > "$EVID/node-describe.txt" 2>&1 || true
+            kubectl --request-timeout=20s get pods -A -o wide > "$EVID/pods-all-final.txt" 2>&1 || true
+            k --request-timeout=20s get deploy,statefulset,svc,pvc,scaledobject,triggerauthentication,hpa -o wide > "$EVID/objects-final.txt" 2>&1 || true
+            # describe shows Secret references by name and key only, never values.
+            k --request-timeout=20s describe pods > "$EVID/pods-describe.txt" 2>&1 || true
+            k --request-timeout=20s describe hpa > "$EVID/hpa-describe.txt" 2>&1 || true
+            k --request-timeout=20s get scaledobject "$SO" -o yaml > "$EVID/scaledobject-final.yaml" 2>&1 || true
+            kubectl --request-timeout=20s get events -A --sort-by=.lastTimestamp > "$EVID/events.txt" 2>&1 || true
+            kubectl --request-timeout=20s -n keda logs deployment/keda-operator --timestamps > "$EVID/keda-operator.log" 2>&1 || true
+            kubectl --request-timeout=20s -n keda logs deployment/keda-metrics-apiserver --timestamps > "$EVID/keda-metrics-apiserver.log" 2>&1 || true
+            kubectl --request-timeout=20s -n keda get pods -o wide > "$EVID/keda-pods.txt" 2>&1 || true
+            for p in $(k get pods -o name 2>/dev/null | sed 's#^pod/##'); do
+              k logs "$p" --all-containers --timestamps > "$EVID/pods/$p.log" 2>&1 || true
+              k logs "$p" --all-containers --timestamps --previous > "$EVID/pods/$p.previous.log" 2>/dev/null || rm -f "$EVID/pods/$p.previous.log"
+            done
+            queues > "$EVID/queues-final.tsv" 2>&1 || true
+            registry_dump > "$EVID/registry-final.txt" 2>&1 || true
+            docker exec "$NODE" crictl stats > "$EVID/node-container-stats.txt" 2>&1 || true
+          fi
+          df -h > "$EVID/df-after.txt"; free -m > "$EVID/free-after.txt"
+
+      - name: Scan evidence for secrets
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          [[ -f .env && -d "${EVID:-/nonexistent}" ]] || { echo "Nothing to scan."; exit 0; }
+          hits=0
+          while IFS= read -r secret; do
+            [[ -n "$secret" ]] || continue
+            while IFS= read -r file; do
+              echo "::warning::Removed $file from the evidence: it contained a credential."
+              rm -f -- "$file"; hits=1
+            done < <(grep -rlF -- "$secret" "$EVID" || true)
+          done < <(grep -E '^(REDIS_PASSWORD|RABBITMQ_PASSWORD)=' .env | cut -d= -f2-)
+          if (( hits )); then
+            printf 'SECRET-SCAN\tFAIL\tcredential found in evidence; affected files removed\n' >> "$EVID/results.tsv"
+            exit 1
+          fi
+          printf 'SECRET-SCAN\tPASS\tno credential in the evidence\n' >> "$EVID/results.tsv"
+          echo "No credential found in the evidence."
+
+      - name: Upload evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m5-kind-autoscaling-demo-${{ github.run_id }}
+          path: ${{ runner.temp }}/m5demo/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Tear down the throwaway cluster
+        if: ${{ always() }}
+        timeout-minutes: 5
+        run: |
+          if command -v kind > /dev/null 2>&1; then timeout 180 kind delete cluster --name ml-serving || true; fi
+          rm -f .env
+
+      - name: Verdict
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          results="${EVID:-/nonexistent}/results.tsv"
+          {
+            echo "## M5 Kind autoscaling demo"
+            echo
+            echo "Target commit: \`$TARGET_SHA\`"
+            echo
+            echo "| Check | Result | Detail |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          all_pass=1; notes=0
+          for check in RESOURCES CLUSTER IMAGES DEPLOY KEDA SCALE-UP JOBS DISTRIBUTION SCALE-DOWN FINAL-JOB RESTORE SECRET-SCAN; do
+            line=""
+            if [[ -f "$results" ]]; then line=$(awk -F'\t' -v c="$check" '$1==c' "$results" | tail -1); fi
+            status=$(cut -f2 <<< "$line"); detail=$(cut -f3 <<< "$line")
+            [[ -n "$status" ]] || { status="NOT RUN"; detail="-"; }
+            if [[ "$status" == PASS ]]; then
+              :
+            elif [[ "$check" == DISTRIBUTION && "$status" == INCONCLUSIVE ]]; then
+              # Decision D4: an uneven split is reported, not failed.
+              notes=1
+            else
+              all_pass=0
+            fi
+            printf '| %s | %s | %s |\n' "$check" "$status" "${detail//|/\\|}" >> "$GITHUB_STEP_SUMMARY"
+          done
+          if (( all_pass && !notes )); then
+            echo -e "\n**Overall: PASS**" >> "$GITHUB_STEP_SUMMARY"; echo "Overall: PASS"
+          elif (( all_pass )); then
+            echo -e "\n**Overall: PASS WITH NOTES** (DISTRIBUTION inconclusive; see its detail)" >> "$GITHUB_STEP_SUMMARY"
+            echo "Overall: PASS WITH NOTES"
+          else
+            echo -e "\n**Overall: NOT PASSED** (see the table and the evidence artifact)" >> "$GITHUB_STEP_SUMMARY"
+            echo "Overall: NOT PASSED"; exit 1
+          fi
